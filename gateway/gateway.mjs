@@ -18,6 +18,8 @@ import { createFeishuOnboarding } from "./feishu-onboarding.mjs";
 import { createChatTitles } from "./title.mjs";
 import { isNavigation, notReady, updatingText } from "./starting.mjs";
 import { guidHideGuardClient } from './guid-hide-guard-client.mjs';
+import { createOrcaGateway } from './orca.mjs';
+import { allowedUpgradeOrigin } from './ws-origin.mjs';
 
 import { createSharedSkillStore, createSharedSkillsHandler } from './market-shared.mjs';
 import { createMarketModelReview } from './market-model-review.mjs';
@@ -40,9 +42,11 @@ if (migration.kind === 'docker' && Object.keys(organization.runtime.k8s?.userIma
   console.warn('runtime.k8s.userImages is only supported on Kubernetes; ignoring it for Docker');
 }
 const runtime = migration.guardRuntime(createRuntime(organization), users);
+const orca = createOrcaGateway({ organization, runtime, userFor: req => userFor(req), uid: organization.runtime.uid });
 const legacyRuntime = migration.kind === 'k8s' ? undefined : migration.guardRuntime(createLegacyRuntime(organization), users);
 const aionui = createAionui({
   runtime, owns: migration.owns, kind: migration.kind, modelConfig: slug => nextModelConfig(organizationData(), {}, slug), image: organization.runtime.nextImage,
+  orca: organization.features.orca, publicHost: PUBLIC_HOST,
   userImages: migration.kind === 'k8s' ? organization.runtime.k8s?.userImages : undefined,
   uid: organization.runtime.uid, reconcileExclude: organization.runtime.k8s?.reconcileExclude,
   secretDir: `${organization.runtime.secureDirectory}/aionui`,
@@ -250,7 +254,7 @@ li:first-child{border-top:0}
 a.go{display:block;margin-top:28px;padding:13px 0;border-radius:12px;background:${organization.appearance?.gateway?.accent || "#333"};color:#fff;text-align:center;text-decoration:none;font-weight:600}
 a.go:focus-visible{outline:3px solid ${organization.appearance?.gateway?.focus || "#333"};outline-offset:2px}
 p.note{margin:14px 0 0;color:${organization.appearance?.gateway?.muted || "#333"};font-size:14px;text-align:center}
-</style><main>${MARK}<h1>${title}</h1><ul>${lines.map((l) => `<li>${l}</li>`).join("")}</ul>${action ? `<a class="go" href="${action.href}">${action.text}</a>` : ""}${note ? `<p class="note">${note}</p>` : ""}</main></html>`);
+</style><main>${MARK}<h1>${title}</h1><ul>${lines.map((l) => `<li>${l}</li>`).join("")}</ul>${action ? `<a class="go" href="${action.href}">${action.text}</a>` : ""}${note ? `<p class="note">${note}</p>` : ""}</main>${title === "已退出登录" ? `<script>for(const k of ['wp.orca.pairedFor','orca.web.runtimeEnvironment.v1'])try{localStorage.removeItem(k)}catch{}</script>` : ""}</html>`);
 }
 
 function cookieOf(req, name) {
@@ -319,6 +323,9 @@ const server = http.createServer(async (req, res) => {
     if (!desktopAuth.isDesktopRoute(url) && migration.forward(req, res, null)) return;
     const host = String(req.headers.host || "").toLowerCase();
     const oldHost = Boolean(legacy) && organization.server.legacyHosts.includes(host);
+    if (preview?.isPreviewHost(host) && (url.pathname.startsWith('/_wp/orca') || url.pathname.startsWith('/_wp/orca-d/'))) {
+      res.writeHead(403, { 'cache-control': 'no-store' }); return res.end();
+    }
     if (preview?.isPreviewHost(host)) {
       const user = previewSessionUser(req, { key: SESSION_KEY, host: organization.server.previewHost, users });
       if (migration.forward(req, res, user)) return;
@@ -326,10 +333,13 @@ const server = http.createServer(async (req, res) => {
     }
     // A preview is untrusted code, even when it is a sibling on the same registrable domain.
     if (req.headers.origin && preview?.isPreviewHost(new URL(req.headers.origin).host)) {
-      res.writeHead(403); return res.end();
+      res.writeHead(403, { 'cache-control': 'no-store' }); return res.end();
     }
     if (!allowedGatewayHost(host)) {
-      res.writeHead(403); return res.end();
+      res.writeHead(403, { 'cache-control': 'no-store' }); return res.end();
+    }
+    if (url.pathname === '/_wp/orca' || url.pathname.startsWith('/_wp/orca/') || url.pathname.startsWith('/_wp/orca-d/')) {
+      if (await orca.handle(req, res, url, users())) return;
     }
     if (await desktopAuth(req, res, url)) return;
     const user = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
@@ -429,6 +439,18 @@ server.on("upgrade", async (req, socket, head) => {
       if (req.headers.origin && preview?.isPreviewHost(new URL(req.headers.origin).host)) return socket.destroy();
       if (!desktopRelay) return rejectUpgrade(socket, 404);
       return desktopRelay.upgrade(req, socket, head);
+    }
+    if (preview?.isPreviewHost(String(req.headers.host || '').toLowerCase())
+      && new URL(req.url, 'http://gateway').pathname.startsWith('/_wp/orca')) return socket.destroy();
+    const upgradePath = new URL(req.url, 'http://gateway').pathname;
+    if (upgradePath.startsWith('/_wp/orca/') || upgradePath.startsWith('/_wp/orca-d/')) {
+      const desktopOrca = upgradePath.startsWith('/_wp/orca-d/');
+      if (!allowedUpgradeOrigin(req.headers.origin, {
+        publicOrigin: organization.server.publicOrigin,
+        isPreviewHost: value => preview?.isPreviewHost?.(value),
+        desktop: desktopOrca,
+      })) return socket.destroy();
+      return await orca.upgrade(req, socket, head, users());
     }
     if (migration.forward(req, socket, null, head)) return;
     if (preview?.isPreviewHost(String(req.headers.host || "").toLowerCase())) {

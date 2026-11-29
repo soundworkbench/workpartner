@@ -424,6 +424,17 @@ test('ingress admits only the gateway to users and only users or the gateway to 
   });
 });
 
+test('Orca ingress opens its configured port only when Orca is enabled', () => {
+  const org = fixture();
+  const disabled = find(renderManifests(org).objects, 'NetworkPolicy', 'workpartner-user-ingress');
+  assert.deepEqual(disabled.spec.ingress[0].ports, [{ protocol: 'TCP', port: 25808 }, { protocol: 'TCP', port: 3092 }]);
+  org.features.orca = { enabled: true, users: ['*'], port: 6777 };
+  const enabled = find(renderManifests(org).objects, 'NetworkPolicy', 'workpartner-user-ingress');
+  assert.deepEqual(enabled.spec.ingress[0].ports, [{ protocol: 'TCP', port: 25808 }, { protocol: 'TCP', port: 3092 }, { protocol: 'TCP', port: 6777 }]);
+  org.features.orca.port = 0;
+  assert.throws(() => renderManifests(org), /features\.orca\.port/);
+});
+
 test('storage retains user data and waits for scheduling; the named image registry starts empty', () => {
   const org = fixture();
   org.runtime.k8s.imageConfigMap = 'fixture-images';

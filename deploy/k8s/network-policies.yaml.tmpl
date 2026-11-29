@@ -45,7 +45,7 @@
         "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": {{systemNamespace}}}},
         "podSelector": {"matchLabels": {{gatewayLabels}}}
       }],
-      "ports": [{"protocol": "TCP", "port": {{nextPort}}}, {"protocol": "TCP", "port": 3092}]
+      "ports": {{userIngressPorts}}
     }]
   }
 }
