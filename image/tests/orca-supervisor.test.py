@@ -27,7 +27,11 @@ class OrcaSupervisorTest(unittest.TestCase):
             root = Path(directory)
             env = os.environ.copy()
             env.pop("WP_ORCA", None)
-            env.update(ORCA_USER_DATA=str(root / "data"), ORCA_LOG_DIR=str(root / "logs"))
+            provision = root / 'provision'
+            provision.write_text('#!/bin/sh\ntouch "$ORCA_TEST_PROVISIONED"\n')
+            provision.chmod(0o755)
+            env.update(ORCA_USER_DATA=str(root / "data"), ORCA_LOG_DIR=str(root / "logs"),
+                       WP_ORCA_PROVISION_BIN=str(provision), ORCA_TEST_PROVISIONED=str(root / 'provisioned'))
             result = self.run_shell(
                 f". {SUPERVISOR}; start_orca_if_enabled",
                 env,
@@ -35,11 +39,15 @@ class OrcaSupervisorTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((root / "data").exists())
             self.assertFalse((root / "logs").exists())
+            self.assertFalse((root / "provisioned").exists())
 
     def test_enabled_switch_passes_options_and_restarts_after_exit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             calls = root / "calls"
+            provision = root / "provision"
+            provision.write_text('#!/bin/sh\ntouch "$ORCA_TEST_PROVISIONED"\nexit 1\n')
+            provision.chmod(0o755)
             fake = root / "orca"
             fake.write_text(
                 "#!/bin/sh\n"
@@ -56,6 +64,8 @@ class OrcaSupervisorTest(unittest.TestCase):
             env = os.environ.copy()
             env.update(
                 WP_ORCA="1",
+                WP_ORCA_PROVISION_BIN=str(provision),
+                ORCA_TEST_PROVISIONED=str(root / "provisioned"),
                 WP_ORCA_BIN=str(fake),
                 WP_ORCA_PORT="6771",
                 WP_ORCA_ADDRESS="wss://example.invalid/_wp/orca/",
@@ -73,6 +83,7 @@ class OrcaSupervisorTest(unittest.TestCase):
                 while time.monotonic() < deadline and (not calls.exists() or len(calls.read_text().splitlines()) < 2):
                     time.sleep(0.1)
                 self.assertTrue(calls.exists())
+                self.assertTrue((root / "provisioned").exists())
                 call_lines = calls.read_text(encoding="utf-8").splitlines()
                 self.assertGreaterEqual(len(call_lines), 2)
                 self.assertIn("serve --bind ", call_lines[0])

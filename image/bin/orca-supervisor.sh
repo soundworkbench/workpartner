@@ -62,6 +62,7 @@ PY
     fi
   done
   export ORCA_USER_DATA="$data_root" ORCA_SERVE_RUNTIME=orcad
+  export WP_ORCA_LOCAL_HOST="$bind"
   if [ -n "$web_root" ]; then
     # The packaged CLI discovers this hidden option from the app root. Keep
     # the public `orca serve` command unchanged while enabling webClientUrl.
@@ -114,5 +115,12 @@ PY
 start_orca_if_enabled() {
   if [ "${WP_ORCA:-}" = 1 ]; then
     start_orca || echo "警告：Orca 未能启动监督器，继续启动其他服务" >&2
+    # Provisioning is deliberately independent of the daemon supervisor: a
+    # failed browser or pairing attempt must never take Orca down.  The helper
+    # waits for the web endpoint and retries on the next container start.
+    if [ -x "${WP_ORCA_PROVISION_BIN:-/opt/workpartner/bin/wp-orca-provision}" ]; then
+      "${WP_ORCA_PROVISION_BIN:-/opt/workpartner/bin/wp-orca-provision}" >/dev/null 2>&1 &
+      orca_provision_pid=$!
+    fi
   fi
 }
