@@ -104,9 +104,14 @@ export function createDockerRuntime(o = {}) {
     await putFiles(slug, [], { directoryMode: 0o777 });
     const oldWork = o.hostUsers && fs.existsSync(path.join(o.usersDir, slug, "work"))
       ? [`${o.hostUsers}/${slug}/work:/data/old-work:ro`] : [];
+    const orcaEnabled = o.orca?.enabled && (o.orca.users?.includes('*') || o.orca.users?.includes(slug));
+    const orcaEnv = orcaEnabled ? [
+      'WP_ORCA=1', `WP_ORCA_PORT=${o.orca.port ?? 6768}`,
+      `WP_ORCA_ADDRESS=wss://${o.orca.publicHost}/_wp/orca/`,
+    ] : [];
     const r = await transport("POST", `/containers/create?name=${container}`, {
       Image: o.image, User: `${uid}:${uid}`, Hostname: container,
-      Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`,
+      Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`, ...orcaEnv,
         ...(o.sharedSkills ? [`WORKPARTNER_SHARED_SKILLS=${o.sharedSkills.container}`, `WORKPARTNER_MARKET_PREINSTALLED=${JSON.stringify(o.sharedSkills.preinstalled)}`] : []),
         ...(modelConfig ? [`WORKPARTNER_MODEL_CONFIG=${modelConfig}`] : []),
         ...(quickModel ? [`QUICK_LINE_MODEL=${quickModel}`] : [])],

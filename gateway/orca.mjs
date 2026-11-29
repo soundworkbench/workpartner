@@ -1,0 +1,182 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import { upgradeHead } from './aionui.mjs';
+import { allowedUpgradeOrigin } from './ws-origin.mjs';
+
+const noStore = { 'cache-control': 'no-store' };
+const json = (res, status, value) => { res.writeHead(status, { ...noStore, 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); return true; };
+const validSlug = value => typeof value === 'string' && /^[a-zA-Z0-9_-]+$/.test(value);
+const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function enabledFor(config, user) {
+  return !!(user && config?.enabled === true && Array.isArray(config.users)
+    && (config.users.includes('*') || config.users.includes(user.slug)));
+}
+
+function safeUpstreamPath(raw, prefix) {
+  const pathname = String(raw || '').split('?')[0];
+  if (pathname.includes('\0') || pathname.includes('\\') || /(?:^|\/)\.\.(?:\/|$)/.test(pathname)) return null;
+  if (!pathname.startsWith(prefix)) return null;
+  const suffix = pathname.slice(prefix.length);
+  try { let decoded = suffix; for (let i = 0; i < 3; i++) decoded = decodeURIComponent(decoded); if (decoded.split('/').some(part => part === '..')) return null; } catch { return null; }
+  return `/${suffix}` || '/';
+}
+
+export function createOrcaGateway({ organization, runtime, userFor, sessionOf, uid = organization.runtime?.uid, stateFile, log = () => {} }) {
+  const config = organization.features?.orca || {};
+  const host = organization.server?.publicHost;
+  const origin = organization.server?.publicOrigin || `https://${host}`;
+  const port = config.port || 6768;
+  const prefix = '/_wp/orca/';
+  const desktopPrefix = '/_wp/orca-d/';
+  const file = stateFile || `${organization.runtime?.stateDirectory || '/state'}/orca-desktop.json`;
+  let state = new Map();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const [slug, value] of Object.entries(parsed)) if (validSlug(slug) && typeof value?.hash === 'string' && /^[a-f0-9]{64}$/.test(value.hash)) state.set(slug, value.hash);
+  } catch { /* First use or an unavailable state file. */ }
+  const save = () => {
+    fs.mkdirSync(file.slice(0, file.lastIndexOf('/')) || '.', { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${crypto.randomBytes(8).toString('hex')}`;
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries([...state].map(([slug, hash]) => [slug, { hash }]))), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  };
+  const digest = secret => crypto.createHash('sha256').update(secret).digest();
+  function secretUser(secret, users) {
+    const valid = /^[A-Za-z0-9_-]{43,}$/.test(String(secret ?? ''));
+    const got = digest(String(secret ?? ''));
+    let matchedSlug;
+    for (const [slug, hash] of state) {
+      const expected = Buffer.from(hash, 'hex');
+      // State entries are validated when loaded. Still walk every entry before
+      // deciding, so the number and position of matching hashes are not exposed.
+      if (expected.length === got.length && crypto.timingSafeEqual(expected, got)) matchedSlug = slug;
+    }
+    return valid && matchedSlug !== undefined ? users?.find(user => user.slug === matchedSlug) || null : null;
+  }
+  async function address(user) {
+    const result = await runtime.address(user.slug, port);
+    if (!result) throw new Error('Orca 尚未就绪');
+    return result;
+  }
+  async function pair(user, addressValue) {
+    const result = await runtime.exec(user.slug, ['orca', 'pair', '--address', addressValue, '--rotate', '--json'], {
+      ...(uid !== undefined ? { user: String(uid) } : {}), timeout: 30000,
+    });
+    if (result.exitCode !== 0) throw new Error('Orca 配对失败');
+    let value;
+    try {
+      const parsed = JSON.parse(result.stdout);
+      value = parsed?.result && typeof parsed.result === 'object' ? parsed.result : parsed;
+    } catch { throw new Error('Orca 配对返回无效结果'); }
+    const fields = {};
+    for (const key of ['pairingUrl', 'endpoint', 'deviceId', 'webClientUrl']) if (typeof value[key] === 'string') fields[key] = value[key];
+    if (!fields.webClientUrl && fields.pairingUrl) fields.webClientUrl = `${origin}${prefix}web-index.html#pairing=${fields.pairingUrl}`;
+    if (!fields.webClientUrl && !fields.pairingUrl) throw new Error('Orca 配对返回缺少链接');
+    return fields;
+  }
+  async function desktopPair(user) {
+    const secret = crypto.randomBytes(32).toString('base64url');
+    state.set(user.slug, crypto.createHash('sha256').update(secret).digest('hex')); save();
+    return pair(user, `wss://${host}${desktopPrefix}${secret}/`);
+  }
+  function writePage(res, status, title, body) {
+    res.writeHead(status, { ...noStore, 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><body style="font-family:-apple-system,'PingFang SC',sans-serif;display:grid;place-items:center;min-height:90vh;color:#333"><main style="max-width:520px;padding:32px;text-align:center"><h2>${escapeHtml(title)}</h2>${body}</main></body>`);
+    return true;
+  }
+  function unavailable(res) { return writePage(res, 403, 'Orca 尚未开通', '<p>管理员尚未为你的工作伙伴开通 Orca。</p>'); }
+  function csrf(req) { return req.headers.origin === origin || req.headers.origin === `${origin}/`; }
+  function proxy(req, res, user, path) {
+    log(`orca http routed user=${user.slug}`);
+    return address(user).then(up => new Promise(resolve => {
+      const headers = { ...req.headers }; delete headers.cookie; delete headers.host;
+      headers['cache-control'] = 'no-store';
+      const request = http.request({ ...up, path: `${path}${String(req.url).includes('?') ? `?${String(req.url).split('?')[1]}` : ''}`, method: req.method, headers }, response => {
+        const out = { ...response.headers, ...noStore }; delete out['set-cookie'];
+        res.writeHead(response.statusCode || 502, out); response.pipe(res); response.on('end', () => resolve(true));
+      });
+      request.on('error', () => { if (!res.headersSent) writePage(res, 503, 'Orca 正在准备', '<p>请稍后刷新。</p>'); resolve(true); });
+      req.pipe(request);
+    }));
+  }
+  async function handle(req, res, url, users = []) {
+    const path = url.pathname;
+    if (path.startsWith(desktopPrefix)) {
+      const match = new RegExp(`^${desktopPrefix}([A-Za-z0-9_-]+)(/.*)?$`).exec(path);
+      const user = match && secretUser(match[1], users);
+      if (!user || !enabledFor(config, user)) { res.writeHead(404, noStore); res.end(); return true; }
+      const suffix = match[2] || '/';
+      try { let decoded = suffix; for (let i = 0; i < 3; i++) decoded = decodeURIComponent(decoded); if (decoded.split('/').some(part => part === '..') || suffix.includes('\\')) { res.writeHead(404, noStore); res.end(); return true; } } catch { res.writeHead(404, noStore); res.end(); return true; }
+      return await proxy(req, res, user, suffix);
+    }
+    if (!path.startsWith(prefix)) return false;
+    if (path === '/_wp/orca') { res.writeHead(302, { ...noStore, location: `${prefix}open` }); res.end(); return true; }
+    const { user } = userFor(req);
+    const isOpen = path === '/_wp/orca/open';
+    if (!user) {
+      const login = `/_wp/login?next=${encodeURIComponent(req.url)}`;
+      if (req.method === 'GET' || req.method === 'HEAD') { res.writeHead(302, { location: login, ...noStore }); res.end(); }
+      else json(res, 401, { error: 'login_required', login });
+      return true;
+    }
+    if (!enabledFor(config, user)) { unavailable(res); return true; }
+    if (isOpen) {
+      return writePage(res, 200, '打开 Orca', `<p>正在检查浏览器配对状态…</p><script>(()=>{const k='wp.orca.pairedFor',r='orca.web.runtimeEnvironment.v1';if(localStorage.getItem(k)===${JSON.stringify(user.slug)}&&localStorage.getItem(r))location.href='${prefix}';else fetch('${prefix}pair',{method:'POST',headers:{'content-type':'application/json','x-requested-with':'fetch'}}).then(async x=>{const value=await x.json().catch(()=>null);if(x.status===401&&value?.login){location.href=value.login;return null}if(!x.ok)throw new Error('pair failed');return value}).then(x=>{if(x?.webClientUrl){localStorage.removeItem(r);localStorage.setItem(k,${JSON.stringify(user.slug)});location.href=x.webClientUrl}}).catch(()=>document.querySelector('p').textContent='Orca 正在准备，请刷新重试。')})()</script>`);
+    }
+    if (path === '/_wp/orca/pair' && req.method === 'POST') {
+      if (!csrf(req)) { res.writeHead(403, noStore); res.end(); return true; }
+      try { const result = await pair(user, `wss://${host}${prefix}`); return json(res, 200, { webClientUrl: result.webClientUrl, pairingUrl: result.pairingUrl }); }
+      catch { return json(res, 503, { error: 'Orca 暂未就绪，请稍后重试' }); }
+    }
+    if (path === '/_wp/orca/desktop' && req.method === 'GET') {
+      return writePage(res, 200, 'Orca Mac 接入', `<ol style="text-align:left"><li>从<a href="https://github.com/stablyai/orca/releases" rel="noreferrer">官方发布页</a>下载安装。</li><li>打开 Settings → Remote Orca Servers。</li><li>点击 Add server，粘贴生成的链接。</li></ol><p><button onclick="location.href='${prefix}desktop/pair'">生成 Mac 接入链接</button> <button onclick="fetch('${prefix}desktop/revoke',{method:'POST',headers:{origin:location.origin}}).then(()=>alert('已作废'))">作废旧链接</button></p>`);
+    }
+    if ((path === '/_wp/orca/desktop' || path === '/_wp/orca/desktop/pair' || path === '/_wp/orca/desktop/generate') && (req.method === 'POST' || (path !== '/_wp/orca/desktop' && req.method === 'GET'))) {
+      try {
+        if (req.method === 'POST' && !csrf(req)) { res.writeHead(403, noStore); res.end(); return true; }
+        const result = await desktopPair(user);
+        if (req.method === 'POST') return json(res, 200, { pairingUrl: result.pairingUrl, webClientUrl: result.webClientUrl });
+        return writePage(res, 200, 'Mac 接入链接', `<p>请复制下面链接到 Orca 桌面版：</p><textarea readonly style="width:100%;min-height:80px">${escapeHtml(result.pairingUrl || result.webClientUrl || '')}</textarea><p>重新生成会立即作废旧链接。</p>`);
+      } catch { return writePage(res, 503, 'Orca 暂未就绪', '<p>请稍后重试。</p>'); }
+    }
+    if (path === '/_wp/orca/desktop/revoke' && req.method !== 'POST') { res.writeHead(404, noStore); res.end(); return true; }
+    if (path === '/_wp/orca/desktop/revoke' && req.method === 'POST') {
+      if (!csrf(req)) { res.writeHead(403, noStore); res.end(); return true; }
+      state.delete(user.slug); save(); return json(res, 200, { ok: true });
+    }
+    const upstreamPath = safeUpstreamPath(req.url, prefix);
+    if (!upstreamPath) { res.writeHead(404, noStore); res.end(); return true; }
+    await proxy(req, res, user, upstreamPath);
+    return true;
+  }
+  async function upgrade(req, socket, head, users = []) {
+    const path = new URL(req.url, 'http://gateway').pathname;
+    let user, upstreamPath;
+    if (path.startsWith(desktopPrefix)) {
+      const match = new RegExp(`^${desktopPrefix}([A-Za-z0-9_-]+)(/.*)?$`).exec(path);
+      user = match && secretUser(match[1], users); upstreamPath = match?.[2] || '/';
+      try { let decoded = upstreamPath; for (let i = 0; i < 3; i++) decoded = decodeURIComponent(decoded); if (upstreamPath.includes('\\') || decoded.split('/').some(part => part === '..')) return socket.destroy(); } catch { return socket.destroy(); }
+    } else if (path.startsWith(prefix)) {
+      user = userFor(req).user; upstreamPath = safeUpstreamPath(req.url, prefix);
+    } else return false;
+    if (!allowedUpgradeOrigin(req.headers?.origin, {
+      publicOrigin: origin,
+      isPreviewHost: value => value === organization.server?.previewHost,
+      desktop: path.startsWith(desktopPrefix),
+    })) return socket.destroy();
+    if (!user || !enabledFor(config, user) || !upstreamPath) return socket.destroy();
+    try {
+      log(`orca websocket routed user=${user.slug}`);
+      const up = await address(user); const headers = { ...req.headers }; delete headers.cookie; delete headers.host;
+      const connection = net.connect(up.port, up.host, () => { connection.write(upgradeHead({ ...req, url: `${upstreamPath}${String(req.url).includes('?') ? `?${String(req.url).split('?')[1]}` : ''}` }, headers)); if (head?.length) connection.write(head); connection.pipe(socket); socket.pipe(connection); });
+      connection.on('error', () => socket.destroy()); socket.on('error', () => connection.destroy());
+    } catch { socket.destroy(); }
+    return true;
+  }
+  return { enabledFor: user => enabledFor(config, user), handle, upgrade, secretUser: secret => secretUser(secret) };
+}
+
+export { enabledFor };

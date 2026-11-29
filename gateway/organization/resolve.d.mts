@@ -71,7 +71,7 @@ export interface Organization {
   bridge: { template: string; upgradeKeys?: { key: string; from?: (string | number | boolean)[] }[] };
   tools?: { legacyRollout?: string };
   myKey: { allow: string[]; publicBaseUrl: string; revealSeconds: number };
-  features: { myKey: boolean; feishuAuthorization: boolean; feishuOnboarding: boolean; marketSkills: boolean; autoTitle: boolean; preview: boolean };
+  features: { myKey: boolean; feishuAuthorization: boolean; feishuOnboarding: boolean; marketSkills: boolean; autoTitle: boolean; preview: boolean; orca: { enabled: boolean; users: string[]; port: number } };
   extensions: { configFiles: string[]; gatewayModule: string };
   dataTools?: { catalog: string; blockedPrefixes?: string[]; legacyPassthrough?: string[]; usageAliases?: string[]; provider: {
     origin: string; tokenFile: string; orgIdEnvironment: string; orgSlugEnvironment: string;

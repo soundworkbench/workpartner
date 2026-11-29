@@ -61,6 +61,10 @@ export function organizationData(environment = process.env) {
   const directory = environment.WORKPARTNER_ORG_DIR ? resolve(environment.WORKPARTNER_ORG_DIR) : fileURLToPath(new URL('../../org/default/', import.meta.url));
   const selected = environment.WORKPARTNER_ORG_DIR ? JSON.parse(readFileSync(resolve(directory, 'organization.json'), 'utf8')) : {};
   const data = merge(defaults, selected);
+  // Older callers disable every feature flag generically; preserve that
+  // convention for the structured Orca feature while keeping one canonical
+  // validated shape for consumers.
+  if (data.features?.orca === false) data.features.orca = { enabled: false, users: [], port: 6768 };
   for (const resources of Object.values(data.runtime.k8s?.userResources ?? {})) {
     if (resources && ['tier', 'tasks', 'taskMemoryMiB'].some(key => Object.hasOwn(resources, key))) {
       Object.assign(resources, taskTier(resources));
@@ -77,6 +81,13 @@ export function organizationData(environment = process.env) {
     || !Number.isSafeInteger(desktop.tokenDays) || desktop.tokenDays < 1
     || !Number.isSafeInteger(desktop.keyRateLimitPerMinute) || desktop.keyRateLimitPerMinute < 1) {
     throw new Error('Invalid desktop configuration');
+  }
+  const orca = data.features?.orca;
+  if (!orca || typeof orca !== 'object' || Array.isArray(orca)
+    || typeof orca.enabled !== 'boolean' || !Array.isArray(orca.users)
+    || orca.users.some(value => typeof value !== 'string' || (value !== '*' && !/^[a-zA-Z0-9_-]+$/.test(value)))
+    || !Number.isInteger(orca.port) || orca.port < 1 || orca.port > 65535) {
+    throw new Error('Invalid features.orca configuration');
   }
   const dnsNdots = data.runtime.k8s?.dnsNdots;
   if (dnsNdots !== undefined && (!Number.isInteger(dnsNdots) || dnsNdots < 1 || dnsNdots > 15)) {
