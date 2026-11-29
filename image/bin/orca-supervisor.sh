@@ -5,7 +5,7 @@
 # image in the image tests.
 start_orca() {
   local data_root=/data/.orca log_dir lock_file bind address port orca_bin orca_path orca_root web_root
-  data_root=${ORCA_USER_DATA:-$data_root}
+  data_root=${ORCA_USER_DATA:-${ORCA_USER_DATA_PATH:-$data_root}}
   log_dir=${ORCA_LOG_DIR:-/data/.orca-logs}
   bind=''
   if command -v ip >/dev/null 2>&1; then
@@ -19,6 +19,11 @@ start_orca() {
   address=${WP_ORCA_ADDRESS:-$bind}
   orca_bin=${WP_ORCA_BIN:-orca}
   orca_path=$(command -v "$orca_bin" 2>/dev/null || printf '%s' "$orca_bin")
+  # `orca` is an image wrapper; discover the packaged app root through the
+  # real launcher so serve can still locate the bundled web client.
+  if [ "$orca_bin" = orca ] && [ -x "${ORCA_REAL_BIN:-/opt/orca/bin/orca-ide}" ]; then
+    orca_path=${ORCA_REAL_BIN:-/opt/orca/bin/orca-ide}
+  fi
   orca_root=''
   if command -v readlink >/dev/null 2>&1; then
     orca_root=$(dirname "$(dirname "$(readlink -f -- "$orca_path" 2>/dev/null || printf '%s' "$orca_path")")")
@@ -118,10 +123,29 @@ start_orca_if_enabled() {
   if [ "${WP_ORCA:-}" = 1 ]; then
     start_orca || echo "警告：Orca 未能启动监督器，继续启动其他服务" >&2
     # Provisioning is deliberately independent of the daemon supervisor: a
-    # failed browser or pairing attempt must never take Orca down.  The helper
-    # waits for the web endpoint and retries on the next container start.
+    # failed browser or pairing attempt must never take Orca down. Keep trying
+    # while this container is alive, with a bounded exponential backoff.
     if [ -x "${WP_ORCA_PROVISION_BIN:-/opt/workpartner/bin/wp-orca-provision}" ]; then
-      "${WP_ORCA_PROVISION_BIN:-/opt/workpartner/bin/wp-orca-provision}" >/dev/null 2>&1 &
+      supervise_orca_provision() {
+        local delay=${WP_ORCA_PROVISION_RETRY_INITIAL:-10}
+        local max_delay=${WP_ORCA_PROVISION_RETRY_MAX:-300}
+        local child='' status
+        trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 0' TERM INT
+        while :; do
+          "${WP_ORCA_PROVISION_BIN:-/opt/workpartner/bin/wp-orca-provision}" >/dev/null 2>&1 &
+          child=$!
+          wait "$child"; status=$?
+          child=''
+          [ "$status" -eq 0 ] && return 0
+          sleep "$delay" & child=$!
+          wait "$child" || return 0
+          child=''
+          if [ "$delay" -lt "$max_delay" ]; then
+            delay=$((delay * 2 > max_delay ? max_delay : delay * 2))
+          fi
+        done
+      }
+      supervise_orca_provision &
       orca_provision_pid=$!
     fi
   fi

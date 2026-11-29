@@ -127,6 +127,60 @@ class OrcaSupervisorTest(unittest.TestCase):
                     pass
                 process.wait(timeout=5)
 
+    def test_provision_retries_after_a_failure_while_container_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempts = root / 'attempts'
+            provision = root / 'provision'
+            provision.write_text(
+                "#!/bin/sh\n"
+                "n=0; test -f \"$ORCA_TEST_ATTEMPTS\" && n=$(cat \"$ORCA_TEST_ATTEMPTS\")\n"
+                "n=$((n + 1)); printf '%s' \"$n\" > \"$ORCA_TEST_ATTEMPTS\"\n"
+                "test \"$n\" -ge 2\n",
+                encoding='utf-8')
+            provision.chmod(0o755)
+            fake = root / 'orca'
+            fake.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            fake.chmod(0o755)
+            env = os.environ.copy()
+            env.update(WP_ORCA='1', WP_ORCA_BIN=str(fake), WP_ORCA_PROVISION_BIN=str(provision),
+                       ORCA_TEST_ATTEMPTS=str(attempts), WP_ORCA_PROVISION_RETRY_INITIAL='1',
+                       WP_ORCA_PROVISION_RETRY_MAX='2', ORCA_USER_DATA=str(root / 'data'),
+                       ORCA_LOG_DIR=str(root / 'logs'))
+            process = subprocess.Popen(
+                ['bash', '-c', f'. {SUPERVISOR}; start_orca_if_enabled; sleep 2'],
+                cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if attempts.exists() and attempts.read_text() == '2':
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(attempts.read_text(), '2')
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=5)
+
+    def test_orca_wrapper_follows_user_data_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_file = root / 'env'
+            real = root / 'real-orca'
+            real.write_text('#!/bin/sh\nprintf %s "$ORCA_USER_DATA_PATH" > "$ORCA_TEST_ENV"\n', encoding='utf-8')
+            real.chmod(0o755)
+            env = {**os.environ, 'ORCA_REAL_BIN': str(real), 'ORCA_TEST_ENV': str(env_file)}
+            result = subprocess.run([str(ROOT / 'image/bin/orca'), 'pair', '--json'], cwd=ROOT,
+                                    env=env, check=False, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_file.read_text(), '/data/.orca')
+            env['ORCA_USER_DATA'] = str(root / 'custom')
+            result = subprocess.run([str(ROOT / 'image/bin/orca'), 'pair', '--json'], cwd=ROOT,
+                                    env=env, check=False, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_file.read_text(), str(root / 'custom'))
+
     def test_killing_supervisor_stops_orcad_process_group(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

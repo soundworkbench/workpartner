@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Real Orca 1.4.281 + web renderer + Chromium; no simulated RPC or browser."""
 import json
+import importlib.util
+from importlib.machinery import SourceFileLoader
 import os
 from pathlib import Path
 import shutil
@@ -10,12 +12,66 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'image/bin/wp-orca-provision'
 ORCA = os.environ.get('ORCA_REAL_BIN') or os.environ.get('ORCA_BIN')
 CHROMIUM = os.environ.get('WP_ORCA_CHROMIUM') or shutil.which('chromium')
+
+
+def load_provision_module():
+    loader = SourceFileLoader('wp_orca_provision', str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class OrcaProvisionPathTest(unittest.TestCase):
+    def test_remove_device_uses_default_data_root_without_home_config(self):
+        module = load_provision_module()
+        with tempfile.TemporaryDirectory(prefix='wp-orca-path-test-') as directory:
+            root = Path(directory)
+            registry = root / 'orca-devices.json'
+            registry.write_text(json.dumps([{'deviceId': 'temporary'},
+                                            {'deviceId': 'other'}]))
+            with mock.patch.dict(os.environ, {'ORCA_USER_DATA': '',
+                                              'ORCA_USER_DATA_PATH': ''},
+                                 clear=False):
+                self.assertEqual(module.orca_data_root(), Path('/data/.orca'))
+            real_path = module.Path
+
+            def redirected_path(value):
+                return root if value == '/data/.orca' else real_path(value)
+
+            with mock.patch.dict(os.environ, {'HOME': str(root / 'home'),
+                                              'ORCA_USER_DATA': '',
+                                              'ORCA_USER_DATA_PATH': ''},
+                                 clear=False), \
+                    mock.patch.object(module, 'Path', side_effect=redirected_path):
+                module.remove_device('temporary')
+            self.assertEqual(json.loads(registry.read_text()), [{'deviceId': 'other'}])
+            self.assertFalse((root / 'home').exists())
+
+    def test_remove_device_uses_orca_user_data_override(self):
+        module = load_provision_module()
+        with tempfile.TemporaryDirectory(prefix='wp-orca-path-test-') as directory:
+            root = Path(directory)
+            data = root / 'data'
+            data.mkdir()
+            registry = data / 'orca-devices.json'
+            registry.write_text(json.dumps([{'deviceId': 'temporary'},
+                                            {'deviceId': 'other'}]))
+            home = root / 'home'
+            with mock.patch.dict(os.environ, {'HOME': str(home),
+                                              'ORCA_USER_DATA': str(data),
+                                              'ORCA_USER_DATA_PATH': str(root / 'ignored')},
+                                 clear=False):
+                module.remove_device('temporary')
+            self.assertEqual(json.loads(registry.read_text()), [{'deviceId': 'other'}])
+            self.assertFalse(home.exists())
 
 
 @unittest.skipUnless(ORCA and Path(ORCA).is_file() and CHROMIUM,
@@ -130,7 +186,7 @@ class OrcaProvisionTest(unittest.TestCase):
         self.provision()
         self.assertEqual(len(self.bots()), 1, 'saved bot id must win over organization rename')
         self.assertEqual(state.read_bytes(), before)
-        registry = self.home / '.config/orca/orca-devices.json'
+        registry = self.data / 'orca-devices.json'
         self.assertEqual(len(json.loads(registry.read_bytes())), 0, 'temporary devices remain')
         self.assertFalse((self.data / 'provision-device.json').exists())
         log = (self.root / 'provision.log').read_text()
@@ -145,7 +201,7 @@ class OrcaProvisionTest(unittest.TestCase):
         self.provision(success=False)
         self.assertEqual(len(self.bots()), 0)
         self.assertFalse((self.data / 'default-bot.json').exists())
-        registry = self.home / '.config/orca/orca-devices.json'
+        registry = self.data / 'orca-devices.json'
         self.assertEqual(len(json.loads(registry.read_bytes())), 0)
         self.env['WP_ORCA_CHROMIUM'] = str(CHROMIUM)
         with (self.root / 'interrupted.log').open('w') as output:
@@ -221,7 +277,10 @@ class OrcaProvisionTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(OrcaProvisionTest)
+    suite = unittest.TestSuite([
+        unittest.defaultTestLoader.loadTestsFromTestCase(OrcaProvisionPathTest),
+        unittest.defaultTestLoader.loadTestsFromTestCase(OrcaProvisionTest),
+    ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     print(f'tests={result.testsRun} failures={len(result.failures)} errors={len(result.errors)} skipped={len(result.skipped)}')
     raise SystemExit(not result.wasSuccessful())

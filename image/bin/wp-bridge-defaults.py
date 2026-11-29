@@ -274,7 +274,9 @@ def orca_bridge_settings():
     settings = orca_settings()
     if not settings or not settings['feishuBridge']:
         return None
-    state = Path(os.environ.get('ORCA_USER_DATA', '/data/.orca')) / 'default-bot.json'
+    data_root = (os.environ.get('ORCA_USER_DATA') or
+                 os.environ.get('ORCA_USER_DATA_PATH') or '/data/.orca')
+    state = Path(data_root) / 'default-bot.json'
     try:
         saved = json.loads(state.read_bytes())
         if isinstance(saved, dict) and isinstance(saved.get('id'), str) and saved['id'].strip():

@@ -231,3 +231,19 @@ node --test gateway/tests/orca.test.mjs                                         
 按要求运行完整 `node --test gateway/tests/orca*.test.mjs` 时，`orca.test.mjs` 通过；`orca-e2e.test.mjs` 使用本地 1.4.281 包直接启动 orcad，未复用镜像监督器的完整启动环境，orcad 报 `bundled runtime returned invalid readiness identity` 并以状态 78 退出。该测试文件不在本轮冲突列表内，本轮未改动其测试逻辑。
 
 最后分别用 `rg -n '^<<<<<<<|^=======|^>>>>>>>' --glob '!node_modules/**' .` 检查三种标记，确认仓库无行首冲突标记；`git diff --check` 通过。
+
+## 第 2 轮：临时设备撤销的数据根
+
+本轮修复 `image/bin/wp-orca-provision` 的 `remove_device`：注册表现在读取 Orca 数据根下的 `orca-devices.json`，数据根按 `ORCA_USER_DATA`、`ORCA_USER_DATA_PATH`、`/data/.orca` 的顺序解析，与 `image/bin/orca` 包装保持一致，不再从 `HOME` 推导路径。桥状态读取和 Orca 监督器也采用同样的回退顺序；镜像内已无生产代码写死 `.config/orca` 或从 `HOME` 推导 Orca 路径。真包测试中的设备注册表断言同步改为数据根路径。
+
+新增 `image/tests/orca-provision.test.py` 路径单测，覆盖默认数据根（HOME 下没有 Orca 配置目录）、`ORCA_USER_DATA` 覆盖及注册表只保留其他设备的行为。
+
+本轮验收：
+
+```text
+python3 image/tests/orca-provision.test.py
+Ran 4 tests in 0.219s
+OK (skipped=2)
+```
+
+受影响回归也已完成：`node --test gateway/tests/orca*.test.mjs` 为 12 项通过；`image/tests/orca-supervisor.test.py` 为 6 项通过；`image/tests/bridge-defaults.test.py` 为 17 项通过；`image/tests/image-inputs.test.py` 为 8 项通过。`image/tests/orca-real.test.py` 在当前环境按既有规则 4 项跳过（没有真包）。`bash -n image/bin/*.sh` 与 `git diff --check` 通过。

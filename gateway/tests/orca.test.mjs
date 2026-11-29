@@ -9,12 +9,13 @@ import { allowedUpgradeOrigin } from '../ws-origin.mjs';
 function fixture({ user = { slug: 'alice' }, enabled = true } = {}) {
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'orca-gateway-')), 'desktop.json');
   const calls = [];
+  const logs = [];
   const organization = { features: { orca: { enabled, users: ['alice'], port: 6768 } }, server: { publicHost: 'workspace.test', publicOrigin: 'https://workspace.test' }, runtime: { uid: 1001, stateDirectory: os.tmpdir() } };
   const runtime = { address: async () => ({ host: '127.0.0.1', port: 6768 }), exec: async (_slug, cmd) => { calls.push(cmd); return { exitCode: 0, stdout: JSON.stringify({ webClientUrl: 'https://workspace.test/_wp/orca/web-index.html#pairing=opaque', pairingUrl: 'wss://workspace.test/opaque' }) }; } };
-  const gateway = createOrcaGateway({ organization, runtime, userFor: () => ({ user }), stateFile });
+  const gateway = createOrcaGateway({ organization, runtime, userFor: () => ({ user }), stateFile, log: message => logs.push(message) });
   const request = (url, options = {}) => ({ method: options.method || 'GET', url, headers: options.headers || {} });
   const response = () => ({ status: 0, headers: {}, body: '', writeHead(status, headers) { this.status = status; this.headers = headers; }, end(body = '') { this.body = String(body); } });
-  return { gateway, calls, request, response, stateFile, users: [user], organization, runtime };
+  return { gateway, calls, logs, request, response, stateFile, users: [user], organization, runtime };
 }
 
 test('Orca requires a session and gives disabled users a clear page', async () => {
@@ -70,6 +71,18 @@ test('pair uses the container user and returns only pair fields', async () => {
   assert.deepEqual(f.calls[0].slice(0, 2), ['orca', 'pair']); assert.equal(f.calls[0].at(-1), '--json');
 });
 
+test('pair failure logs only the user, action, and CLI status', async () => {
+  const f = fixture();
+  const secret = 'wss://workspace.test/_wp/orca/#pairing=do-not-log';
+  f.runtime.exec = async () => ({ exitCode: 7, stdout: JSON.stringify({ error: { code: 'runtime_unavailable', message: secret } }) });
+  const out = f.response();
+  await f.gateway.handle(f.request('/_wp/orca/pair', { method: 'POST', headers: { origin: 'https://workspace.test' } }), out, new URL('https://workspace.test/_wp/orca/pair'), f.users);
+  assert.equal(out.status, 503);
+  assert.equal(f.logs.length, 1);
+  assert.match(f.logs[0], /user=alice action=pair status=exit:7/);
+  assert.doesNotMatch(f.logs[0], /do-not-log|runtime_unavailable/);
+});
+
 test('completed pages are terminal and revoke is POST-only with CSRF', async () => {
   const f = fixture();
   const page = f.response();
@@ -93,6 +106,10 @@ test('desktop pair and generate are POST-only, CSRF-protected, and the page uses
   const page = f.response();
   await f.gateway.handle(f.request('/_wp/orca/desktop'), page, new URL('https://workspace.test/_wp/orca/desktop'), f.users);
   assert.match(page.body, /credentials:'same-origin'/); assert.match(page.body, /desktop\/pair/); assert.doesNotMatch(page.body, /orca:\/\/pair|opaque/);
+  assert.match(page.body, /作废并重新生成/);
+  assert.match(page.body, /已作废，生成新链接失败，请重试/);
+  assert.match(page.body, /const revoked=await fetch\('\/\_wp\/orca\/desktop\/revoke'/);
+  assert.match(page.body, /if\(!revoked\.ok\).*await create\(\)/s);
 });
 
 test('desktop secret state contains only a hash, valid secret HTTP is always 404, and pair failure keeps old state', async () => {

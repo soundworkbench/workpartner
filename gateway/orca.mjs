@@ -61,26 +61,61 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
     if (!result) throw new Error('Orca 尚未就绪');
     return result;
   }
-  async function pair(user, addressValue) {
-    const result = await runtime.exec(user.slug, ['orca', 'pair', '--address', addressValue, '--rotate', '--json'], {
-      ...(uid !== undefined ? { user: String(uid) } : {}), timeout: 30000,
-    });
-    if (result.exitCode !== 0) throw new Error('Orca 配对失败');
+  function statusOf(result, fallback = 'unknown') {
+    const exitCode = result?.exitCode;
+    if (Number.isInteger(exitCode) && exitCode !== 0) return `exit:${exitCode}`;
+    try {
+      const parsed = JSON.parse(result?.stdout || '');
+      const code = parsed?.error?.code || parsed?.result?.error?.code;
+      if (typeof code === 'string' && /^[A-Za-z0-9_.-]+$/.test(code)) return `code:${code}`;
+    } catch { /* The caller gets a stable status without exposing CLI output. */ }
+    return fallback;
+  }
+  function failure(user, action, result, fallback) {
+    log(`orca failure user=${user.slug} action=${action} status=${statusOf(result, fallback)}`);
+  }
+  async function pair(user, addressValue, action = 'pair') {
+    let result;
+    try {
+      result = await runtime.exec(user.slug, ['orca', 'pair', '--address', addressValue, '--rotate', '--json'], {
+        ...(uid !== undefined ? { user: String(uid) } : {}), timeout: 30000,
+      });
+    } catch (error) {
+      failure(user, action, error, `error:${/^[A-Za-z0-9_.-]+$/.test(String(error?.code || '')) ? error.code : 'runtime'}`);
+      throw new Error('Orca 配对失败');
+    }
+    if (result?.exitCode !== 0) {
+      failure(user, action, result);
+      throw new Error('Orca 配对失败');
+    }
     let value;
     try {
       const parsed = JSON.parse(result.stdout);
       value = parsed?.result && typeof parsed.result === 'object' ? parsed.result : parsed;
-    } catch { throw new Error('Orca 配对返回无效结果'); }
+    } catch {
+      failure(user, action, result, 'invalid_json');
+      throw new Error('Orca 配对返回无效结果');
+    }
     const fields = {};
     for (const key of ['pairingUrl', 'endpoint', 'deviceId', 'webClientUrl']) if (typeof value[key] === 'string') fields[key] = value[key];
     if (!fields.webClientUrl && fields.pairingUrl) fields.webClientUrl = `${origin}${prefix}web-index.html#pairing=${fields.pairingUrl}`;
-    if (!fields.webClientUrl && !fields.pairingUrl) throw new Error('Orca 配对返回缺少链接');
+    if (!fields.webClientUrl && !fields.pairingUrl) {
+      failure(user, action, result, 'missing_link');
+      throw new Error('Orca 配对返回缺少链接');
+    }
     return fields;
   }
   async function desktopPair(user) {
     const secret = crypto.randomBytes(32).toString('base64url');
-    const result = await pair(user, `wss://${host}${desktopPrefix}${secret}/`);
-    state.set(user.slug, crypto.createHash('sha256').update(secret).digest('hex')); save();
+    const result = await pair(user, `wss://${host}${desktopPrefix}${secret}/`, 'desktop-pair');
+    const previous = state.get(user.slug);
+    state.set(user.slug, crypto.createHash('sha256').update(secret).digest('hex'));
+    try { save(); }
+    catch (error) {
+      if (previous === undefined) state.delete(user.slug); else state.set(user.slug, previous);
+      failure(user, 'desktop-pair', error, `error:${/^[A-Za-z0-9_.-]+$/.test(String(error?.code || '')) ? error.code : 'state'}`);
+      throw new Error('Orca 配对状态保存失败');
+    }
     return result;
   }
   function writePage(res, status, title, body) {
@@ -133,7 +168,7 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
       catch { return json(res, 503, { error: 'Orca 暂未就绪，请稍后重试' }); }
     }
     if (path === '/_wp/orca/desktop' && req.method === 'GET') {
-      return writePage(res, 200, 'Orca Mac 接入', `<ol style="text-align:left"><li>从<a href="https://github.com/stablyai/orca/releases" rel="noreferrer">官方发布页</a>下载安装。</li><li>打开 Settings → Remote Orca Servers。</li><li>点击 Add server，粘贴生成的链接。</li></ol><p><button id="orca-generate">生成 Mac 接入链接</button> <button id="orca-revoke">作废旧链接</button></p><p id="orca-result" aria-live="polite"></p><script>(()=>{const result=document.querySelector('#orca-result');const generate=document.querySelector('#orca-generate');const revoke=document.querySelector('#orca-revoke');generate.onclick=async()=>{generate.disabled=true;result.textContent='正在生成…';try{const response=await fetch('${prefix}desktop/pair',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json','x-requested-with':'fetch'}});const value=await response.json().catch(()=>null);if(!response.ok||!value?.pairingUrl)throw new Error('pair failed');const link=document.createElement('a');link.href=value.pairingUrl;link.textContent=value.pairingUrl;link.rel='noreferrer';result.replaceChildren(document.createTextNode('请复制链接：'),link)}catch{result.textContent='Orca 暂未就绪，请稍后重试。'}finally{generate.disabled=false}};revoke.onclick=async()=>{const response=await fetch('${prefix}desktop/revoke',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json','x-requested-with':'fetch'}});result.textContent=response.ok?'已作废':'作废失败'};})()</script>`);
+      return writePage(res, 200, 'Orca Mac 接入', `<ol style="text-align:left"><li>从<a href="https://github.com/stablyai/orca/releases" rel="noreferrer">官方发布页</a>下载安装。</li><li>打开 Settings → Remote Orca Servers。</li><li>点击 Add server，粘贴生成的链接。</li></ol><p><button id="orca-generate">生成 Mac 接入链接</button> <button id="orca-revoke">作废并重新生成</button></p><p id="orca-result" aria-live="polite"></p><script>(()=>{const result=document.querySelector('#orca-result');const generate=document.querySelector('#orca-generate');const revoke=document.querySelector('#orca-revoke');const headers={'content-type':'application/json','x-requested-with':'fetch'};const showLink=value=>{const link=document.createElement('a');link.href=value.pairingUrl;link.textContent=value.pairingUrl;link.rel='noreferrer';result.replaceChildren(document.createTextNode('请复制链接：'),link)};const create=async()=>{const response=await fetch('${prefix}desktop/pair',{method:'POST',credentials:'same-origin',headers});const value=await response.json().catch(()=>null);if(!response.ok||!value?.pairingUrl)throw new Error('pair failed');showLink(value)};generate.onclick=async()=>{generate.disabled=true;result.textContent='正在生成…';try{await create()}catch{result.textContent='Orca 暂未就绪，请稍后重试。'}finally{generate.disabled=false}};revoke.onclick=async()=>{revoke.disabled=true;result.textContent='正在作废并重新生成…';try{const revoked=await fetch('${prefix}desktop/revoke',{method:'POST',credentials:'same-origin',headers});if(!revoked.ok){result.textContent='作废失败，请重试';return}try{await create()}catch{result.textContent='已作废，生成新链接失败，请重试'}}catch{result.textContent='作废失败，请重试'}finally{revoke.disabled=false}};})()</script>`);
     }
     if (path === '/_wp/orca/desktop/pair' || path === '/_wp/orca/desktop/generate') {
       if (req.method !== 'POST') { res.writeHead(405, { ...noStore, allow: 'POST' }); res.end(); return true; }
@@ -146,7 +181,13 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
     if (path === '/_wp/orca/desktop/revoke' && req.method !== 'POST') { res.writeHead(404, noStore); res.end(); return true; }
     if (path === '/_wp/orca/desktop/revoke' && req.method === 'POST') {
       if (!csrf(req)) { res.writeHead(403, noStore); res.end(); return true; }
-      state.delete(user.slug); save(); return json(res, 200, { ok: true });
+      const previous = state.get(user.slug);
+      try { state.delete(user.slug); save(); return json(res, 200, { ok: true }); }
+      catch (error) {
+        if (previous !== undefined) state.set(user.slug, previous);
+        failure(user, 'desktop-revoke', error, `error:${/^[A-Za-z0-9_.-]+$/.test(String(error?.code || '')) ? error.code : 'state'}`);
+        return json(res, 503, { error: '作废失败，请稍后重试' });
+      }
     }
     const upstreamPath = safeUpstreamPath(req.url, prefix);
     if (!upstreamPath) { res.writeHead(404, noStore); res.end(); return true; }

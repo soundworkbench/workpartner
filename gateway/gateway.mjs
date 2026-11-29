@@ -42,7 +42,10 @@ if (migration.kind === 'docker' && Object.keys(organization.runtime.k8s?.userIma
   console.warn('runtime.k8s.userImages is only supported on Kubernetes; ignoring it for Docker');
 }
 const runtime = migration.guardRuntime(createRuntime(organization), users);
-const orca = createOrcaGateway({ organization, runtime, userFor: req => userFor(req), uid: organization.runtime.uid });
+const orca = createOrcaGateway({
+  organization, runtime, userFor: req => userFor(req), uid: organization.runtime.uid,
+  log: message => console.warn(`[orca] ${message}`),
+});
 const legacyRuntime = migration.kind === 'k8s' ? undefined : migration.guardRuntime(createLegacyRuntime(organization), users);
 const aionui = createAionui({
   runtime, owns: migration.owns, kind: migration.kind, modelConfig: slug => nextModelConfig(organizationData(), {}, slug), image: organization.runtime.nextImage,

@@ -258,11 +258,12 @@ class OrcaRealTest(unittest.TestCase):
         self.env.pop('ORCA_USER_DATA_PATH', None)
         self.env.update(
             HOME=str(self.home),
-            PATH=f"{ORCA_BIN.parent}:{self.env.get('PATH', '')}",
+            PATH=f"{ROOT / 'image/bin'}:{ORCA_BIN.parent}:{self.env.get('PATH', '')}",
             WP_ORCA="1",
             WP_ORCA_PORT=str(self.port),
             WP_ORCA_ADDRESS=self.address,
             WP_ORCA_BIN=str(ORCA_BIN),
+            ORCA_REAL_BIN=str(ORCA_BIN),
             ORCA_USER_DATA=str(self.data),
             ORCA_LOG_DIR=str(self.logs),
         )
@@ -325,8 +326,8 @@ class OrcaRealTest(unittest.TestCase):
 
     def pair(self):
         result = subprocess.run(
-            [str(ORCA_BIN), "pair", "--address", self.address, "--rotate", "--json"],
-            env={**self.env, 'ORCA_USER_DATA_PATH': str(self.data)},
+            ["orca", "pair", "--address", self.address, "--rotate", "--json"],
+            env=self.env,
             cwd=ROOT,
             text=True,
             capture_output=True,
@@ -339,6 +340,7 @@ class OrcaRealTest(unittest.TestCase):
             result_data = payload["result"]
         except (ValueError, KeyError, TypeError):
             self.fail("orca pair did not return JSON result")
+        self.assertIs(payload.get("ok"), True)
         self.assertIsInstance(result_data.get("pairingUrl"), str)
         self.assertIsInstance(result_data.get("webClientUrl"), str)
         self.assertTrue(urlsplit(result_data["webClientUrl"]).path.startswith(PREFIX))
