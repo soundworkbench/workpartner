@@ -4,6 +4,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 : "${PKG:?Set PKG to the verified downloader output directory}"
 python3 -I "$ROOT/tools/download-inputs.py" "$ROOT/image/third-party.lock.json" "$PKG" --verify-bridge
+python3 -I "$ROOT/tools/download-inputs.py" "$ROOT/image/third-party.lock.json" "$PKG" --verify-orca
 PREPARE_ONLY=false
 if [ "${1:-}" = --prepare-only ]; then
   [ "$#" -eq 2 ] || { echo 'Usage: image/build.sh --prepare-only NEW_DIRECTORY' >&2; exit 1; }
@@ -30,6 +31,7 @@ cp "$ROOT/image/streaming/smooth-text.mjs" "$CTX/streaming/"
 # Cached packages may come from a private umask; the runtime user must traverse them.
 chmod -R a+rX "$CTX/pkg/aionui-web"
 chmod 755 "$CTX/pkg/claude" "$CTX/pkg/cc-connect" "$CTX/pkg/officecli" "$CTX/pkg/codex" "$CTX/pkg/codex-code-mode-host"
+chmod -R a+rX "$CTX/pkg/orca"
 if [ "$PREPARE_ONLY" = true ]; then
   printf 'Prepared image context: %s\n' "$CTX"
   exit 0

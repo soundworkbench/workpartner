@@ -1,0 +1,118 @@
+#!/bin/bash
+
+# Start Orca only when the organization has enabled it.  This file is sourced
+# by start.sh so the supervisor can be exercised without starting the whole
+# image in the image tests.
+start_orca() {
+  local data_root=/data/.orca log_dir lock_file bind address port orca_bin orca_path orca_root web_root
+  data_root=${ORCA_USER_DATA:-$data_root}
+  log_dir=${ORCA_LOG_DIR:-/data/.orca-logs}
+  bind=''
+  if command -v ip >/dev/null 2>&1; then
+    bind=$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR == 1 { sub(/\/.*/, "", $4); print $4; exit }')
+  fi
+  if [ -z "$bind" ]; then
+    bind=$(hostname -i 2>/dev/null | tr ' ' '\n' | awk '$1 !~ /^127\./ && $1 != "::1" { print; exit }')
+  fi
+  [ -n "$bind" ] || bind=127.0.0.1
+  port=${WP_ORCA_PORT:-6768}
+  address=${WP_ORCA_ADDRESS:-$bind}
+  orca_bin=${WP_ORCA_BIN:-orca}
+  orca_path=$(command -v "$orca_bin" 2>/dev/null || printf '%s' "$orca_bin")
+  orca_root=''
+  if command -v readlink >/dev/null 2>&1; then
+    orca_root=$(dirname "$(dirname "$(readlink -f -- "$orca_path" 2>/dev/null || printf '%s' "$orca_path")")")
+  fi
+  web_root=${ORCA_WEB_CLIENT_ROOT:-}
+  if [ -z "$web_root" ] && [ -f "$orca_root/out/web/web-index.html" ]; then
+    web_root="$orca_root/out/web"
+  fi
+  mkdir -p "$data_root" "$log_dir" || return 1
+  chmod 700 "$data_root" "$log_dir" 2>/dev/null || true
+  # Orca writes a JSON lock containing its pid. Only remove it after proving
+  # that the recorded pid no longer exists; a live pid is never touched.
+  lock_file=${ORCA_LOCK_FILE:-${HOME:-/data}/.config/orca/orcad.lock}
+  # Older wrappers used ORCA_USER_DATA/orcad.lock; inspect that location too
+  # so upgrades clean up either form without ever deleting a live lock.
+  for lock_file in "$lock_file" "$data_root/orcad.lock"; do
+    [ -f "$lock_file" ] || continue
+    local lock_pid=''
+    lock_pid=$(python3 -I - "$lock_file" <<'PY'
+import json, sys
+try:
+    value = json.load(open(sys.argv[1], encoding='utf-8')).get('pid')
+    if isinstance(value, int) and value > 0:
+        print(value)
+except (OSError, ValueError, TypeError):
+    pass
+PY
+    )
+    if [ -n "$lock_pid" ]; then
+      if kill -0 "$lock_pid" 2>/dev/null; then
+        echo "Orca lock belongs to live pid $lock_pid; leaving it in place" >&2
+      else
+        # kill -0 returns the same status for ESRCH and EPERM.  A visible
+        # /proc entry means the pid still exists and the lock is not stale.
+        if [ -e "/proc/$lock_pid" ]; then
+          echo "Orca lock pid $lock_pid exists but is not signalable; leaving it in place" >&2
+        else
+          rm -f -- "$lock_file"
+        fi
+      fi
+    fi
+  done
+  export ORCA_USER_DATA="$data_root" ORCA_SERVE_RUNTIME=orcad
+  if [ -n "$web_root" ]; then
+    # The packaged CLI discovers this hidden option from the app root. Keep
+    # the public `orca serve` command unchanged while enabling webClientUrl.
+    if [ "$web_root" = "$orca_root/out/web" ]; then
+      export ORCA_SERVE_SUPERVISOR_APP_ROOT="$orca_root"
+    elif [ -f "$web_root/web-index.html" ]; then
+      export ORCA_SERVE_SUPERVISOR_APP_ROOT="$(dirname "$(dirname "$web_root")")"
+    fi
+  fi
+  (
+    local delay=5 began status child_pid='' stopping=0
+    stop_orcad() {
+      stopping=1
+      if [ -n "$child_pid" ]; then
+        # setsid makes the daemon the process-group leader; the fallback also
+        # handles minimal test environments without setsid.
+        kill -TERM -- "-$child_pid" 2>/dev/null || kill -TERM "$child_pid" 2>/dev/null || true
+        local deadline=$((SECONDS + 10))
+        while kill -0 "$child_pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+          sleep 0.1
+        done
+        if kill -0 "$child_pid" 2>/dev/null; then
+          kill -KILL -- "-$child_pid" 2>/dev/null || kill -KILL "$child_pid" 2>/dev/null || true
+        fi
+      fi
+    }
+    trap stop_orcad TERM INT
+    while :; do
+      began=$SECONDS
+      if command -v setsid >/dev/null 2>&1; then
+        setsid "$orca_bin" serve --bind "$bind" --port "$port" --pairing-address "$address" --refuse-public \
+          > >(sed -u -E '/[Pp]airing[[:space:]_-]*[Uu][Rr][Ll]|[Ww]eb client [Uu][Rr][Ll]:|pairing=/d' >> "$log_dir/serve.log") 2>&1 &
+      else
+        "$orca_bin" serve --bind "$bind" --port "$port" --pairing-address "$address" --refuse-public \
+          > >(sed -u -E '/[Pp]airing[[:space:]_-]*[Uu][Rr][Ll]|[Ww]eb client [Uu][Rr][Ll]:|pairing=/d' >> "$log_dir/serve.log") 2>&1 &
+      fi
+      child_pid=$!
+      wait "$child_pid"; status=$?
+      child_pid=''
+      [ "$stopping" -eq 1 ] && exit 0
+      if [ $((SECONDS - began)) -ge 300 ]; then delay=5; fi
+      echo "$(date '+%F %T') orcad exited (status $status), retrying in ${delay}s" >> "$log_dir/serve.log"
+      sleep "$delay"
+      delay=$((delay * 2 > 60 ? 60 : delay * 2))
+    done
+  ) &
+  orca_supervisor_pid=$!
+}
+
+start_orca_if_enabled() {
+  if [ "${WP_ORCA:-}" = 1 ]; then
+    start_orca || echo "警告：Orca 未能启动监督器，继续启动其他服务" >&2
+  fi
+}

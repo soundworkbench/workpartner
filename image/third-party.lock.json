@@ -17,12 +17,31 @@
     },
     {
       "destination": "cc-connect",
-      "version": "2.3.0",
-      "url": "https://github.com/soundworkbench/cc-connect/releases/download/v2.3.0/cc-connect-v2.3.0-linux-amd64",
+      "version": "2.4.0",
+      "url": "https://github.com/soundworkbench/cc-connect/releases/download/v2.4.0/cc-connect-v2.4.0-linux-amd64",
       "format": "file",
-      "release": "https://github.com/soundworkbench/cc-connect/releases/tag/v2.3.0",
-      "sha256": "a6008c8b1e00911f1b4e0dbfe2b9d393cd37551f33d89d76a2436bcb377bb823",
-      "bytes": 56852664
+      "release": "https://github.com/soundworkbench/cc-connect/releases/tag/v2.4.0",
+      "sha256": "16c7e4073fd91773a1744f7ae2ae8a4bb3dae51b9ab1cd4cce54a2ce087948d9",
+      "bytes": 57340088
+    },
+    {
+      "destination": "orca",
+      "version": "1.4.281",
+      "url": "https://github.com/stablyai/orca/releases/download/v1.4.281/orca-server-linux-x64.tar.gz",
+      "format": "tar",
+      "stripComponents": 1,
+      "release": "https://github.com/stablyai/orca/releases/tag/v1.4.281",
+      "sha256": "5076e46d55d4221e55d2b3eec307be37c1f55a645b6535bb4b2fef378a759620",
+      "bytes": 71915437
+    },
+    {
+      "destination": "orca-web",
+      "version": "1.4.281",
+      "url": "https://github.com/stablyai/orca/releases/download/v1.4.281/orca-ide_1.4.281_amd64.deb",
+      "format": "deb-renderer",
+      "release": "https://github.com/stablyai/orca/releases/tag/v1.4.281",
+      "sha256": "5155625ba9320909b43092e764c5e0b7fd6d2f175b55d1b458590e5bd116742d",
+      "bytes": 225495568
     },
     {
       "destination": "officecli",

@@ -24,6 +24,27 @@ instructions = module('wp-sync-instructions')
 
 
 class InputsTest(unittest.TestCase):
+    def test_orca_and_bridge_inputs_are_pinned_to_offline_fixtures(self):
+        lock = json.loads((ROOT / 'third-party.lock.json').read_text())
+        entries = {entry['destination']: entry for entry in lock['artifacts']}
+        self.assertEqual(entries['cc-connect']['version'], '2.4.0')
+        self.assertEqual(entries['cc-connect']['sha256'], '16c7e4073fd91773a1744f7ae2ae8a4bb3dae51b9ab1cd4cce54a2ce087948d9')
+        self.assertEqual(entries['cc-connect']['bytes'], 57340088)
+        orca = entries['orca']
+        self.assertEqual((orca['version'], orca['format'], orca['stripComponents']), ('1.4.281', 'tar', 1))
+        self.assertEqual(orca['sha256'], '5076e46d55d4221e55d2b3eec307be37c1f55a645b6535bb4b2fef378a759620')
+        self.assertEqual(orca['bytes'], 71915437)
+        web = entries['orca-web']
+        self.assertEqual((web['version'], web['format']), ('1.4.281', 'deb-renderer'))
+        self.assertEqual(web['sha256'], '5155625ba9320909b43092e764c5e0b7fd6d2f175b55d1b458590e5bd116742d')
+        self.assertEqual(web['bytes'], 225495568)
+        for path, digest in ((Path('/tmp/orca-inputs/cc-connect-v2.4.0-linux-amd64'), entries['cc-connect']['sha256']),
+                             (Path('/tmp/orca-inputs/orca-server-linux-x64.tar.gz'), orca['sha256'])):
+            if path.is_file():
+                import hashlib
+                with path.open('rb') as payload:
+                    self.assertEqual(hashlib.file_digest(payload, 'sha256').hexdigest(), digest)
+
     def test_baseline_install_preserves_personal_settings_and_is_repeatable(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
