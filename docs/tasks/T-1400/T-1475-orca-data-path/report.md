@@ -86,3 +86,29 @@ tests=5 failures=0 errors=0 skipped=2
 ```
 
 `node --test gateway/tests/orca*.test.mjs` 通过 12 项；`image/tests/orca-supervisor.test.py` 通过 6 项；`image/tests/orca-real.test.py` 在当前环境按既有规则跳过 4 项（没有真包）；`bash -n image/bin/*.sh` 与 `git diff --check` 通过。
+
+## 第 4 轮：真包测试统一数据根环境
+
+本轮只调整 `image/tests/orca-provision.test.py`：真包测试启动 `orcad` 和执行
+`bots()` 查询时都设置 `ORCA_USER_DATA_PATH` 为临时数据目录，与
+`ORCA_USER_DATA` 和 provision 使用的数据根一致。provision 子进程改用独立的
+`provision_env`，移除 `ORCA_USER_DATA_PATH`，保留只传 `ORCA_USER_DATA` 的回归覆盖；
+失败重试场景也沿用该环境。persona 文件断言同步读取统一数据根下的 `bots` 目录。
+
+本轮验收：
+
+```text
+python3 image/tests/orca-provision.test.py
+Ran 5 tests in 0.337s
+OK (skipped=2)
+
+node --test gateway/tests/orca*.test.mjs
+12 tests passed
+
+python3 image/tests/orca-supervisor.test.py
+Ran 6 tests in 21.000s
+OK
+```
+
+真包测试因 Orca 1.4.281 和 Chromium 不可用按规则跳过 2 项；`bash -n image/bin/*.sh`
+与 `git diff --check` 通过。
