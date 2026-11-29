@@ -31,11 +31,8 @@ start_orca() {
   chmod 700 "$data_root" "$log_dir" 2>/dev/null || true
   # Orca writes a JSON lock containing its pid. Only remove it after proving
   # that the recorded pid no longer exists; a live pid is never touched.
-  lock_file=${ORCA_LOCK_FILE:-${HOME:-/data}/.config/orca/orcad.lock}
-  # Older wrappers used ORCA_USER_DATA/orcad.lock; inspect that location too
-  # so upgrades clean up either form without ever deleting a live lock.
-  for lock_file in "$lock_file" "$data_root/orcad.lock"; do
-    [ -f "$lock_file" ] || continue
+  lock_file="$data_root/orcad.lock"
+  if [ -f "$lock_file" ]; then
     local lock_pid=''
     lock_pid=$(python3 -I - "$lock_file" <<'PY'
 import json, sys
@@ -60,19 +57,24 @@ PY
         fi
       fi
     fi
-  done
-  export ORCA_USER_DATA="$data_root" ORCA_SERVE_RUNTIME=orcad
-  export WP_ORCA_LOCAL_HOST="$bind"
-  if [ -n "$web_root" ]; then
-    # The packaged CLI discovers this hidden option from the app root. Keep
-    # the public `orca serve` command unchanged while enabling webClientUrl.
-    if [ "$web_root" = "$orca_root/out/web" ]; then
-      export ORCA_SERVE_SUPERVISOR_APP_ROOT="$orca_root"
-    elif [ -f "$web_root/web-index.html" ]; then
-      export ORCA_SERVE_SUPERVISOR_APP_ROOT="$(dirname "$(dirname "$web_root")")"
-    fi
   fi
+  # Provisioning needs the address selected from the container's real
+  # interface; keep it available only while Orca is enabled.
+  export WP_ORCA_LOCAL_HOST="$bind"
   (
+    export ORCA_USER_DATA="$data_root" ORCA_SERVE_RUNTIME=orcad
+    # The 1.4.281 CLI selects its daemon data root through this variable.
+    export ORCA_USER_DATA_PATH="$data_root"
+    export DO_NOT_TRACK=1 ORCA_TELEMETRY_DISABLED=1 IS_SANDBOX=1
+    if [ -n "$web_root" ]; then
+      # The packaged CLI discovers this hidden option from the app root. Keep
+      # the public `orca serve` command unchanged while enabling webClientUrl.
+      if [ "$web_root" = "$orca_root/out/web" ]; then
+        export ORCA_SERVE_SUPERVISOR_APP_ROOT="$orca_root"
+      elif [ -f "$web_root/web-index.html" ]; then
+        export ORCA_SERVE_SUPERVISOR_APP_ROOT="$(dirname "$(dirname "$web_root")")"
+      fi
+    fi
     local delay=5 began status child_pid='' stopping=0
     stop_orcad() {
       stopping=1

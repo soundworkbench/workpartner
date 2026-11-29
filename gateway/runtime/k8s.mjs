@@ -261,6 +261,7 @@ export function createK8sRuntime(o = {}) {
           resources: { requests: { storage: o.dataVolumeSize ?? '20Gi' } } } });
       const oldwork = await c.get(`${core}/persistentvolumeclaims/${n.oldwork}`);
       const spec = podSpec(image, n, pvc, systemNamespace(c), oldwork);
+      const orcaEnabled = o.orca?.enabled && (o.orca.users?.includes('*') || o.orca.users?.includes(slug));
       const overrides = o.userResources?.[slug] ?? {};
       for (const resource of ['memory', 'cpu']) for (const kind of ['limits', 'requests']) {
         const value = overrides[kind === 'limits' ? resource : `${resource}Request`];
@@ -271,6 +272,11 @@ export function createK8sRuntime(o = {}) {
       spec.containers[0].env = [
         { name: o.modelBaseEnvironment ?? 'MODEL_BASE_URL', value: String(o.modelBaseUrl) },
         { name: 'PARTNER_USER_NAME', value: user.name || '' },
+        ...(orcaEnabled ? [
+          { name: 'WP_ORCA', value: '1' },
+          { name: 'WP_ORCA_PORT', value: String(o.orca.port ?? 6768) },
+          { name: 'WP_ORCA_ADDRESS', value: `wss://${o.orca.publicHost}/_wp/orca/` },
+        ] : []),
         ...(o.sharedSkills ? [
           { name: 'WORKPARTNER_SHARED_SKILLS', value: o.sharedSkills.container },
           { name: 'WORKPARTNER_MARKET_PREINSTALLED', value: JSON.stringify(o.sharedSkills.preinstalled) },

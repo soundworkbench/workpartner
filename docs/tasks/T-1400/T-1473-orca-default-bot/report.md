@@ -196,3 +196,38 @@ baseline=HEAD disabled_bridge_byte_comparisons=3 differences=0
 - 与 T-1472 协调可选 `features.orca.defaultBot`、`features.orca.feishuBridge` 配置，保留监督器的本地地址传递与后台开通调用；本任务未改 gateway/org。
 - 演练组织启用 WP_ORCA 和飞书桥后，用真实飞书账号发一条消息，在 Orca 默认机器人的会话中确认消息及最终回复。本地已验证 adapter 配置与重载，未使用外部飞书凭据发送消息。
 - 部署、发布镜像、git 提交由协调者处理。Orca 升级须重跑真包测试，当前网页控件、注册表格式及配对行为绑定 1.4.281。
+
+## 第 2 轮：合并冲突处理
+
+本轮只处理与 `origin/main` 合并产生的冲突，没有新增产品逻辑。各文件取舍如下：
+
+| 冲突文件 | 处理 |
+| --- | --- |
+| `docs/specs/2026-11-29-orca.md` | 保留 main 的 T-1471 版本描述，再追加本分支的 T-1473 实际实现段落。 |
+| `docs/tasks/T-1400/T-1471-orca-image/report.md` | 完整采用 main 的报告，保留 T-1471 第 5 轮关于 `ORCA_USER_DATA`、进程树、环境隔离、Playwright Chromium 和 manifest 摘要校验的结论。 |
+| `image/bin/orca-supervisor.sh` | 采用 main 的数据根、`ORCA_USER_DATA_PATH`、锁校验、进程组终止和监督器内 Orca 环境变量；补回本分支的 `WP_ORCA_LOCAL_HOST` 以及后台 `wp-orca-provision` 调用。 |
+| `image/bin/start.sh` | 保留 main 入口，补回开通任务 PID 的初始化、等待和退出回收。 |
+| `image/tests/image-inputs.test.py` | 完整采用 main，保留 manifestSha256 与输入校验测试。 |
+| `image/tests/orca-real.test.py` | 完整采用 main，保留真实进程树、锁路径和 Playwright Chromium 查找测试。无真包时按测试自身规则跳过。 |
+| `image/tests/orca-supervisor.test.py` | 保留 main 的环境隔离、进程树、EPERM 和锁路径断言，补回默认机器人开通程序未启用/启用的断言。 |
+| `image/third-party.lock.json` | 直接采用 main，保留 Orca 服务端和网页包的 `manifestSha256`。 |
+| `tools/download-inputs.py` | 直接采用 main，保留 manifest 整体摘要复验。 |
+
+同时清除了 main 已移除的 Dockerfile 全局 Orca 环境变量，确保它们只在监督器子进程中导出。
+
+验证命令与结果：
+
+```text
+bash -n image/bin/orca-supervisor.sh image/bin/start.sh
+python3 -m py_compile image/tests/orca-supervisor.test.py image/tests/orca-real.test.py image/tests/image-inputs.test.py image/tests/orca-provision.test.py   OK
+python3 image/tests/orca-supervisor.test.py                                                                              Ran 4, OK
+python3 image/tests/orca-real.test.py                                                                                     Ran 5, OK (4 skipped: no real package)
+python3 image/tests/orca-provision.test.py                                                                                2 skipped: no real package and Chromium
+python3 image/tests/bridge-defaults.test.py                                                                               Ran 17, OK
+python3 image/tests/image-inputs.test.py                                                                                  Ran 8, OK
+node --test gateway/tests/orca.test.mjs                                                                                   pass
+```
+
+按要求运行完整 `node --test gateway/tests/orca*.test.mjs` 时，`orca.test.mjs` 通过；`orca-e2e.test.mjs` 使用本地 1.4.281 包直接启动 orcad，未复用镜像监督器的完整启动环境，orcad 报 `bundled runtime returned invalid readiness identity` 并以状态 78 退出。该测试文件不在本轮冲突列表内，本轮未改动其测试逻辑。
+
+最后分别用 `rg -n '^<<<<<<<|^=======|^>>>>>>>' --glob '!node_modules/**' .` 检查三种标记，确认仓库无行首冲突标记；`git diff --check` 通过。

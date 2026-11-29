@@ -98,7 +98,6 @@ ENV PATH=/opt/workpartner/bin:/opt/claude/bin:/opt/playwright/bin:/data/.local/b
     WORKPARTNER_ORG_DIR=/opt/workpartner/organization/selected \
     HOME=/data \
     PIP_BREAK_SYSTEM_PACKAGES=1
-ENV ORCA_SERVE_RUNTIME=orcad DO_NOT_TRACK=1 ORCA_TELEMETRY_DISABLED=1 IS_SANDBOX=1
 # 省额度(11-20)：子代理一律用 CLAUDE_CODE_SUBAGENT_MODEL(忽略调用时指定的型号)；Claude 压缩窗口 20 万。
 # Codex 系统层配置只给默认值，个人 config.toml 里设了同名项仍以个人为准。
 RUN mkdir -p /etc/codex && printf 'model_auto_compact_token_limit = 200000\n' > /etc/codex/config.toml

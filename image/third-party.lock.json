@@ -32,7 +32,8 @@
       "stripComponents": 1,
       "release": "https://github.com/stablyai/orca/releases/tag/v1.4.281",
       "sha256": "5076e46d55d4221e55d2b3eec307be37c1f55a645b6535bb4b2fef378a759620",
-      "bytes": 71915437
+      "bytes": 71915437,
+      "manifestSha256": "d5cea12f6d6378e34d65c977d1d050dde218ca29f945165f12cdc34ee3d02387"
     },
     {
       "destination": "orca-web",
@@ -41,7 +42,8 @@
       "format": "deb-renderer",
       "release": "https://github.com/stablyai/orca/releases/tag/v1.4.281",
       "sha256": "5155625ba9320909b43092e764c5e0b7fd6d2f175b55d1b458590e5bd116742d",
-      "bytes": 225495568
+      "bytes": 225495568,
+      "manifestSha256": "3c8cb4680065f23ccbacd5ee26b6cec962af943133b97caa8e9cbf5e0506001f"
     },
     {
       "destination": "officecli",

@@ -30,6 +30,9 @@ function context(organization) {
   const entry = deploy.entry || {};
   const paths = deploy.hostPaths || {};
   const storage = deploy.newUserStorage || {};
+  const orca = organization.features?.orca;
+  const orcaEnabled = orca?.enabled === true;
+  const orcaPort = orcaEnabled ? (orca.port ?? 6768) : undefined;
   const systemNamespace = k8s.systemNamespace ?? serviceAccountNamespace();
   const modelAddress = organization.model?.baseUrl;
   const missing = [];
@@ -81,6 +84,7 @@ function context(organization) {
   const selector = value => stringMap(value) && Object.keys(value).length > 0
     && Object.entries(value).every(([key, item]) => labelKey(key) && (item === '' || labelPart(item)));
   const port = value => Number.isInteger(value) && value > 0 && value <= 65535;
+  if (orcaEnabled) check('features.orca.port', port(orcaPort));
   check('runtime.k8s.deploy.asr (expected an object)',
     asr !== null && typeof asr === 'object' && !Array.isArray(asr));
   check('runtime.k8s.deploy.asr.enabled (expected boolean)',
@@ -269,7 +273,9 @@ function context(organization) {
     } : undefined,
     stateHostPath: paths.state, usersHostPath: paths.usersFile,
     secureDirectory: runtime.secureDirectory, stateDirectory: runtime.stateDirectory, usersFile: runtime.usersFile,
-    nextPort: runtime.nextPort, modelName: model.name, modelPort: model.port,
+    nextPort: runtime.nextPort,
+    userIngressPorts: `[{"protocol": "TCP", "port": ${runtime.nextPort}}, {"protocol": "TCP", "port": 3092}${orcaEnabled ? `, {"protocol": "TCP", "port": ${orcaPort}}` : ''}]`,
+    modelName: model.name, modelPort: model.port,
     modelEgressSelector: deploy.modelEgressSelector,
     modelEndpoint,
     modelServiceSpec: {
@@ -306,7 +312,7 @@ export function renderManifests(organization, { only } = {}) {
     const template = readFileSync(new URL(`${name}.yaml.tmpl`, templateDirectory), 'utf8');
     const rendered = template.replace(/\{\{([a-zA-Z]+)\}\}/g, (_, key) => {
       if (values[key] === undefined) throw new Error(`Missing template value: ${key}`);
-      return JSON.stringify(values[key]);
+      return key === 'userIngressPorts' ? values[key] : JSON.stringify(values[key]);
     });
     return rendered.split(/^---\s*$/m).map(document => JSON.parse(document));
   }).filter(object => selected.includes(object.kind.toLowerCase()));

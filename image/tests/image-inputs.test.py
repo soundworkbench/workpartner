@@ -1,10 +1,14 @@
 """Check official source repacking, references, licenses and instruction preservation."""
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import shutil
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -21,6 +25,9 @@ def module(name):
 
 skills = module('wp-feishu-skills')
 instructions = module('wp-sync-instructions')
+spec = importlib.util.spec_from_file_location('download_inputs', ROOT.parent / 'tools/download-inputs.py')
+downloads = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(downloads)
 
 
 class InputsTest(unittest.TestCase):
@@ -38,12 +45,54 @@ class InputsTest(unittest.TestCase):
         self.assertEqual((web['version'], web['format']), ('1.4.281', 'deb-renderer'))
         self.assertEqual(web['sha256'], '5155625ba9320909b43092e764c5e0b7fd6d2f175b55d1b458590e5bd116742d')
         self.assertEqual(web['bytes'], 225495568)
+        self.assertEqual(web['manifestSha256'], '3c8cb4680065f23ccbacd5ee26b6cec962af943133b97caa8e9cbf5e0506001f')
         for path, digest in ((Path('/tmp/orca-inputs/cc-connect-v2.4.0-linux-amd64'), entries['cc-connect']['sha256']),
                              (Path('/tmp/orca-inputs/orca-server-linux-x64.tar.gz'), orca['sha256'])):
             if path.is_file():
                 import hashlib
                 with path.open('rb') as payload:
                     self.assertEqual(hashlib.file_digest(payload, 'sha256').hexdigest(), digest)
+
+    def test_orca_manifest_and_file_tampering_fail_offline_and_build_verification(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pkg = root / 'pkg'
+            entries = []
+            for name, relative in (('orca', 'orca'), ('orca-web', 'orca/out/web')):
+                target = pkg / relative
+                target.mkdir(parents=True)
+                (target / 'web-index.html').write_text('original')
+                entry = {'destination': name, 'sha256': 'a' * 64, 'bytes': 8}
+                downloads.write_manifest(target, entry, entry['sha256'])
+                manifest = target / '.orca-content-manifest.json'
+                entry['manifestSha256'] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+                entries.append(entry)
+            (pkg / 'cc-connect').write_bytes(b'bridge fixture')
+            entries.append({'destination': 'cc-connect', 'format': 'file', 'version': 'test',
+                            'sha256': hashlib.sha256(b'bridge fixture').hexdigest()})
+            (root / 'image').mkdir()
+            (root / 'tools').mkdir()
+            lock = root / 'image/third-party.lock.json'
+            lock.write_text(json.dumps({'artifacts': entries}))
+            shutil.copy(ROOT / 'build.sh', root / 'image/build.sh')
+            shutil.copy(ROOT.parent / 'tools/download-inputs.py', root / 'tools/download-inputs.py')
+            self.assertTrue(downloads.verify_orca(lock, pkg))
+            web = pkg / 'orca/out/web'
+            (web / 'web-index.html').write_text('tampered')
+            with self.assertRaisesRegex(ValueError, 'replaced or damaged'):
+                downloads.verify_orca(lock, pkg)
+            # Rewriting the adjacent manifest must not authorize new bytes.
+            downloads.write_manifest(web, entries[1], entries[1]['sha256'])
+            commands = [
+                [sys.executable, str(root / 'tools/download-inputs.py'), str(lock), str(pkg), '--verify-orca'],
+                ['bash', str(root / 'image/build.sh'), str(pkg)],
+            ]
+            for command in commands:
+                with self.subTest(command=command[0]):
+                    result = subprocess.run(command, env={**os.environ, 'PKG': str(pkg)},
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('Orca manifest SHA-256 mismatch', result.stderr)
 
     def test_baseline_install_preserves_personal_settings_and_is_repeatable(self):
         with tempfile.TemporaryDirectory() as temporary:

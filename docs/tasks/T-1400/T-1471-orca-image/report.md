@@ -93,3 +93,55 @@ ORCA_REAL_BIN=/tmp/orca-real/orca-v1/bin/orca-ide ORCA_RSS_WAIT_SECONDS=1 \
 
   缩短等待的重复运行同样为 `Ran 3 tests ... OK`；缺少真包时测试只跳过，真包存在但网页、Chromium 或 WS 准备失败会失败。
 - 验证命令：`python3 image/tests/image-inputs.test.py`（7 tests OK）、`python3 image/tests/orca-supervisor.test.py`（3 tests OK）。`bash tools/check.sh` 在进入 `init-hooks.test.py` 前的语法和前置测试通过；该测试有 22 tests、7 个启动状态超时失败。干净 HEAD（main 基线）worktree 重跑同样是 7 个失败（worktree 与 main 对照没有新增失败），因此检查脚本按 `set -e` 未继续到后续 Node 套件。
+
+
+## 第 5 轮
+
+本轮只修改 `image/` 下 Orca 监督器、Dockerfile、锁文件和三套相关测试，以及 `tools/download-inputs.py` 的 manifest 复验；未修改 `gateway/`、`org/`，未作 git 提交。
+
+- 锁文件统一读取 `$ORCA_USER_DATA/orcad.lock`。真包确认 1.4.281 的 CLI 使用 `ORCA_USER_DATA_PATH` 选择数据根，再将其作为 `ORCA_USER_DATA` 传给 daemon；只设置后者会被 CLI 覆盖，落到 HOME 下的旧位置。因此监督器在子进程内将两者对齐。真包测试的启动环境仅设置 `ORCA_USER_DATA`，验证监督器确实完成转换；测试调用独立的 `pair` CLI 时指定相同的 `ORCA_USER_DATA_PATH`。此前报告关于实际锁路径的结论以本轮为准。
+- Chromium 按 `CHROMIUM_BIN` → Playwright 缓存 → 系统 chromium/chromium-browser/google-chrome 查找；兼容 `chrome-linux`、`chrome-linux64`、`PLAYWRIGHT_BROWSERS_PATH` 和镜像 `/opt/ms-playwright`。可通过 `CHROMIUM_BIN` 指向 `image/bin/chromium`。补充优先级和无浏览器用例；有真包却无浏览器仍失败。浏览器断言和超时错误均不输出含配对内容的 DOM 或命令参数。
+- 监督器桩测试同时记录并断言父、子、孙进程退出；真包测试另行快照监督器的全部后代，确认其中含 `cli/index.js`、`orcad-server.js`、`daemon-entry.js`，只向监督器 PID 发 SIGTERM，限时断言所有记录的进程（含启动器/CLI 和后代）从 `/proc` 消失、端口关闭。
+- 删除 Dockerfile 的四项全局 ENV；仅在开启 Orca 后的监督器子进程中设置 `ORCA_SERVE_RUNTIME=orcad`、`DO_NOT_TRACK=1`、`ORCA_TELEMETRY_DISABLED=1`、`IS_SANDBOX=1`。测试从 Dockerfile ENV 构造入口环境，验证 `WP_ORCA` 未设时四项均不存在、无 Orca 目录；开启后验证 orcad 子进程得到四项设置、入口父进程未被污染。本轮未构建完整容器镜像。
+- 在锁文件的 `orca-web` 条目新增 `manifestSha256`，值为 `3c8cb4680065f23ccbacd5ee26b6cec962af943133b97caa8e9cbf5e0506001f`；服务端 manifest 也固定为 `d5cea12f6d6378e34d65c977d1d050dde218ca29f945165f12cdc34ee3d02387`。二者均由通过原归档 SHA-256 和字节数校验的真包生成。复验先核对 manifest 整体字节哈希，再解析清单逐文件校验。`image/build.sh` 已调用 `--verify-orca`，无需重复修改；新增用例验证仅改网页文件失败、同时重写文件和 manifest 后下载器及构建入口均以 `Orca manifest SHA-256 mismatch` 失败。
+- EPERM 用例通过 shell 桩让存活 PID 的 `kill -0` 返回失败，保留真实 `/proc/<pid>`，断言进入不可发送信号分支且数据根中的锁内容完全不变。
+
+真包准备：联网使用下载器的 `download()` 下载锁定的 Orca 1.4.281 服务端 tar（71915437 字节）和同版本桌面 deb（225495568 字节），校验完整归档 SHA-256 后解到 `/tmp/orca-r5/pkg/orca`，网页版来自 deb 的 renderer。正常目录执行以下复验退出码为 0：
+
+```text
+timeout 20s python3 tools/download-inputs.py image/third-party.lock.json /tmp/orca-r5/pkg --verify-orca
+```
+
+以下为最终三套测试的真实合并输出；三套均 skipped=0。真包测试未缩短默认 120 秒 RSS 等待；其 5 项包含 4 项真实运行测试和 1 项浏览器发现测试。
+
+```text
+$ timeout 300s env ORCA_REAL_BIN=/tmp/orca-r5/pkg/orca/bin/orca-ide python3 image/tests/orca-real.test.py
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 153.088s
+
+OK
+orcad idle RSS after 120s: 441520 KiB
+```
+
+```text
+$ timeout 45s python3 image/tests/orca-supervisor.test.py
+....
+----------------------------------------------------------------------
+Ran 4 tests in 10.439s
+
+OK
+```
+
+```text
+$ timeout 30s python3 image/tests/image-inputs.test.py
+........
+----------------------------------------------------------------------
+Ran 8 tests in 0.364s
+
+OK
+```
+
+120 秒空闲 RSS 为 **441520 KiB（约 431.2 MiB）**；网页验证使用系统 Chromium 156.0.8078.114，确认子路径下页面挂载、assets/wasm 返回 200、WebSocket 完成握手。
+
+附加检查：`bash -n image/bin/orca-supervisor.sh image/bin/start.sh image/build.sh`、四个改动 Python 文件的语法解析、锁文件 JSON 解析、真包 `--verify-orca`、`git diff --check` 均通过；`git diff --exit-code -- gateway/ org/` 通过。所有执行命令均非交互且有超时，服务输出重定向到文件；未输出配对链接或配对码。
