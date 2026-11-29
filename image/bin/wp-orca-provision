@@ -47,9 +47,13 @@ def log(message):
 
 
 def run_json(args, timeout=30):
+    environment = os.environ.copy()
+    # The released Orca CLI reads ORCA_USER_DATA_PATH. Set it explicitly so
+    # raw CLI binaries and the image wrapper use the same root as orcad.
+    environment['ORCA_USER_DATA_PATH'] = str(orca_data_root())
     try:
         result = subprocess.run(args, check=False, capture_output=True, timeout=timeout,
-                                text=True, env=os.environ.copy())
+                                text=True, env=environment)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ProvisionError(type(error).__name__) from None
     if result.returncode != 0:

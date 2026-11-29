@@ -9,6 +9,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -30,6 +31,34 @@ def load_provision_module():
 
 
 class OrcaProvisionPathTest(unittest.TestCase):
+    def test_orca_cli_receives_data_root(self):
+        module = load_provision_module()
+        with tempfile.TemporaryDirectory(prefix='wp-orca-env-test-') as directory:
+            root = Path(directory)
+            fake = root / 'fake-orca'
+            record = root / 'received-path'
+            fake.write_text(
+                f'#!{sys.executable}\n'
+                'import json, os\n'
+                f'open({str(record)!r}, "w").write(os.environ["ORCA_USER_DATA_PATH"])\n'
+                'print(json.dumps({"ok": True, "result": {}}))\n',
+                encoding='utf-8')
+            fake.chmod(0o700)
+            original_orca = module.ORCA
+            module.ORCA = str(fake)
+            try:
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop('ORCA_USER_DATA_PATH', None)
+                    os.environ['ORCA_USER_DATA'] = str(root / 'user-data')
+                    module.run_json([module.ORCA])
+                    self.assertEqual(record.read_text(), str(root / 'user-data'))
+
+                    os.environ.pop('ORCA_USER_DATA', None)
+                    module.run_json([module.ORCA])
+                    self.assertEqual(record.read_text(), '/data/.orca')
+            finally:
+                module.ORCA = original_orca
+
     def test_remove_device_uses_default_data_root_without_home_config(self):
         module = load_provision_module()
         with tempfile.TemporaryDirectory(prefix='wp-orca-path-test-') as directory:
