@@ -83,6 +83,17 @@ test('pair failure logs only the user, action, and CLI status', async () => {
   assert.doesNotMatch(f.logs[0], /do-not-log|runtime_unavailable/);
 });
 
+test('pair rejects a JSON null result and logs a safe invalid-json status', async () => {
+  const f = fixture();
+  f.runtime.exec = async () => ({ exitCode: 0, stdout: 'null' });
+  const out = f.response();
+  await f.gateway.handle(f.request('/_wp/orca/pair', { method: 'POST', headers: { origin: 'https://workspace.test' } }), out, new URL('https://workspace.test/_wp/orca/pair'), f.users);
+  assert.equal(out.status, 503);
+  assert.equal(f.logs.length, 1);
+  assert.match(f.logs[0], /user=alice action=pair status=invalid_json/);
+  assert.doesNotMatch(f.logs[0], /null/);
+});
+
 test('completed pages are terminal and revoke is POST-only with CSRF', async () => {
   const f = fixture();
   const page = f.response();

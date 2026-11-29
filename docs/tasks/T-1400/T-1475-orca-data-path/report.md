@@ -112,3 +112,27 @@ OK
 
 真包测试因 Orca 1.4.281 和 Chromium 不可用按规则跳过 2 项；`bash -n image/bin/*.sh`
 与 `git diff --check` 通过。
+
+## 第 5 轮：配对返回值类型校验
+
+本轮修复 `gateway/orca.mjs` 的 `pair()`：JSON 解析成功后先确认返回值是非空普通对象且不是数组。`null`、数字、字符串、数组或空对象现在统一记录 `status=invalid_json` 并返回配对失败，避免访问 `value[key]` 抛出未记录的类型错误；日志不包含 CLI stdout。
+
+新增网关回归测试，模拟 `orca pair` 退出码为 0 且 stdout 为 `null`，断言接口失败、日志包含 `action=pair status=invalid_json` 且不包含 stdout 内容。
+
+本轮验收：
+
+```text
+node --test gateway/tests/orca*.test.mjs
+13 tests passed
+
+python3 image/tests/orca-provision.test.py
+Ran 5 tests in 0.302s
+OK (skipped=2)
+
+python3 image/tests/orca-supervisor.test.py
+Ran 6 tests in 11.480s
+OK
+
+git diff --check
+通过
+```

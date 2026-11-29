@@ -96,6 +96,11 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
       failure(user, action, result, 'invalid_json');
       throw new Error('Orca 配对返回无效结果');
     }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)
+      || Object.getPrototypeOf(value) !== Object.prototype || Object.keys(value).length === 0) {
+      failure(user, action, result, 'invalid_json');
+      throw new Error('Orca 配对返回无效结果');
+    }
     const fields = {};
     for (const key of ['pairingUrl', 'endpoint', 'deviceId', 'webClientUrl']) if (typeof value[key] === 'string') fields[key] = value[key];
     if (!fields.webClientUrl && fields.pairingUrl) fields.webClientUrl = `${origin}${prefix}web-index.html#pairing=${fields.pairingUrl}`;
