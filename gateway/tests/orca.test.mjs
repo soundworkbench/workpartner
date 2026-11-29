@@ -82,10 +82,31 @@ test('completed pages are terminal and revoke is POST-only with CSRF', async () 
   assert.equal(badPost.status, 403);
 });
 
-test('desktop secret state contains only a hash and invalid paths are identical 404s', async () => {
+test('desktop pair and generate are POST-only, CSRF-protected, and the page uses same-origin credentials', async () => {
+  const f = fixture();
+  const get = f.response();
+  await f.gateway.handle(f.request('/_wp/orca/desktop/pair'), get, new URL('https://workspace.test/_wp/orca/desktop/pair'), f.users);
+  assert.equal(get.status, 405); assert.equal(f.calls.length, 0);
+  const bad = f.response();
+  await f.gateway.handle(f.request('/_wp/orca/desktop/generate', { method: 'POST', headers: { origin: 'https://evil.example' } }), bad, new URL('https://workspace.test/_wp/orca/desktop/generate'), f.users);
+  assert.equal(bad.status, 403); assert.equal(f.calls.length, 0);
+  const page = f.response();
+  await f.gateway.handle(f.request('/_wp/orca/desktop'), page, new URL('https://workspace.test/_wp/orca/desktop'), f.users);
+  assert.match(page.body, /credentials:'same-origin'/); assert.match(page.body, /desktop\/pair/); assert.doesNotMatch(page.body, /orca:\/\/pair|opaque/);
+});
+
+test('desktop secret state contains only a hash, valid secret HTTP is always 404, and pair failure keeps old state', async () => {
   const f = fixture(); const page = f.response();
-  await f.gateway.handle(f.request('/_wp/orca/desktop/pair'), page, new URL('https://workspace.test/_wp/orca/desktop/pair'), f.users);
+  await f.gateway.handle(f.request('/_wp/orca/desktop/pair', { method: 'POST', headers: { origin: 'https://workspace.test' } }), page, new URL('https://workspace.test/_wp/orca/desktop/pair'), f.users);
+  const endpoint = f.calls[0][3];
+  const secret = endpoint.match(/_wp\/orca-d\/([A-Za-z0-9_-]+)\//)[1];
   const saved = fs.readFileSync(f.stateFile, 'utf8'); assert.doesNotMatch(saved, /opaque|wss:|pairing/); assert.match(saved, /"hash":"[a-f0-9]{64}"/);
+  const secretPage = f.response(); await f.gateway.handle(f.request(`/_wp/orca-d/${secret}/web-index.html`), secretPage, new URL(`https://workspace.test/_wp/orca-d/${secret}/web-index.html`), f.users);
+  assert.equal(secretPage.status, 404); assert.equal(secretPage.body, '');
+  const before = fs.readFileSync(f.stateFile, 'utf8');
+  f.runtime.exec = async () => ({ exitCode: 1, stdout: '' });
+  const failed = f.response(); await f.gateway.handle(f.request('/_wp/orca/desktop/pair', { method: 'POST', headers: { origin: 'https://workspace.test' } }), failed, new URL('https://workspace.test/_wp/orca/desktop/pair'), f.users);
+  assert.equal(failed.status, 503); assert.equal(fs.readFileSync(f.stateFile, 'utf8'), before);
   for (const url of ['/_wp/orca-d/wrong/', '/_wp/orca/%252e%252e/me']) { const out = f.response(); await f.gateway.handle(f.request(url), out, new URL(`https://workspace.test${url}`), f.users); assert.equal(out.status, 404); }
 });
 

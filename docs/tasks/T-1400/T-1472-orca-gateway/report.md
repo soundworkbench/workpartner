@@ -129,3 +129,51 @@ $ node --test gateway/tests/orca-e2e.test.mjs
 ℹ todo 0
 ℹ duration_ms 126.067511
 ```
+
+## 第 5 轮
+
+- `/_wp/orca-d/<秘密>/` 的普通 HTTP 请求在校验后直接返回 404，不再访问或转发用户容器；该路径仍只在 WebSocket upgrade 分支转发。主路径 Orca HTTP 响应补 `X-Content-Type-Options: nosniff`。
+- 已检查 Orca 1.4.281 真包 `orcad/out/cli/index.js`：配对环境端点明确记录为 `kind:"websocket"`，远程运行时请求调用 `transport.sendWebSocketRequest` / `sendWebSocketRequestWithStatusPreflight`，未发现桌面远程运行时的 HTTP 请求路径。因此秘密路径只放行 WebSocket 是桌面端所需传输方式。
+- `desktop/pair`、`desktop/generate` 改为带 CSRF 的 POST；GET 返回 405。桌面页按钮使用 `credentials:'same-origin'` 的同源 fetch，并在页面 DOM 中显示链接。配对命令成功后才写入新秘密哈希；失败时旧秘密保持可用。补充了跨站 Origin、GET 不改状态和失败保留旧秘密的测试。
+- K8s `workpartner-user-ingress` 仅在 Orca 启用时追加组织配置 `features.orca.port`；关闭 Orca 时仍只有 nextPort 和 3092。补充渲染及端口校验测试。
+- `docs/orca.md` 更新秘密路径、桌面 POST/CSRF 契约，并说明 `features.orca.feishuBridge` 由每人镜像侧默认机器人/消息桥任务读取，网关只透传配置。
+
+真包 `node --test gateway/tests/orca-e2e.test.mjs`（包 SHA-256：`5076e46d55d4221e55d2b3eec307be37c1f55a645b6535bb4b2fef378a759620`）：
+
+```text
+✔ Orca gateway real HTTP/WS forwarding, isolation, secret revocation and redacted logs (9301.858763ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 9388.127835
+```
+
+Orca 相关单测 `node --test gateway/tests/orca.test.mjs gateway/tests/aionui-orca-busy.test.mjs`：
+
+```text
+✔ Orca busy detection counts Claude/Codex descendants but not an idle orcad (1.499031ms)
+✔ Orca requires a session and gives disabled users a clear page (1.654672ms)
+✔ anonymous page requests redirect and API requests return login JSON (0.77345ms)
+✔ open page redirects to login when its pairing request gets 401 (0.2236ms)
+✔ WebSocket Origin policy accepts the gateway and desktop app origins only (0.185051ms)
+✔ wildcard organization admission enables any valid user slug (0.17081ms)
+✔ pair uses the container user and returns only pair fields (0.31735ms)
+✔ completed pages are terminal and revoke is POST-only with CSRF (0.18651ms)
+✔ desktop pair and generate are POST-only, CSRF-protected, and the page uses same-origin credentials (0.29319ms)
+✔ desktop secret state contains only a hash, valid secret HTTP is always 404, and pair failure keeps old state (1.619742ms)
+✔ websocket upgrade without a session is closed before reaching a container (0.45557ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 84.939501
+```
+
+K8s 渲染相关 `node --test tools/k8s-render.test.mjs`：67 passed, 0 failed, 0 skipped；`node --check`、`git diff --check` 通过。以上测试和报告均未输出配对链接、配对码、设备票或秘密。

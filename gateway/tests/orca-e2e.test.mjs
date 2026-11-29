@@ -125,18 +125,20 @@ test('Orca gateway real HTTP/WS forwarding, isolation, secret revocation and red
   const runtime = {
     address: async slug => { addressed.push(slug); routedMarkers.push({ slug, deviceId: deviceIds[slug] }); return address[slug]; },
     exec: async (slug, args) => {
+      if (runtime.failPair) return { exitCode: 1, stdout: '' };
       const endpoint = args.find(value => String(value).startsWith('wss://'));
       const offer = offerFor(slug === 'alice' ? a : b, endpoint);
       deviceIds[slug] = offer.deviceId;
       return { exitCode: 0, stdout: JSON.stringify({ result: offer }) };
     },
+    failPair: false,
   };
   const sessionUser = req => ({ user: users.find(user => String(req.headers.cookie || '').includes(`wp_sid=${user.slug[0]}`)) || null });
   gateway = createOrcaGateway({ organization, runtime, userFor: sessionUser, stateFile: path.join(directory, 'desktop.json'), log: line => logs.push(String(line)) });
   try {
     const aliceHeaders = { cookie: 'wp_sid=a' }, bobHeaders = { cookie: 'wp_sid=b' };
     const page = await request(gatewayPort, '/_wp/orca/web-index.html', { headers: aliceHeaders });
-    assert.equal(page.status, 200); assert.match(page.body, /<html|<!doctype/i); assert.equal(page.headers['cache-control'], 'no-store');
+    assert.equal(page.status, 200); assert.match(page.body, /<html|<!doctype/i); assert.equal(page.headers['cache-control'], 'no-store'); assert.equal(page.headers['x-content-type-options'], 'nosniff');
     assert.equal(addressed.at(-1), 'alice');
     const pageB = await request(gatewayPort, '/_wp/orca/web-index.html', { headers: bobHeaders });
     assert.equal(pageB.status, 200); assert.equal(addressed.at(-1), 'bob');
@@ -168,9 +170,12 @@ test('Orca gateway real HTTP/WS forwarding, isolation, secret revocation and red
 
     const noSession = await request(gatewayPort, '/_wp/orca/web-index.html'); assert.equal(noSession.status, 302);
     const invalidSecret = await request(gatewayPort, '/_wp/orca-d/invalid/web-index.html'); assert.equal(invalidSecret.status, 404);
-    const desktop = await request(gatewayPort, '/_wp/orca/desktop/pair', { headers: { ...aliceHeaders, origin: organization.server.publicOrigin } });
+    const desktopGet = await request(gatewayPort, '/_wp/orca/desktop/pair', { headers: aliceHeaders }); assert.equal(desktopGet.status, 405);
+    const desktopCsrf = await request(gatewayPort, '/_wp/orca/desktop/generate', { method: 'POST', headers: { ...aliceHeaders, origin: 'https://evil.example.test' } }); assert.equal(desktopCsrf.status, 403);
+    const desktop = await request(gatewayPort, '/_wp/orca/desktop/pair', { method: 'POST', headers: { ...aliceHeaders, origin: organization.server.publicOrigin } });
     assert.equal(desktop.status, 200);
-    const pairingText = desktop.body.match(/orca:\/\/pair\?[^<]+/)?.[0]?.replaceAll('&amp;', '&');
+    const desktopValue = JSON.parse(desktop.body);
+    const pairingText = desktopValue.pairingUrl;
     const pairingCode = pairingText && new URL(pairingText).searchParams.get('code');
     const desktopSecretPath = pairingCode && JSON.parse(Buffer.from(pairingCode, 'base64url').toString()).endpoint.match(/\/_wp\/orca-d\/[^/]+\//)?.[0];
     assert.ok(desktopSecretPath);
@@ -187,7 +192,13 @@ test('Orca gateway real HTTP/WS forwarding, isolation, secret revocation and red
     // desktop pairing over the gateway's WebSocket path.
     const macStatus = await command(node, [cli, 'search', '--index-status', '--environment', macName, '--json'], { env: macEnv });
     assert.equal(macStatus.code, 0, redact(`${macStatus.stderr} ${macStatus.stdout}`));
-    const desktopPage = await request(gatewayPort, `${desktopSecretPath}web-index.html`); assert.equal(desktopPage.status, 200);
+    runtime.failPair = true;
+    const failedDesktopPair = await request(gatewayPort, '/_wp/orca/desktop/pair', { method: 'POST', headers: { ...aliceHeaders, origin: organization.server.publicOrigin } });
+    assert.equal(failedDesktopPair.status, 503);
+    const oldSecretStillWorks = await command(node, [cli, 'search', '--index-status', '--environment', macName, '--json'], { env: macEnv });
+    assert.equal(oldSecretStillWorks.code, 0, redact(`${oldSecretStillWorks.stderr} ${oldSecretStillWorks.stdout}`));
+    runtime.failPair = false;
+    const desktopPage = await request(gatewayPort, `${desktopSecretPath}web-index.html`); assert.equal(desktopPage.status, 404); assert.equal(desktopPage.body, '');
     const desktopWsNoOrigin = await new Promise(resolve => {
       const socket = https.request({ host: '127.0.0.1', port: gatewayPort, path: `${desktopSecretPath}websocket`, rejectUnauthorized: false, headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' } });
       socket.on('upgrade', response => { resolve(response.statusCode); response.destroy(); }); socket.on('response', response => { resolve(response.statusCode); response.resume(); }); socket.on('error', () => resolve(0)); socket.end();

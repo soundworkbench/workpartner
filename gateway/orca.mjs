@@ -5,7 +5,7 @@ import net from 'node:net';
 import { upgradeHead } from './aionui.mjs';
 import { allowedUpgradeOrigin } from './ws-origin.mjs';
 
-const noStore = { 'cache-control': 'no-store' };
+const noStore = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
 const json = (res, status, value) => { res.writeHead(status, { ...noStore, 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); return true; };
 const validSlug = value => typeof value === 'string' && /^[a-zA-Z0-9_-]+$/.test(value);
 const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -79,8 +79,9 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
   }
   async function desktopPair(user) {
     const secret = crypto.randomBytes(32).toString('base64url');
+    const result = await pair(user, `wss://${host}${desktopPrefix}${secret}/`);
     state.set(user.slug, crypto.createHash('sha256').update(secret).digest('hex')); save();
-    return pair(user, `wss://${host}${desktopPrefix}${secret}/`);
+    return result;
   }
   function writePage(res, status, title, body) {
     res.writeHead(status, { ...noStore, 'content-type': 'text/html; charset=utf-8' });
@@ -108,9 +109,9 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
       const match = new RegExp(`^${desktopPrefix}([A-Za-z0-9_-]+)(/.*)?$`).exec(path);
       const user = match && secretUser(match[1], users);
       if (!user || !enabledFor(config, user)) { res.writeHead(404, noStore); res.end(); return true; }
-      const suffix = match[2] || '/';
-      try { let decoded = suffix; for (let i = 0; i < 3; i++) decoded = decodeURIComponent(decoded); if (decoded.split('/').some(part => part === '..') || suffix.includes('\\')) { res.writeHead(404, noStore); res.end(); return true; } } catch { res.writeHead(404, noStore); res.end(); return true; }
-      return await proxy(req, res, user, suffix);
+      // The desktop endpoint is a WebSocket-only capability. Never expose
+      // arbitrary upstream HTTP responses under the secret URL.
+      res.writeHead(404, noStore); res.end(); return true;
     }
     if (!path.startsWith(prefix)) return false;
     if (path === '/_wp/orca') { res.writeHead(302, { ...noStore, location: `${prefix}open` }); res.end(); return true; }
@@ -132,15 +133,15 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
       catch { return json(res, 503, { error: 'Orca 暂未就绪，请稍后重试' }); }
     }
     if (path === '/_wp/orca/desktop' && req.method === 'GET') {
-      return writePage(res, 200, 'Orca Mac 接入', `<ol style="text-align:left"><li>从<a href="https://github.com/stablyai/orca/releases" rel="noreferrer">官方发布页</a>下载安装。</li><li>打开 Settings → Remote Orca Servers。</li><li>点击 Add server，粘贴生成的链接。</li></ol><p><button onclick="location.href='${prefix}desktop/pair'">生成 Mac 接入链接</button> <button onclick="fetch('${prefix}desktop/revoke',{method:'POST',headers:{origin:location.origin}}).then(()=>alert('已作废'))">作废旧链接</button></p>`);
+      return writePage(res, 200, 'Orca Mac 接入', `<ol style="text-align:left"><li>从<a href="https://github.com/stablyai/orca/releases" rel="noreferrer">官方发布页</a>下载安装。</li><li>打开 Settings → Remote Orca Servers。</li><li>点击 Add server，粘贴生成的链接。</li></ol><p><button id="orca-generate">生成 Mac 接入链接</button> <button id="orca-revoke">作废旧链接</button></p><p id="orca-result" aria-live="polite"></p><script>(()=>{const result=document.querySelector('#orca-result');const generate=document.querySelector('#orca-generate');const revoke=document.querySelector('#orca-revoke');generate.onclick=async()=>{generate.disabled=true;result.textContent='正在生成…';try{const response=await fetch('${prefix}desktop/pair',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json','x-requested-with':'fetch'}});const value=await response.json().catch(()=>null);if(!response.ok||!value?.pairingUrl)throw new Error('pair failed');const link=document.createElement('a');link.href=value.pairingUrl;link.textContent=value.pairingUrl;link.rel='noreferrer';result.replaceChildren(document.createTextNode('请复制链接：'),link)}catch{result.textContent='Orca 暂未就绪，请稍后重试。'}finally{generate.disabled=false}};revoke.onclick=async()=>{const response=await fetch('${prefix}desktop/revoke',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json','x-requested-with':'fetch'}});result.textContent=response.ok?'已作废':'作废失败'};})()</script>`);
     }
-    if ((path === '/_wp/orca/desktop' || path === '/_wp/orca/desktop/pair' || path === '/_wp/orca/desktop/generate') && (req.method === 'POST' || (path !== '/_wp/orca/desktop' && req.method === 'GET'))) {
+    if (path === '/_wp/orca/desktop/pair' || path === '/_wp/orca/desktop/generate') {
+      if (req.method !== 'POST') { res.writeHead(405, { ...noStore, allow: 'POST' }); res.end(); return true; }
+      if (!csrf(req)) { res.writeHead(403, noStore); res.end(); return true; }
       try {
-        if (req.method === 'POST' && !csrf(req)) { res.writeHead(403, noStore); res.end(); return true; }
         const result = await desktopPair(user);
-        if (req.method === 'POST') return json(res, 200, { pairingUrl: result.pairingUrl, webClientUrl: result.webClientUrl });
-        return writePage(res, 200, 'Mac 接入链接', `<p>请复制下面链接到 Orca 桌面版：</p><textarea readonly style="width:100%;min-height:80px">${escapeHtml(result.pairingUrl || result.webClientUrl || '')}</textarea><p>重新生成会立即作废旧链接。</p>`);
-      } catch { return writePage(res, 503, 'Orca 暂未就绪', '<p>请稍后重试。</p>'); }
+        return json(res, 200, { pairingUrl: result.pairingUrl, webClientUrl: result.webClientUrl });
+      } catch { return json(res, 503, { error: 'Orca 暂未就绪，请稍后重试' }); }
     }
     if (path === '/_wp/orca/desktop/revoke' && req.method !== 'POST') { res.writeHead(404, noStore); res.end(); return true; }
     if (path === '/_wp/orca/desktop/revoke' && req.method === 'POST') {
