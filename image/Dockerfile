@@ -53,7 +53,12 @@ COPY streaming/smooth-text.mjs /tmp/smooth-text.mjs
 RUN python3 -I /tmp/rebrand/rebrand.py /opt/aionui/static /opt/aionui/static-wp /tmp/brand /tmp/rebrand/overlay /tmp/smooth-text.mjs /tmp/brand/skin.json \
  && rm -rf /tmp/brand /tmp/rebrand /tmp/smooth-text.mjs /tmp/skills-zh.json
 
-# JConnect（cc-connect）、OfficeCLI、Codex CLI 与入口脚本；OfficeCLI 的技能在构建时生成，启动时同步给 Claude Code、链给 Codex；python 指向 python3。
+# Orca server、JConnect（cc-connect）、OfficeCLI、Codex CLI 与入口脚本；OfficeCLI 的技能在构建时生成，启动时同步给 Claude Code、链给 Codex；python 指向 python3。
+COPY pkg/orca /opt/orca
+RUN chmod -R a+rX /opt/orca \
+ && if [ ! -f /opt/orca/out/web/web-index.html ]; then echo '构建失败：Orca 网页版资源缺失，请先解出桌面 deb 的 renderer 到 pkg/orca/out/web' >&2; exit 1; fi \
+ && ln -s /opt/orca/bin/orca-ide /usr/local/bin/orca \
+ && ln -s /opt/orca/bin/orca-ide /usr/local/bin/orca-ide
 COPY pkg/cc-connect pkg/officecli pkg/codex pkg/codex-code-mode-host image/bin/ /opt/workpartner/bin/
 COPY preview/relay.mjs preview/policy.mjs preview/transport.mjs preview/workspace.mjs /opt/workpartner/preview/
 COPY image/home/ /opt/workpartner/home/
@@ -104,7 +109,7 @@ RUN test -s /etc/ssl/certs/ca-certificates.crt \
  && python3 -I -c 'import ssl; assert ssl.create_default_context().cert_store_stats()["x509_ca"] > 0'
 # Verify the document and browser tools as the runtime user, from a login shell, through a real Word -> PDF -> PNG run.
 RUN cd /tmp && HOME=/tmp bash -lc 'set -e; \
-      officecli --version; chromium --version; pdftoppm -v 2>&1 | head -1; soffice --headless --version; ps --version; pip --version; \
+      orca --version; officecli --version; chromium --version; pdftoppm -v 2>&1 | head -1; soffice --headless --version; ps --version; pip --version; \
       officecli create check.docx >/dev/null; officecli add check.docx /body --type paragraph --prop text=check >/dev/null; officecli close check.docx >/dev/null; \
       soffice --headless --convert-to pdf check.docx >/dev/null; pdftoppm -png -r 30 -singlefile check.pdf check; test -s check.png' \
  && rm -rf /tmp/check.* /tmp/.config /tmp/.cache /tmp/.local
