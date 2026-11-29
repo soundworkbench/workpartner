@@ -194,8 +194,11 @@ def verify_manifest(root, entry):
     manifest_path = root / '.orca-content-manifest.json'
     if not manifest_path.is_file():
         raise ValueError(f'Orca extracted content manifest is missing: {manifest_path}')
+    manifest_bytes = manifest_path.read_bytes()
+    if hashlib.sha256(manifest_bytes).hexdigest() != entry.get('manifestSha256'):
+        raise ValueError(f'Orca manifest SHA-256 mismatch: {manifest_path}')
     try:
-        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest = json.loads(manifest_bytes)
     except (OSError, ValueError) as error:
         raise ValueError(f'Invalid Orca extracted content manifest: {manifest_path}') from error
     if manifest.get('sourceSha256') != entry['sha256'] or manifest.get('sourceBytes') != entry['bytes']:

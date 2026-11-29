@@ -10,6 +10,7 @@ import json
 import http.client
 import http.server
 import os
+import re
 import select
 import signal
 import shutil
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from urllib.parse import urlsplit
 from pathlib import Path
 
@@ -26,6 +28,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SUPERVISOR = ROOT / "image" / "bin" / "orca-supervisor.sh"
 PREFIX = "/_wp/orca/"
+
+
+def find_chromium():
+    candidates = [os.environ.get("CHROMIUM_BIN")]
+    caches = [Path.home() / ".cache/ms-playwright"]
+    if os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        caches.append(Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"]))
+    caches.append(Path("/opt/ms-playwright"))
+    for cache in caches:
+        candidates.extend(str(path) for path in sorted(cache.glob("chromium-*/chrome-linux*/chrome")))
+    candidates.extend(shutil.which(name) for name in ("chromium", "chromium-browser", "google-chrome"))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 def find_orca():
@@ -137,6 +154,7 @@ def bind_address():
             ["ip", "-4", "-o", "addr", "show", "scope", "global"],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=5,
         )
         for line in output.splitlines():
             fields = line.split()
@@ -181,8 +199,8 @@ def wait_for_port_down(host, port, timeout=15):
     raise AssertionError("Orca port stayed open after stopping orcad")
 
 
-def read_lock(home):
-    lock = home / ".config" / "orca" / "orcad.lock"
+def read_lock(data_root):
+    lock = data_root / "orcad.lock"
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         try:
@@ -203,6 +221,22 @@ def rss_kib(pid):
     raise AssertionError("orcad VmRSS was unavailable")
 
 
+def descendants(pid):
+    parents = {}
+    for path in Path('/proc').glob('[0-9]*/stat'):
+        try:
+            fields = path.read_text().rsplit(')', 1)[1].split()
+            parents[int(path.parent.name)] = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    found = {pid}
+    while True:
+        children = {child for child, parent in parents.items() if parent in found}
+        if children <= found:
+            return found - {pid}
+        found.update(children)
+
+
 @unittest.skipUnless(ORCA_BIN is not None, "published Orca package is unavailable")
 class OrcaRealTest(unittest.TestCase):
     def setUp(self):
@@ -221,6 +255,7 @@ class OrcaRealTest(unittest.TestCase):
             raise AssertionError("Orca desktop deb renderer is missing; prepare pkg/orca/out/web first")
         self.address = f"ws://127.0.0.1:{self.proxy_port}{PREFIX}"
         self.env = os.environ.copy()
+        self.env.pop('ORCA_USER_DATA_PATH', None)
         self.env.update(
             HOME=str(self.home),
             PATH=f"{ORCA_BIN.parent}:{self.env.get('PATH', '')}",
@@ -230,9 +265,6 @@ class OrcaRealTest(unittest.TestCase):
             WP_ORCA_BIN=str(ORCA_BIN),
             ORCA_USER_DATA=str(self.data),
             ORCA_LOG_DIR=str(self.logs),
-            ORCA_SERVE_RUNTIME="orcad",
-            DO_NOT_TRACK="1",
-            ORCA_TELEMETRY_DISABLED="1",
         )
         self.processes = []
         self.orca_pids = set()
@@ -276,7 +308,9 @@ class OrcaRealTest(unittest.TestCase):
             self.proxy = PrefixProxy(("127.0.0.1", self.proxy_port), self.host, self.port)
             proxy_thread = threading.Thread(target=self.proxy.serve_forever, daemon=True)
             proxy_thread.start()
-        command = f". {SUPERVISOR}; start_orca_if_enabled; wait \"$orca_supervisor_pid\""
+        command = (f". {SUPERVISOR}; start_orca_if_enabled; "
+                   f"echo $orca_supervisor_pid > '{self.root / 'supervisor.pid'}'; "
+                   'wait "$orca_supervisor_pid"')
         process = subprocess.Popen(
             ["bash", "-c", command],
             cwd=ROOT,
@@ -292,7 +326,7 @@ class OrcaRealTest(unittest.TestCase):
     def pair(self):
         result = subprocess.run(
             [str(ORCA_BIN), "pair", "--address", self.address, "--rotate", "--json"],
-            env=self.env,
+            env={**self.env, 'ORCA_USER_DATA_PATH': str(self.data)},
             cwd=ROOT,
             text=True,
             capture_output=True,
@@ -316,18 +350,21 @@ class OrcaRealTest(unittest.TestCase):
         parsed = urlsplit(web_client_url)
         scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme, parsed.scheme)
         browser_url = parsed._replace(scheme=scheme).geturl()
-        browser = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+        browser = find_chromium()
         self.assertIsNotNone(browser, "Chromium is required for the real Orca web test")
-        result = subprocess.run(
-            [browser, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
-             "--dump-dom", "--virtual-time-budget=15000", browser_url],
-            text=True, capture_output=True, timeout=45, check=False,
-        )
+        try:
+            result = subprocess.run(
+                [browser, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                 "--dump-dom", "--virtual-time-budget=15000", browser_url],
+                text=True, capture_output=True, timeout=45, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail('headless Chromium timed out loading Orca')
         self.assertEqual(result.returncode, 0, "headless Chromium failed to load Orca")
         dom = result.stdout.lower()
-        self.assertNotIn("unbridged", dom)
-        self.assertIn("<title>orca web</title>", dom)
-        self.assertRegex(dom, r'id=["\']root["\'][^>]*>\s*<', "Orca root stayed empty")
+        self.assertFalse("unbridged" in dom, "Orca web was unbridged")
+        self.assertTrue("<title>orca web</title>" in dom, "Orca web title missing")
+        self.assertTrue(re.search(r'id=["\']root["\'][^>]*>\s*<', dom), "Orca root stayed empty")
         self.assertGreater(self.proxy.ws_handshakes, 0, "Orca websocket did not handshake through the prefix")
         self.assertTrue(self.proxy.records, "browser did not request the Orca page")
         for path, status in self.proxy.records:
@@ -337,7 +374,7 @@ class OrcaRealTest(unittest.TestCase):
 
     def test_enabled_pair_restart_stale_lock_and_idle_rss(self):
         self.launch()
-        lock, first_pid = read_lock(self.home)
+        lock, first_pid = read_lock(self.data)
         self.orca_pids.add(first_pid)
         self.pair()
 
@@ -354,7 +391,7 @@ class OrcaRealTest(unittest.TestCase):
         restarted_pid = None
         while time.monotonic() < deadline:
             try:
-                _, candidate = read_lock(self.home)
+                _, candidate = read_lock(self.data)
                 if candidate != first_pid:
                     restarted_pid = candidate
                     self.orca_pids.add(candidate)
@@ -374,9 +411,28 @@ class OrcaRealTest(unittest.TestCase):
         lock.parent.mkdir(parents=True, exist_ok=True)
         lock.write_text(json.dumps({"pid": 99999999}), encoding="utf-8")
         self.launch()
-        _, stale_replaced_pid = read_lock(self.home)
+        _, stale_replaced_pid = read_lock(self.data)
         self.orca_pids.add(stale_replaced_pid)
         self.assertNotEqual(stale_replaced_pid, 99999999)
+
+    def test_only_supervisor_term_removes_entire_real_process_tree(self):
+        process = self.launch()
+        self.pair()
+        supervisor = int((self.root / 'supervisor.pid').read_text())
+        pids = descendants(supervisor)
+        self.orca_pids.update(pids)
+        commands = [Path(f'/proc/{pid}/cmdline').read_bytes() for pid in pids]
+        for role in (b'cli/index.js', b'orcad-server.js', b'daemon-entry.js'):
+            self.assertTrue(any(role in command for command in commands),
+                            'expected Orca process missing before TERM')
+        os.kill(supervisor, signal.SIGTERM)
+        process.wait(timeout=15)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and any(Path(f'/proc/{pid}').exists() for pid in pids):
+            time.sleep(0.1)
+        for pid in {supervisor, *pids}:
+            self.assertFalse(Path(f'/proc/{pid}').exists(), 'Orca parent or descendant survived supervisor TERM')
+        wait_for_port_down(self.host, self.port)
 
     def test_unset_switch_does_not_start_or_create_orca_data(self):
         env = self.env.copy()
@@ -394,6 +450,26 @@ class OrcaRealTest(unittest.TestCase):
         self.assertFalse(self.data.exists())
         self.assertFalse(self.logs.exists())
         self.assertFalse((self.home / ".config" / "orca").exists())
+
+
+class ChromiumDiscoveryTest(unittest.TestCase):
+    def test_override_then_playwright_then_system_and_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cached = root / '.cache/ms-playwright/chromium-123/chrome-linux/chrome'
+            cached.parent.mkdir(parents=True)
+            cached.write_text('#!/bin/sh\nexit 0\n')
+            cached.chmod(0o755)
+            with mock.patch.dict(os.environ, {'HOME': str(root), 'CHROMIUM_BIN': str(ROOT / 'image/bin/chromium')}, clear=True), \
+                    mock.patch.object(shutil, 'which', return_value='/bin/true'):
+                self.assertEqual(find_chromium(), str(ROOT / 'image/bin/chromium'))
+                del os.environ['CHROMIUM_BIN']
+                self.assertEqual(find_chromium(), str(cached))
+                cached.unlink()
+                with mock.patch.object(Path, 'glob', return_value=[]):
+                    self.assertEqual(find_chromium(), '/bin/true')
+                    with mock.patch.object(shutil, 'which', return_value=None):
+                        self.assertIsNone(find_chromium())
 
 
 if __name__ == "__main__":
