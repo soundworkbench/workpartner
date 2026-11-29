@@ -58,6 +58,9 @@ PY
       fi
     fi
   fi
+  # Provisioning needs the address selected from the container's real
+  # interface; keep it available only while Orca is enabled.
+  export WP_ORCA_LOCAL_HOST="$bind"
   (
     export ORCA_USER_DATA="$data_root" ORCA_SERVE_RUNTIME=orcad
     # The 1.4.281 CLI selects its daemon data root through this variable.
@@ -114,5 +117,12 @@ PY
 start_orca_if_enabled() {
   if [ "${WP_ORCA:-}" = 1 ]; then
     start_orca || echo "警告：Orca 未能启动监督器，继续启动其他服务" >&2
+    # Provisioning is deliberately independent of the daemon supervisor: a
+    # failed browser or pairing attempt must never take Orca down.  The helper
+    # waits for the web endpoint and retries on the next container start.
+    if [ -x "${WP_ORCA_PROVISION_BIN:-/opt/workpartner/bin/wp-orca-provision}" ]; then
+      "${WP_ORCA_PROVISION_BIN:-/opt/workpartner/bin/wp-orca-provision}" >/dev/null 2>&1 &
+      orca_provision_pid=$!
+    fi
   fi
 }

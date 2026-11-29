@@ -75,6 +75,7 @@ node /opt/workpartner/bin/wp-mcp-start.mjs || echo "Managed MCP setup unavailabl
 cd /data/work
 bridge_supervisor_pid=''
 orca_supervisor_pid=''
+orca_provision_pid=''
 . /opt/workpartner/bin/orca-supervisor.sh
 cleanup() {
   local -a pids
@@ -82,6 +83,7 @@ cleanup() {
   if [ "${#pids[@]}" -gt 0 ]; then kill "${pids[@]}" 2>/dev/null || true; fi
   if [ -n "$bridge_supervisor_pid" ]; then wait "$bridge_supervisor_pid" 2>/dev/null || true; fi
   if [ -n "$orca_supervisor_pid" ]; then wait "$orca_supervisor_pid" 2>/dev/null || true; fi
+  if [ -n "$orca_provision_pid" ]; then wait "$orca_provision_pid" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
