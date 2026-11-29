@@ -9,9 +9,11 @@ import { ORIGIN } from './lib/harness.mjs';
 const FILE = '/data/work/.workpartner-projects.json';
 const project = { id: 'p_alpha', name: '客户资料', icon: 'folder', color: '#879b9b', order: 0, description: '项目说明', directory: 'project-p_alpha' };
 const suite = createSuite('projects', async s => { s.main = await s.harness.startGateway('projects', { feedback: false }); });
-function backend() {
-  const old = Date.now() - 3 * 86400000;
+function backend(now = null) {
+  const fixtureNow = now ?? Date.now();
+  const old = fixtureNow - 3 * 86400000;
   return {
+    now,
     files: new Map([[FILE, JSON.stringify({ version: 1, projects: [project] })]]),
     dirs: new Set(['/data/work', '/data/work/project-p_alpha']), requests: [], failWrite: '', failCreate: false,
     conversations: [
@@ -22,7 +24,8 @@ function backend() {
     ], messages: new Map([['old', old]]),
   };
 }
-async function fixture(page, db) {
+async function fixture(page, db, fixedTime) {
+  if (fixedTime) await page.clock.install({ time: fixedTime });
   await page.route('**/api/**', async route => {
     const req = route.request(), url = new URL(req.url()), method = req.method();
     if (!/^\/api\/(fs|projects|conversations)(\/|$)/.test(url.pathname)) return route.continue();
@@ -55,7 +58,8 @@ async function fixture(page, db) {
     if (url.pathname === '/api/conversations') {
       if (method === 'GET') return reply({ items: db.conversations });
       if (db.failCreate || !db.dirs.has(body.extra.workspace)) return reply(null, 400);
-      const c = { ...body, id: 'new-' + db.conversations.length, project_id: 'native-root', created_at: Date.now(), updated_at: Date.now() };
+      const created = db.now ?? Date.now();
+      const c = { ...body, id: 'new-' + db.conversations.length, project_id: 'native-root', created_at: created, updated_at: created };
       db.conversations.push(c); return reply(c);
     }
     const id = url.pathname.split('/')[3], c = db.conversations.find(c => c.id === id);
@@ -67,7 +71,7 @@ async function fixture(page, db) {
     if (method === 'PATCH') {
       assert.equal(body.merge_extra, true);
       for (const [key, value] of Object.entries(body.extra)) { if (value === null) delete c.extra[key]; else c.extra[key] = value; }
-      c.updated_at = Date.now(); return reply(c);
+      c.updated_at = db.now ?? Date.now(); return reply(c);
     }
     if (method === 'DELETE') { db.conversations = db.conversations.filter(x => x.id !== id); return reply(true); }
     return reply(c);
@@ -209,15 +213,19 @@ test('delete clears ownership even when manifest fails; successful deletion is u
   });
 });
 
-test('home titles, files, native archive and scheduled task actions, draft on failure', LONG, async () => {
-  const db = backend();
-  await suite.session('home', { route: null }, async ({ page, log }) => {
-    await fixture(page, db);
+for (const fixedTime of ['2026-11-29T09:02:00Z', '2026-11-29T15:59:00Z', '2026-11-29T16:01:00Z', '2026-11-29T17:20:00Z']) test(`home titles, files, native archive and scheduled task actions, draft on failure (${fixedTime})`, LONG, async () => {
+  const db = backend(new Date(fixedTime).getTime());
+  await suite.session('home-' + fixedTime.slice(11, 16), { route: null, timezoneId: 'Asia/Shanghai' }, async ({ page, log }) => {
+    await fixture(page, db, fixedTime);
     const count = page.locator('.wp-project-count'); await count.hover(); await count.click();
     await page.waitForFunction(() => document.querySelector('.wp-project-arrow')?.textContent === '⌄');
     assert.equal(await page.evaluate(() => window.wpProjects.newConversationExtra()), null);
     await home(page);
-    const title = await page.locator('.wp-project-home .wp-project-conversation-link').boundingBox(); assert.ok(title.width > 140);
+    await page.waitForFunction(() => {
+      const element = document.querySelector('.wp-project-home .wp-project-conversation-link');
+      const box = element?.getBoundingClientRect();
+      return Boolean(box && box.width > 140 && box.height > 0);
+    });
     assert.equal(await page.locator('.wp-project-file-list').textContent(), '还没有文件');
     await page.locator('.wp-project-upload').setInputFiles({ name: '客户说明.txt', mimeType: 'text/plain', buffer: Buffer.from('中文内容') });
     await until(() => db.files.has('/data/work/project-p_alpha/客户说明.txt'), 'Unicode file saved');

@@ -50,8 +50,8 @@ export function monitor(page) {
  * Open the main page as one of the fixture people. `storage` seeds localStorage once (language:
  * i18nextLng, appearance: fixture-theme); `init` is a list of [function, argument] scripts run before the page's own.
  */
-export async function open(browser, harness, { who = 'member', viewport = DESKTOP, storage = {}, route = '/', init = [], permissions = [], avatar = true } = {}) {
-  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport, colorScheme: 'light', locale: 'zh-CN' });
+export async function open(browser, harness, { who = 'member', viewport = DESKTOP, storage = {}, route = '/', init = [], permissions = [], avatar = true, timezoneId } = {}) {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport, colorScheme: 'light', locale: 'zh-CN', ...(timezoneId ? { timezoneId } : {}) });
   context.setDefaultTimeout(15000);
   if (who !== 'none') await context.addCookies([{ name: 'wp_sid', value: harness.cookie(who), domain: HOST, path: '/', secure: true, httpOnly: true, sameSite: 'Lax' }]);
   if (permissions.length) await context.grantPermissions(permissions, { origin: ORIGIN });
