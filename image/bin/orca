@@ -1,0 +1,10 @@
+#!/bin/sh
+# Keep every Orca CLI invocation on the same persistent data root as orcad.
+# ORCA_USER_DATA is the image-level override used by the supervisor and by
+# callers such as docker exec; the CLI itself reads ORCA_USER_DATA_PATH.
+if [ -n "${ORCA_USER_DATA:-}" ]; then
+  export ORCA_USER_DATA_PATH="$ORCA_USER_DATA"
+elif [ -z "${ORCA_USER_DATA_PATH:-}" ]; then
+  export ORCA_USER_DATA_PATH=/data/.orca
+fi
+exec "${ORCA_REAL_BIN:-/opt/orca/bin/orca-ide}" "$@"

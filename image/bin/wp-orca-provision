@@ -19,7 +19,13 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 
-DATA = Path(os.environ.get('ORCA_USER_DATA', '/data/.orca'))
+def orca_data_root():
+    """Return the persistent Orca data root using the launcher precedence."""
+    return Path(os.environ.get('ORCA_USER_DATA') or
+                os.environ.get('ORCA_USER_DATA_PATH') or '/data/.orca')
+
+
+DATA = orca_data_root()
 LOG = Path(os.environ.get('ORCA_PROVISION_LOG', '/data/.orca-logs/provision.log'))
 STATE = DATA / 'default-bot.json'
 DEVICE = DATA / 'provision-device.json'
@@ -41,9 +47,13 @@ def log(message):
 
 
 def run_json(args, timeout=30):
+    environment = os.environ.copy()
+    # The released Orca CLI reads ORCA_USER_DATA_PATH. Set it explicitly so
+    # raw CLI binaries and the image wrapper use the same root as orcad.
+    environment['ORCA_USER_DATA_PATH'] = str(orca_data_root())
     try:
         result = subprocess.run(args, check=False, capture_output=True, timeout=timeout,
-                                text=True, env=os.environ.copy())
+                                text=True, env=environment)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ProvisionError(type(error).__name__) from None
     if result.returncode != 0:
@@ -194,7 +204,7 @@ def remove_device(device_id):
         raise ProvisionError('temporary device id missing')
     # Orca explicitly treats disk removal as admin revocation, including live auth
     # checks. Preserve every other device; its writer merges external removals.
-    path = Path(os.environ.get('HOME', '/data')) / '.config/orca/orca-devices.json'
+    path = orca_data_root() / 'orca-devices.json'
     for _ in range(20):
         stamp = path.stat()
         value = json.loads(path.read_bytes())
@@ -419,7 +429,7 @@ def main():
             return 0
     except (Exception, ProvisionInterrupted) as error:
         reason = str(error) if isinstance(error, (ProvisionError, ProvisionInterrupted)) else type(error).__name__
-        log(f'开通失败（{reason}），下次启动重试')
+        log(f'开通失败（{reason}），稍后自动重试')
         return 1
     finally:
         signal.alarm(0)

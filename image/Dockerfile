@@ -57,7 +57,7 @@ RUN python3 -I /tmp/rebrand/rebrand.py /opt/aionui/static /opt/aionui/static-wp 
 COPY pkg/orca /opt/orca
 RUN chmod -R a+rX /opt/orca \
  && if [ ! -f /opt/orca/out/web/web-index.html ]; then echo '构建失败：Orca 网页版资源缺失，请先解出桌面 deb 的 renderer 到 pkg/orca/out/web' >&2; exit 1; fi \
- && ln -s /opt/orca/bin/orca-ide /usr/local/bin/orca \
+ && ln -s /opt/workpartner/bin/orca /usr/local/bin/orca \
  && ln -s /opt/orca/bin/orca-ide /usr/local/bin/orca-ide
 COPY pkg/cc-connect pkg/officecli pkg/codex pkg/codex-code-mode-host image/bin/ /opt/workpartner/bin/
 COPY preview/relay.mjs preview/policy.mjs preview/transport.mjs preview/workspace.mjs /opt/workpartner/preview/

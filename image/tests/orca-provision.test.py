@@ -1,21 +1,106 @@
 #!/usr/bin/env python3
 """Real Orca 1.4.281 + web renderer + Chromium; no simulated RPC or browser."""
 import json
+import importlib.util
+from importlib.machinery import SourceFileLoader
 import os
 from pathlib import Path
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'image/bin/wp-orca-provision'
 ORCA = os.environ.get('ORCA_REAL_BIN') or os.environ.get('ORCA_BIN')
 CHROMIUM = os.environ.get('WP_ORCA_CHROMIUM') or shutil.which('chromium')
+
+
+def load_provision_module():
+    loader = SourceFileLoader('wp_orca_provision', str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class OrcaProvisionPathTest(unittest.TestCase):
+    def test_orca_cli_receives_data_root(self):
+        module = load_provision_module()
+        with tempfile.TemporaryDirectory(prefix='wp-orca-env-test-') as directory:
+            root = Path(directory)
+            fake = root / 'fake-orca'
+            record = root / 'received-path'
+            fake.write_text(
+                f'#!{sys.executable}\n'
+                'import json, os\n'
+                f'open({str(record)!r}, "w").write(os.environ["ORCA_USER_DATA_PATH"])\n'
+                'print(json.dumps({"ok": True, "result": {}}))\n',
+                encoding='utf-8')
+            fake.chmod(0o700)
+            original_orca = module.ORCA
+            module.ORCA = str(fake)
+            try:
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop('ORCA_USER_DATA_PATH', None)
+                    os.environ['ORCA_USER_DATA'] = str(root / 'user-data')
+                    module.run_json([module.ORCA])
+                    self.assertEqual(record.read_text(), str(root / 'user-data'))
+
+                    os.environ.pop('ORCA_USER_DATA', None)
+                    module.run_json([module.ORCA])
+                    self.assertEqual(record.read_text(), '/data/.orca')
+            finally:
+                module.ORCA = original_orca
+
+    def test_remove_device_uses_default_data_root_without_home_config(self):
+        module = load_provision_module()
+        with tempfile.TemporaryDirectory(prefix='wp-orca-path-test-') as directory:
+            root = Path(directory)
+            registry = root / 'orca-devices.json'
+            registry.write_text(json.dumps([{'deviceId': 'temporary'},
+                                            {'deviceId': 'other'}]))
+            with mock.patch.dict(os.environ, {'ORCA_USER_DATA': '',
+                                              'ORCA_USER_DATA_PATH': ''},
+                                 clear=False):
+                self.assertEqual(module.orca_data_root(), Path('/data/.orca'))
+            real_path = module.Path
+
+            def redirected_path(value):
+                return root if value == '/data/.orca' else real_path(value)
+
+            with mock.patch.dict(os.environ, {'HOME': str(root / 'home'),
+                                              'ORCA_USER_DATA': '',
+                                              'ORCA_USER_DATA_PATH': ''},
+                                 clear=False), \
+                    mock.patch.object(module, 'Path', side_effect=redirected_path):
+                module.remove_device('temporary')
+            self.assertEqual(json.loads(registry.read_text()), [{'deviceId': 'other'}])
+            self.assertFalse((root / 'home').exists())
+
+    def test_remove_device_uses_orca_user_data_override(self):
+        module = load_provision_module()
+        with tempfile.TemporaryDirectory(prefix='wp-orca-path-test-') as directory:
+            root = Path(directory)
+            data = root / 'data'
+            data.mkdir()
+            registry = data / 'orca-devices.json'
+            registry.write_text(json.dumps([{'deviceId': 'temporary'},
+                                            {'deviceId': 'other'}]))
+            home = root / 'home'
+            with mock.patch.dict(os.environ, {'HOME': str(home),
+                                              'ORCA_USER_DATA': str(data),
+                                              'ORCA_USER_DATA_PATH': str(root / 'ignored')},
+                                 clear=False):
+                module.remove_device('temporary')
+            self.assertEqual(json.loads(registry.read_text()), [{'deviceId': 'other'}])
+            self.assertFalse(home.exists())
 
 
 @unittest.skipUnless(ORCA and Path(ORCA).is_file() and CHROMIUM,
@@ -37,6 +122,7 @@ class OrcaProvisionTest(unittest.TestCase):
             port = probe.getsockname()[1]
         host = socket.gethostbyname(socket.gethostname())
         self.env = dict(os.environ, HOME=str(self.home), ORCA_USER_DATA=str(self.data),
+                        ORCA_USER_DATA_PATH=str(self.data),
                         WORKPARTNER_ORG_DIR=str(self.org), WP_ORCA='1', WP_ORCA_PORT=str(port),
                         WP_ORCA_LOCAL_HOST=host, WP_ORCA_ADDRESS='wss://example.invalid/_wp/orca/',
                         WP_ORCA_BIN=str(ORCA), WP_ORCA_CHROMIUM=str(CHROMIUM),
@@ -46,6 +132,8 @@ class OrcaProvisionTest(unittest.TestCase):
                         ORCA_SERVE_SUPERVISOR_APP_ROOT=str(Path(ORCA).resolve().parent.parent))
         for key in ('ORCA_PAIRING_CODE', 'ORCA_ENVIRONMENT'):
             self.env.pop(key, None)
+        self.provision_env = dict(self.env)
+        self.provision_env.pop('ORCA_USER_DATA_PATH', None)
         self.server_log = (self.root / 'server.log').open('w')
         self.addCleanup(self.server_log.close)
         # The supervisor's filter excludes the initial pairing offer from logs.
@@ -76,7 +164,7 @@ class OrcaProvisionTest(unittest.TestCase):
     def provision(self, success=True):
         output = (self.root / 'helper.log').open('w')
         with output:
-            process = subprocess.Popen([str(SCRIPT)], env=self.env, stdout=output,
+            process = subprocess.Popen([str(SCRIPT)], env=self.provision_env, stdout=output,
                                        stderr=subprocess.STDOUT, start_new_session=True)
             peak = 0
             deadline = time.monotonic() + 180
@@ -106,7 +194,7 @@ class OrcaProvisionTest(unittest.TestCase):
         self.assertEqual([bot['name'] for bot in bots], ['工作伙伴'])
         self.assertEqual(bots[0]['agent'], 'claude')
         # Read Orca's generated artifacts; only the owner web client writes the bot.
-        souls = list((self.home / '.orca/bots').glob('*/SOUL.md'))
+        souls = list((self.data / 'bots').glob('*/SOUL.md'))
         self.assertEqual(len(souls), 1)
         soul = souls[0].read_text()
         self.assertIn('飞书消息的回复只写在最终消息里', soul)
@@ -130,7 +218,7 @@ class OrcaProvisionTest(unittest.TestCase):
         self.provision()
         self.assertEqual(len(self.bots()), 1, 'saved bot id must win over organization rename')
         self.assertEqual(state.read_bytes(), before)
-        registry = self.home / '.config/orca/orca-devices.json'
+        registry = self.data / 'orca-devices.json'
         self.assertEqual(len(json.loads(registry.read_bytes())), 0, 'temporary devices remain')
         self.assertFalse((self.data / 'provision-device.json').exists())
         log = (self.root / 'provision.log').read_text()
@@ -141,15 +229,15 @@ class OrcaProvisionTest(unittest.TestCase):
     def test_custom_name_and_browser_failure_retries(self):
         self.settings['defaultBot'] = {'name': '测试工作伙伴'}
         self.write_org()
-        self.env['WP_ORCA_CHROMIUM'] = '/missing/chromium'
+        self.provision_env['WP_ORCA_CHROMIUM'] = '/missing/chromium'
         self.provision(success=False)
         self.assertEqual(len(self.bots()), 0)
         self.assertFalse((self.data / 'default-bot.json').exists())
-        registry = self.home / '.config/orca/orca-devices.json'
+        registry = self.data / 'orca-devices.json'
         self.assertEqual(len(json.loads(registry.read_bytes())), 0)
-        self.env['WP_ORCA_CHROMIUM'] = str(CHROMIUM)
+        self.provision_env['WP_ORCA_CHROMIUM'] = str(CHROMIUM)
         with (self.root / 'interrupted.log').open('w') as output:
-            process = subprocess.Popen([str(SCRIPT)], env=self.env, stdout=output,
+            process = subprocess.Popen([str(SCRIPT)], env=self.provision_env, stdout=output,
                                        stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 deadline = time.monotonic() + 15
@@ -221,7 +309,10 @@ class OrcaProvisionTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(OrcaProvisionTest)
+    suite = unittest.TestSuite([
+        unittest.defaultTestLoader.loadTestsFromTestCase(OrcaProvisionPathTest),
+        unittest.defaultTestLoader.loadTestsFromTestCase(OrcaProvisionTest),
+    ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     print(f'tests={result.testsRun} failures={len(result.failures)} errors={len(result.errors)} skipped={len(result.skipped)}')
     raise SystemExit(not result.wasSuccessful())
