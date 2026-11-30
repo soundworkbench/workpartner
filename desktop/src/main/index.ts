@@ -95,7 +95,8 @@ function start() {
   const logout = logoutAction(() => auth.token(), confirmAll, async (all, relogin) => {
     loggingOut = true;
     try {
-      notice = await logoutDesktop(all, relogin, auth, closePreviews, clearCookies, origin, brand.previewHost, url => open?.(url));
+      notice = await logoutDesktop(all, relogin, auth, closePreviews, clearCookies, origin, brand.previewHost, url => open?.(url),
+        url => store.clearStorageData({ origin: url, storages: ['localstorage'] }));
     } catch { notice = '退出登录未完成，请重试'; }
     finally { loggingOut = false; changed(); }
   });

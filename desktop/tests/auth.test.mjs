@@ -156,11 +156,34 @@ test('both logout actions reach the gateway logout page when cookie cleanup fail
         }, () => calls.push('close'), async url => {
           calls.push(url);
           if (url === failingOrigin) throw new Error();
-        }, origin, preview, url => calls.push(url));
-        assert.equal(notice, '');
+        }, origin, preview, url => calls.push(url), async () => {});
+        assert.equal(notice, '登录 Cookie 清理未完成');
         assert.deepEqual(calls, [...(all ? ['revoke'] : []), 'clear', 'close', origin, 'https://' + preview, origin + '/_wp/logout']);
       }
     }
+  }
+});
+
+test('logout and account switching wait for local storage cleanup and report failures', async () => {
+  const { logoutDesktop } = await import('../dist/main/logout.js');
+  const origin = 'https://workspace.example.test';
+  for (const all of [false, true]) for (const relogin of [false, true]) for (const failed of [false, true]) {
+    const events = [];
+    let finish;
+    const pending = logoutDesktop(all, relogin, { clear: () => true, revokeAll: async () => {} },
+      () => {}, async url => { events.push(url); }, origin, 'preview.example.test', url => events.push(url),
+      async url => {
+        events.push('storage:' + url);
+        await new Promise(resolve => { finish = resolve; });
+        if (failed) throw Error('storage busy');
+      });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, [origin, 'https://preview.example.test', 'storage:' + origin]);
+    finish();
+    const notice = await pending;
+    assert.equal(events.at(-1), origin + (relogin && !failed ? '/_wp/login' : '/_wp/logout'));
+    if (failed) assert.match(notice, /本地配对记录清理未完成/);
+    else assert.equal(notice, '');
   }
 });
 
@@ -172,7 +195,7 @@ test('successful cookie cleanup honors relogin and reports an unconfirmed revoke
     const notice = await logoutDesktop(!relogin, relogin, {
       revokeAll: async () => { calls.push('revoke'); throw new Error(); },
       clear: () => calls.push('clear')
-    }, () => calls.push('close'), async url => { calls.push(url); }, origin, 'preview.example.org', url => calls.push(url));
+    }, () => calls.push('close'), async url => { calls.push(url); }, origin, 'preview.example.org', url => calls.push(url), async () => {});
     assert.deepEqual(calls, [...(relogin ? [] : ['revoke']), 'clear', 'close', origin, 'https://preview.example.org',
       origin + (relogin ? '/_wp/login' : '/_wp/logout')]);
     assert.equal(notice, relogin ? '' : '本机已退出，其他桌面设备的退出未确认');
@@ -251,7 +274,7 @@ test('starting logout keeps a revoked session blocked until its gateway cookie i
   auth.markRevoked();
   const origin = 'https://example.org';
   await logoutDesktop(false, false, auth, () => {}, async () => { throw new Error('busy'); },
-    origin, 'preview.example.org', url => assert.equal(url, origin + '/_wp/logout'));
+    origin, 'preview.example.org', url => assert.equal(url, origin + '/_wp/logout'), async () => {});
   const next = client();
   await next.sync();
   assert.equal(next.token(), undefined);
@@ -281,7 +304,7 @@ test('credential deletion failures preserve all local and all-device logout step
       const notice = await logoutDesktop(all, true, auth, () => {
         assert.equal(auth.token(), undefined);
         events.push('close');
-      }, async url => { events.push(url); }, origin, preview, url => events.push(url));
+      }, async url => { events.push(url); }, origin, preview, url => events.push(url), async () => {});
       assert.deepEqual(events, [...(all ? ['revoke'] : []), 'close', origin, 'https://' + preview, origin + '/_wp/logout']);
       assert.match(notice, /凭据清理未完成/);
       assert.ok(existsSync(file));
@@ -379,7 +402,7 @@ for (const stage of ['same process', 'before startup check', 'during startup che
       await auth.sync();
     }
     await logoutDesktop(false, true, auth, () => {}, async () => { throw Error('cookie busy'); },
-      'https://example.org', 'preview.example.org', () => {});
+      'https://example.org', 'preview.example.org', () => {}, async () => {});
     if (checking) { finish(new Response(null, { status: 503 })); await checking; }
     assert.deepEqual(readFileSync(file), saved);
     assert.equal(auth.token(), undefined);

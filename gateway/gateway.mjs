@@ -420,6 +420,8 @@ const server = http.createServer(async (req, res) => {
       if (r.updating) return preparing(req, res, ...updatingText(req));
       return preparing(req, res, "正在准备你的工作空间", "通常不超过半分钟，页面会自动刷新。");
     }
+    if (url.pathname === "/" && (req.method === "GET" || req.method === "HEAD")
+        && orca.enabledFor(r.user) && !url.searchParams.has("classic")) return redirect(res, "/_wp/orca/open");
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {

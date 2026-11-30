@@ -165,7 +165,47 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
     }
     if (!enabledFor(config, user)) { unavailable(res); return true; }
     if (isOpen) {
-      return writePage(res, 200, '打开 Orca', `<p>正在检查浏览器配对状态…</p><script>(()=>{const k='wp.orca.pairedFor',r='orca.web.runtimeEnvironment.v1';if(localStorage.getItem(k)===${JSON.stringify(user.slug)}&&localStorage.getItem(r))location.href='${prefix}';else fetch('${prefix}pair',{method:'POST',headers:{'content-type':'application/json','x-requested-with':'fetch'}}).then(async x=>{const value=await x.json().catch(()=>null);if(x.status===401&&value?.login){location.href=value.login;return null}if(!x.ok)throw new Error('pair failed');return value}).then(x=>{if(x?.webClientUrl){localStorage.removeItem(r);localStorage.setItem(k,${JSON.stringify(user.slug)});location.href=x.webClientUrl}}).catch(()=>document.querySelector('p').textContent='Orca 正在准备，请刷新重试。')})()</script>`);
+      return writePage(res, 200, '打开 Orca', `<p role="status">正在检查浏览器配对状态…</p><button type="button" hidden>重试</button><script>
+(() => {
+  const k = 'wp.orca.pairedFor', r = 'orca.web.runtimeEnvironment.v1', user = ${JSON.stringify(user.slug)};
+  const message = document.querySelector('p'), retry = document.querySelector('button');
+  let running = false;
+  async function open() {
+    if (running) return;
+    running = true;
+    retry.hidden = true;
+    message.textContent = 'Orca 正在准备，请稍候…';
+    try {
+      if (localStorage.getItem(k) === user && localStorage.getItem(r)) {
+        location.href = '${prefix}';
+        return;
+      }
+      for (let retries = 0; retries <= 15; retries++) {
+        let response;
+        try {
+          response = await fetch('${prefix}pair', { method: 'POST', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', 'x-requested-with': 'fetch' } });
+        } catch { /* A temporary network failure uses the same bounded retry as 503. */ }
+        const value = response ? await response.json().catch(() => null) : null;
+        if (response?.status === 401 && value?.login) { location.href = value.login; return; }
+        if (response?.status === 200 && value?.webClientUrl) {
+          localStorage.removeItem(r);
+          localStorage.setItem(k, user);
+          location.href = value.webClientUrl;
+          return;
+        }
+        if (response && response.status !== 503) throw new Error('pair failed');
+        if (retries === 15) throw new Error('retry limit');
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+    } catch {
+      message.textContent = '暂时无法进入 Orca，请检查网络后点击“重试”；如仍失败，请联系管理员。';
+      retry.hidden = false;
+    } finally { running = false; }
+  }
+  retry.addEventListener('click', open);
+  void open();
+})()</script>`);
     }
     if (path === '/_wp/orca/pair' && req.method === 'POST') {
       if (!csrf(req)) { res.writeHead(403, noStore); res.end(); return true; }
