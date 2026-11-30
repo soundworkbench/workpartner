@@ -28,12 +28,17 @@ const suite = createSuite('access', async s => {
 });
 
 const comparable = reply => ({ status: reply.status, headers: Object.fromEntries(Object.entries(reply.headers).filter(([name]) => name !== 'date')) });
+const cachePolicy = reply => {
+  assert.equal(reply.headers['cache-control'], 'private, no-cache');
+  assert.equal(reply.headers.vary, 'cookie');
+  assert.match(reply.headers.etag, /^"[a-f0-9]+"$/);
+};
 
 test('client.js: byte-identical to a gateway without feedback for everyone who may not use it', LONG, async () => {
   const expectedExtra = feedbackClient({ maxImageBytes: 300000, maxImagesPerItem: 3 });
   for (const preview of ['on', 'off']) {
     const on = suite.gateways[preview + '/on'], off = suite.gateways[preview + '/off'];
-    const get = (gateway, who) => gateway.request('GET', CLIENT, { who });
+    const get = (gateway, who, headers) => gateway.request('GET', CLIENT, { who, headers });
     // Not signed in, signed in without a workspace, and signed in but not on the allow list.
     for (const who of ['none', 'pending', 'outsider']) {
       const withFeature = await get(on, who), without = await get(off, who), step = `preview ${preview}, ${who}: `;
@@ -47,7 +52,7 @@ test('client.js: byte-identical to a gateway without feedback for everyone who m
       plain[who] = await get(off, who);
       const body = plain[who].body.toString('utf8'), step = `preview ${preview}, feature off, ${who}: `;
       assert.equal(plain[who].status, 200);
-      assert.equal(plain[who].headers['cache-control'], 'no-store');
+      cachePolicy(plain[who]);
       assert.ok(!/feedback/i.test(body), step + 'no trace of feedback');
       if (preview === 'off') assert.equal(body, '// Workspace preview is disabled.' + guidHideGuardClient(), step + 'exact body');
       else assert.ok(body.startsWith(`(${installPreviewClient.toString()})(`) && body.endsWith(');'), step + 'only the preview client');
@@ -56,8 +61,18 @@ test('client.js: byte-identical to a gateway without feedback for everyone who m
     const extras = {};
     for (const who of ['member', 'handler']) {
       const reply = await get(on, who), step = `preview ${preview}, feature on, ${who}: `;
-      assert.deepEqual(comparable(reply), comparable(plain[who]), step + 'same status and headers as without feedback');
-      assert.equal(reply.headers['cache-control'], 'no-store', step + 'never cached');
+      assert.equal(reply.status, 200);
+      cachePolicy(reply);
+      // The feedback suffix changes both the body length and its validator.
+      const { etag, 'content-length': length, ...headers } = comparable(reply).headers;
+      const { etag: plainEtag, 'content-length': plainLength, ...plainHeaders } = comparable(plain[who]).headers;
+      assert.deepEqual(headers, plainHeaders, step + 'same response policy');
+      assert.notEqual(etag, plainEtag, step + 'different content has a different ETag');
+      assert.equal(Number(length) - Number(plainLength), Buffer.byteLength(expectedExtra));
+      const revalidated = await get(on, who, { 'if-none-match': etag });
+      assert.equal(revalidated.status, 304);
+      cachePolicy(revalidated);
+      assert.equal(revalidated.body.length, 0);
       const body = reply.body.toString('utf8'), base = plain[who].body.toString('utf8');
       assert.ok(body.startsWith(base), step + 'the original script is unchanged');
       extras[who] = body.slice(base.length);
@@ -68,11 +83,31 @@ test('client.js: byte-identical to a gateway without feedback for everyone who m
     }
     assert.equal(extras.member, extras.handler, `preview ${preview}: the same script for members and handlers`);
     // Taken off the list: the very next request is plain again.
+    const previous = await get(on, 'member');
     try {
       on.setPolicy([]);
-      const revoked = await get(on, 'member');
+      const revoked = await get(on, 'member', { 'if-none-match': previous.headers.etag });
+      assert.equal(revoked.status, 200, 'revocation must not revalidate a script with feedback');
+      cachePolicy(revoked);
+      assert.equal(revoked.headers.etag, plain.member.headers.etag);
       assert.ok(revoked.body.equals(plain.member.body), `preview ${preview}: plain script right after removal from the allow list`);
     } finally { on.setPolicy(ALLOW); }
+  }
+});
+
+test('client.js: outsider cannot revalidate a member ETag containing feedback', LONG, async () => {
+  for (const preview of ['on', 'off']) {
+    const gateway = suite.gateways[preview + '/on'];
+    const member = await gateway.request('GET', CLIENT, { who: 'member' });
+    assert.equal(member.status, 200); cachePolicy(member);
+    assert.match(member.body.toString('utf8'), /feedback/i);
+    const outsider = await gateway.request('GET', CLIENT, { who: 'outsider', headers: { 'if-none-match': member.headers.etag } });
+    assert.equal(outsider.status, 200, `preview ${preview}: member ETag must not yield 304 for outsider`);
+    cachePolicy(outsider);
+    assert.notEqual(outsider.headers.etag, member.headers.etag);
+    assert.doesNotMatch(outsider.body.toString('utf8'), /feedback/i);
+    const plain = await suite.gateways[preview + '/off'].request('GET', CLIENT, { who: 'outsider' });
+    assert.ok(outsider.body.equals(plain.body));
   }
 });
 
