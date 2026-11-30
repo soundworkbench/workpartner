@@ -20,6 +20,14 @@ const suite = createSuite('feishu-bot', async s => {
     s.menuCases.push({ label, gateway, feedback, feishuBot, myKey });
   }
 });
+// Changing the stand-in container bypasses gateway writes. Refresh through the real
+// API before each scenario so a preceding scenario's per-user cache cannot leak in.
+async function setBots(gateway, bots) {
+  gateway.setBots(bots);
+  const reply = await gateway.request('GET', API + '/bots?refresh=1', { who: 'member' });
+  assert.equal(reply.status, 200);
+  assert.deepEqual(JSON.parse(reply.body).bots.map(bot => bot.appId), bots.map(bot => bot.appId));
+}
 function init() {
   window.__copied = [];
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.__copied.push(value); } } });
@@ -97,7 +105,7 @@ async function fits(page) {
 for (const width of [1280, 390, 360]) {
   test(`agents page cards at ${width}px, states, actions and no overflow`, LONG, async () => {
     suite.harness.use(suite.main);
-    suite.main.setBots([bot, { ...bot, appId: 'cli_Second', name: '很长的飞书应用名字'.repeat(8), avatar, online: 'offline', lastEventAt: new Date(Date.now() - 5 * 60000).toISOString() },
+    await setBots(suite.main, [bot, { ...bot, appId: 'cli_Second', name: '很长的飞书应用名字'.repeat(8), avatar, online: 'offline', lastEventAt: new Date(Date.now() - 5 * 60000).toISOString() },
       { ...bot, appId: 'cli_Third', name: null, avatar: brokenAvatar, online: 'unknown', error: 'feishu_auth_failed' }]);
     await suite.session('width-' + width, { route: '/#/guid', viewport: { width, height: 844 }, avatar: width >= 768, init: [[init]] }, async ({ page, log }) => {
       await homeShot(page, width);
@@ -254,8 +262,35 @@ for (const width of [1280, 390, 360]) {
   });
 }
 
+test('manual refresh and reconnect replace cached cards without duplicates', LONG, async () => {
+  suite.harness.use(suite.main);
+  const bots = [bot, { ...bot, appId: 'cli_Second' }, { ...bot, appId: 'cli_Third' }];
+  await setBots(suite.main, bots);
+  await suite.session('cache-refresh', { init: [[init]] }, async ({ page }) => {
+    await ready(page);
+    assert.equal(await page.locator(CARD).count(), 3);
+    // An out-of-band container change is intentionally cached until explicit refresh.
+    suite.main.setBots([bot]);
+    const cached = await suite.main.request('GET', API + '/bots', { who: 'member' });
+    assert.deepEqual(JSON.parse(cached.body).bots.map(bot => bot.appId), bots.map(bot => bot.appId));
+    await page.locator(S).getByRole('button', { name: '刷新', exact: true }).click();
+    await page.waitForFunction(selector => document.querySelectorAll(selector).length === 1, CARD);
+    assert.equal(await page.locator(CARD).getAttribute('data-app-id'), bot.appId);
+
+    // A gateway write must invalidate immediately, including for ordinary subsequent GETs.
+    suite.main.setBots([{ ...bot, name: '重新连接后的机器人' }]);
+    const write = await suite.main.request('POST', API + '/reconnect', { who: 'member', body: {} });
+    assert.equal(write.status, 200);
+    const response = page.waitForResponse(r => r.url().endsWith(API + '/bots'));
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal((await response).status(), 200);
+    await page.locator(CARD).getByRole('heading', { name: '重新连接后的机器人', exact: true }).waitFor();
+    assert.equal(await page.locator(CARD).count(), 1);
+  });
+});
+
 test('dark desktop cards remain readable', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('dark', { route: '/#/guid', viewport: { width: 1280, height: 844 }, storage: { 'fixture-theme': 'dark' }, init: [[init]] }, async ({ page, log }) => {
     await homeShot(page, 'dark-1280');
     await ready(page); await page.locator(CARD).waitFor();
@@ -311,7 +346,7 @@ test('menu features share one separator in every enablement combination', LONG, 
 });
 
 test('empty state reuses the existing connection entry; absent entry disables add', LONG, async () => {
-  suite.harness.use(suite.noPreview); suite.noPreview.setBots([]);
+  suite.harness.use(suite.noPreview); await setBots(suite.noPreview, []);
   await suite.session('empty', { init: [[init]] }, async ({ page, log }) => {
     await ready(page);
     const add = page.getByRole('button', { name: '连接飞书', exact: true });
@@ -336,7 +371,7 @@ test('empty state reuses the existing connection entry; absent entry disables ad
 });
 
 test('one connected bot keeps add visible and never starts another connection', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('one-bot', { init: [[init]] }, async ({ page, log }) => {
     await ready(page); await page.locator(CARD).waitFor();
     const connectionRequests = () => log.requests.filter(url => url.includes(API) || url.includes('/_wp/aionui/feishu/'));
@@ -360,7 +395,7 @@ test('outside allowlist has no menu, cards or bot requests', LONG, async () => {
 });
 
 test('avatar menu and sidebar open the agents page; leaving it removes the cards', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('navigate', { init: [[init]] }, async ({ page, log }) => {
     await page.locator('[data-wp-nav="agents"]').waitFor();
     await page.locator('[data-wp-nav="agents"]').click(); await ready(page);
@@ -377,7 +412,7 @@ test('avatar menu and sidebar open the agents page; leaving it removes the cards
 });
 
 test('homepage has no bot cards until the agents page is opened', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('homepage-empty', { route: '/#/guid', init: [[init]] }, async ({ page, log }) => {
     await page.locator('[data-wp-nav="agents"]').waitFor();
     assert.equal(new URL(page.url()).hash, '#/guid');
@@ -388,7 +423,7 @@ test('homepage has no bot cards until the agents page is opened', LONG, async ()
 });
 
 test('agents page remounts after the main content is rebuilt', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('no-main', { init: [[init]] }, async ({ page, log }) => {
     await ready(page);
     await page.evaluate(() => {
@@ -403,7 +438,7 @@ test('agents page remounts after the main content is rebuilt', LONG, async () =>
 
 test('live admission failure removes the bot-owned menu separator', LONG, async () => {
   const { gateway } = suite.menuCases.find(value => value.feishuBot && !value.feedback && !value.myKey);
-  suite.harness.use(gateway); gateway.setBots([bot]);
+  suite.harness.use(gateway); await setBots(gateway, [bot]);
   await suite.session('revoke-separator', { init: [[init]] }, async ({ page, log }) => {
     await ready(page); await openMenu(page);
     await page.locator('[data-wp-feishu-bot]').evaluate(entry => entry.previousElementSibling.remove());
@@ -417,7 +452,7 @@ test('live admission failure removes the bot-owned menu separator', LONG, async 
 });
 
 test('SPA remount restores cards; live admission failure removes UI', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('remount-revoke', { init: [[init]] }, async ({ page, log }) => {
     await ready(page);
     await page.locator(S).evaluate(section => section.remove());
@@ -438,7 +473,7 @@ test('SPA remount restores cards; live admission failure removes UI', LONG, asyn
 
 
 test('router fallback, query refresh, back/forward and all sidebar destinations', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('route-history', { route: '/#/agents', init: [[init]] }, async ({ page, log }) => {
     await page.waitForFunction(() => location.hash === '#/guid');
     assert.equal(await page.locator(S).count(), 0, 'unknown path must be replaced, just like the upstream bundle');
@@ -477,7 +512,7 @@ test('router fallback, query refresh, back/forward and all sidebar destinations'
 });
 
 test('in-place search replaces the agents entry and Back returns to the preceding page', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('search-history', { route: '/#/conversation/before-agents', init: [[init]] }, async ({ page, log }) => {
     await enterAgents(page);
     await page.locator('[data-wp-nav="search"]').click();
@@ -491,7 +526,7 @@ test('in-place search replaces the agents entry and Back returns to the precedin
 });
 
 test('pushState with popstate dismisses the panel and Back restores it', LONG, async () => {
-  suite.harness.use(suite.main); suite.main.setBots([bot]);
+  suite.harness.use(suite.main); await setBots(suite.main, [bot]);
   await suite.session('popstate-navigation', { route: '/#/guid?wp=agents', init: [[init]] }, async ({ page, log }) => {
     await ready(page);
     await page.evaluate(() => {

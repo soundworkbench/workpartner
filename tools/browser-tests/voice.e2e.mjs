@@ -74,6 +74,42 @@ test('tap toggle inserts recognized WAV text through input event and never sends
   });
 });
 
+test('a tap queued during slow audio initialization stays recording until the next tap', LONG, async () => {
+  await session('slow-audio-tap', { init: [[() => {
+    const AudioContext = window.AudioContext;
+    window.AudioContext = new Proxy(AudioContext, { construct(target, args) {
+      // Cold audio-service startup can synchronously block the pointerdown handler.
+      // Keep real media/worklet/WAV handling; only make that first startup slow.
+      window.AudioContext = AudioContext;
+      const until = performance.now() + 500;
+      while (performance.now() < until) { /* Simulate synchronous browser startup. */ }
+      return new target(...args);
+    } });
+  }]] }, async ({ page }) => {
+    const hits = suite.harness.voice.hits.length;
+    await toggle(page);
+    assert.equal(await page.inputValue(AREA), TEXT);
+    assert.equal(suite.harness.voice.hits.length, hits + 1);
+    assert.deepEqual(await page.evaluate(() => window.__voiceInputs), [TEXT]);
+  });
+});
+
+test('voice client stays no-store and uncompressed even with conditional requests', LONG, async () => {
+  for (const gateway of [suite.main, suite.noPreview]) {
+    const plain = await gateway.request('GET', '/_wp/preview/client.js', { who: 'outsider' });
+    assert.ok(plain.headers.etag);
+    for (const validator of [plain.headers.etag, '*']) {
+      const reply = await gateway.request('GET', '/_wp/preview/client.js', { who: 'member',
+        headers: { 'accept-encoding': 'br, gzip', 'if-none-match': validator } });
+      assert.equal(reply.status, 200);
+      assert.equal(reply.headers['cache-control'], 'no-store');
+      assert.equal(reply.headers.etag, undefined);
+      assert.equal(reply.headers['content-encoding'], undefined);
+      assert.match(reply.body.toString(), /__wpVoice/);
+    }
+  }
+});
+
 test('focused insertion uses caret, unfocused insertion appends one space, selection replacement works', LONG, async () => {
   await session('caret', {}, async ({ page }) => {
     await page.fill(AREA, '前后'); await page.locator(AREA).evaluate(el => el.setSelectionRange(1, 1));
