@@ -177,7 +177,12 @@ for (const width of [1280, 390, 360]) {
       } else {
         assert.equal(await page.locator('#root > aside').evaluate(el => el.getBoundingClientRect().right <= 0), true);
         await chat.focus();
-        assert.equal(await first.locator('.wp-feishu-bot-summary').evaluate(el => getComputedStyle(el).visibility), 'visible');
+        // Re-entering from the mobile drawer can replace the cards during focus.
+        // Read the current connected node atomically, not a detached previous card.
+        await page.waitForFunction(selector => {
+          const summary = document.querySelector(selector);
+          return summary?.isConnected && getComputedStyle(summary).visibility === 'visible';
+        }, CARD + ' .wp-feishu-bot-summary');
         const summary = await first.locator('.wp-feishu-bot-summary').boundingBox(), actions = await first.locator('.wp-feishu-bot-actions').boundingBox();
         assert.ok(actions.y >= summary.y + summary.height);
       }

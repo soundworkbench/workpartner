@@ -50,12 +50,13 @@ COPY brand /tmp/brand
 COPY image/rebrand /tmp/rebrand
 COPY image/skills-zh.json /tmp/skills-zh.json
 COPY streaming/smooth-text.mjs /tmp/smooth-text.mjs
-RUN python3 -I /tmp/rebrand/rebrand.py /opt/aionui/static /opt/aionui/static-wp /tmp/brand /tmp/rebrand/overlay /tmp/smooth-text.mjs /tmp/brand/skin.json \
- && rm -rf /tmp/brand /tmp/rebrand /tmp/smooth-text.mjs /tmp/skills-zh.json
+RUN python3 -I /tmp/rebrand/rebrand.py /opt/aionui/static /opt/aionui/static-wp /tmp/brand /tmp/rebrand/overlay /tmp/smooth-text.mjs /tmp/brand/skin.json
 
 # Orca server、JConnect（cc-connect）、OfficeCLI、Codex CLI 与入口脚本；OfficeCLI 的技能在构建时生成，启动时同步给 Claude Code、链给 Codex；python 指向 python3。
 COPY pkg/orca /opt/orca
-RUN chmod -R a+rX /opt/orca \
+RUN python3 -I /tmp/rebrand/rebrand-orca.py /opt/orca/out/web /tmp/brand /tmp/rebrand/orca-overlay /tmp/brand/skin.json \
+ && rm -rf /tmp/brand /tmp/rebrand /tmp/smooth-text.mjs /tmp/skills-zh.json \
+ && chmod -R a+rX /opt/orca \
  && if [ ! -f /opt/orca/out/web/web-index.html ]; then echo '构建失败：Orca 网页版资源缺失，请先解出桌面 deb 的 renderer 到 pkg/orca/out/web' >&2; exit 1; fi \
  && ln -s /opt/workpartner/bin/orca /usr/local/bin/orca \
  && ln -s /opt/orca/bin/orca-ide /usr/local/bin/orca-ide

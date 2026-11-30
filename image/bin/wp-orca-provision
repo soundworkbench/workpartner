@@ -263,6 +263,10 @@ def provision(name):
             try:
                 with urlopen(f'http://127.0.0.1:{port}/json/list', timeout=1) as response:
                     cdp_info = json.loads(response.read())
+                # Recent Chromium also exposes its toolbar as a DevTools target.
+                # Navigate the blank tab we launched, never an internal UI target.
+                cdp_info = [target for target in cdp_info
+                            if target.get('type') == 'page' and target.get('url') == 'about:blank']
                 if cdp_info:
                     break
             except Exception:
@@ -272,6 +276,10 @@ def provision(name):
         cdp = CdpSocket(cdp_info[0]['webSocketDebuggerUrl'])
         cdp.call('Page.enable')
         cdp.call('Runtime.enable')
+        # This disposable automation profile uses English selectors. Declare its
+        # preference before the brand bootstrap; users' fresh profiles default to zh.
+        cdp.call('Page.addScriptToEvaluateOnNewDocument', {'source':
+            'localStorage.setItem("orca.web.settings.v1", JSON.stringify({uiLanguage:"en"}));'})
         cdp.call('Page.navigate', {'url': f'{origin}/web-index.html#pairing={pairing}'})
         ready = time.monotonic() + 45
         while time.monotonic() < ready:
@@ -306,6 +314,7 @@ def provision(name):
             point = evaluate(cdp, """(() => {
               const trigger = document.querySelector('[role=group][aria-label=Agent] [data-agent-launch-picker-trigger]');
               if (!trigger || trigger.disabled) return null;
+              trigger.scrollIntoView({block: "center"});
               const r = trigger.getBoundingClientRect();
               return {x: r.x + r.width / 2, y: r.y + r.height / 2};
             })()""")
@@ -318,6 +327,19 @@ def provision(name):
             raise ProvisionError('agent picker unavailable')
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
+            # A delayed first-run tip can intercept the initial picker click.
+            if click_button(cdp, 'Got it'):
+                time.sleep(0.3)
+                point = evaluate(cdp, """(() => {
+                  const trigger = document.querySelector('[role=group][aria-label=Agent] [data-agent-launch-picker-trigger]');
+                  if (!trigger || trigger.disabled) return null;
+                  trigger.scrollIntoView({block: "center"});
+                  const r = trigger.getBoundingClientRect();
+                  return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+                })()""")
+                if point:
+                    for kind in ('mousePressed', 'mouseReleased'):
+                        cdp.call('Input.dispatchMouseEvent', {'type': kind, 'button': 'left', 'clickCount': 1, **point})
             if evaluate(cdp, """(() => {
               const row = [...document.querySelectorAll('[data-agent-launch-row], [role=tab], [role=menuitem]')]
                 .find(e => (e.innerText.trim().startsWith('Claude Code') || e.getAttribute('aria-label') === 'Claude') && e.getBoundingClientRect().width > 0);
