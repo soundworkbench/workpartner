@@ -36,7 +36,9 @@ configuration. `orcaDefaultBotName` is materialized from
   the landing later does not navigate again.
 - The provisioning utility has English UI selectors. Its disposable browser
   profile explicitly saves English before navigation; it does not change the
-  default for users or write any server language setting.
+  default for users or write any server language setting. It selects the blank
+  page target instead of Chromium's internal toolbar, scrolls the agent picker
+  into view and retries it if a delayed first-run tip covered its initial click.
 
 There are no imports from private React stores, network interceptors, global
 fetch/WebSocket patches or minified bundle edits. DOM branding preserves the
