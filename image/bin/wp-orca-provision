@@ -272,6 +272,10 @@ def provision(name):
         cdp = CdpSocket(cdp_info[0]['webSocketDebuggerUrl'])
         cdp.call('Page.enable')
         cdp.call('Runtime.enable')
+        # This disposable automation profile uses English selectors. Declare its
+        # preference before the brand bootstrap; users' fresh profiles default to zh.
+        cdp.call('Page.addScriptToEvaluateOnNewDocument', {'source':
+            'localStorage.setItem("orca.web.settings.v1", JSON.stringify({uiLanguage:"en"}));'})
         cdp.call('Page.navigate', {'url': f'{origin}/web-index.html#pairing={pairing}'})
         ready = time.monotonic() + 45
         while time.monotonic() < ready:
