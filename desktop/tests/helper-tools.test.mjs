@@ -405,20 +405,24 @@ test('four simultaneous depth-eight searches share a bounded set of handles', as
     const { workerData, parentPort } = require('node:worker_threads');
     const fs = require('node:fs');
     const { root, store, roots, url, handleSlots, barrier } = workerData;
-    const read = fs.readSync;
-    fs.readSync = (...args) => {
-      if (Atomics.add(barrier, 0, 1) === 3) {
-        Atomics.store(barrier, 1, handleSlots.filter(Boolean).length);
-        Atomics.notify(barrier, 0);
-      }
-      for (let n; (n = Atomics.load(barrier, 0)) < 4;) {
-        if (Atomics.wait(barrier, 0, n, 5000) === 'timed-out') throw Error('workers did not overlap');
-      }
-      return read(...args);
-    };
-    require('node:module').syncBuiltinESMExports();
-    import(url).then(({ executeTool }) => parentPort.postMessage(executeTool('desktop_search_files',
-      { path: root, query: 'needle', mode: 'content', max_depth: 8 }, roots, store, Date.now() + 10000)));
+    import(url).then(({ executeTool }) => {
+      // Module loading also reads files synchronously. Install the barrier
+      // only after imports, so it measures search handles rather than imports.
+      const read = fs.readSync;
+      fs.readSync = (...args) => {
+        if (Atomics.add(barrier, 0, 1) === 3) {
+          Atomics.store(barrier, 1, handleSlots.filter(Boolean).length);
+          Atomics.notify(barrier, 0);
+        }
+        for (let n; (n = Atomics.load(barrier, 0)) < 4;) {
+          if (Atomics.wait(barrier, 0, n, 5000) === 'timed-out') throw Error('workers did not overlap');
+        }
+        return read(...args);
+      };
+      require('node:module').syncBuiltinESMExports();
+      parentPort.postMessage(executeTool('desktop_search_files',
+        { path: root, query: 'needle', mode: 'content', max_depth: 8 }, roots, store, Date.now() + 10000));
+    });
   `;
   const url = new URL('../dist/main/helper-tools.js', import.meta.url).href;
   const results = await Promise.all(Array.from({ length: 4 }, () => new Promise((resolve, reject) => {

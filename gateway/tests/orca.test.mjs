@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { createOrcaGateway } from '../orca.mjs';
 import { allowedUpgradeOrigin } from '../ws-origin.mjs';
 
@@ -40,10 +41,86 @@ test('anonymous page requests redirect and API requests return login JSON', asyn
   assert.deepEqual(JSON.parse(post.body), { error: 'login_required', login: '/_wp/login?next=%2F_wp%2Forca%2Fpair' });
 });
 
-test('open page redirects to login when its pairing request gets 401', async () => {
-  const f = fixture(); const out = f.response();
+async function openPage({ replies = [], stored = {} } = {}) {
+  const f = fixture(), out = f.response();
   await f.gateway.handle(f.request('/_wp/orca/open'), out, new URL('https://workspace.test/_wp/orca/open'), f.users);
-  assert.match(out.body, /x\.status===401/); assert.match(out.body, /value\?\.login/);
+  assert.equal(out.headers['cache-control'], 'no-store');
+  assert.equal(out.headers['x-content-type-options'], 'nosniff');
+  assert.match(out.body, /<button[^>]*hidden>重试<\/button>/);
+  const values = new Map(Object.entries(stored)), requests = [], timers = [];
+  const message = {}, button = { hidden: true, addEventListener(_event, handler) { this.click = handler; } };
+  const location = {};
+  vm.runInNewContext(out.body.match(/<script>([\s\S]*?)<\/script>/)[1], {
+    document: { querySelector: selector => selector === 'p' ? message : button }, location,
+    localStorage: { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) },
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      const reply = replies.shift() ?? { status: 503 };
+      if (reply instanceof Error) throw reply;
+      return { status: reply.status, json: async () => reply.value };
+    },
+    setTimeout: (callback, delay) => timers.push({ callback, delay }),
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await settle();
+  return { location, values, requests, timers, message, button, settle };
+}
+
+test('open page retries 503 and network failures every two seconds, then pairs', async () => {
+  const page = await openPage({ replies: [{ status: 503 }, new TypeError('offline'),
+    { status: 200, value: { webClientUrl: '/_wp/orca/web-index.html#pairing=test' } }],
+    stored: { 'wp.orca.pairedFor': 'other', 'orca.web.runtimeEnvironment.v1': 'old' } });
+  for (let i = 0; i < 2; i++) {
+    assert.match(page.message.textContent, /正在准备/);
+    assert.equal(page.button.hidden, true);
+    const timer = page.timers.shift(); assert.equal(timer.delay, 2000);
+    timer.callback(); await page.settle();
+  }
+  assert.equal(page.requests.length, 3);
+  assert.equal(page.requests[0].url, '/_wp/orca/pair');
+  assert.equal(page.requests[0].options.method, 'POST');
+  assert.equal(page.requests[0].options.credentials, 'same-origin');
+  assert.equal(page.requests[0].options.headers['x-requested-with'], 'fetch');
+  assert.equal(page.location.href, '/_wp/orca/web-index.html#pairing=test');
+  assert.equal(page.values.get('wp.orca.pairedFor'), 'alice');
+  assert.equal(page.values.has('orca.web.runtimeEnvironment.v1'), false);
+});
+
+test('open page stops after fifteen retries and its button starts a fresh attempt', async () => {
+  const page = await openPage();
+  // Clicking while an automatic retry is pending must not create another loop.
+  await page.button.click();
+  assert.equal(page.requests.length, 1);
+  for (let i = 0; i < 15; i++) {
+    assert.equal(page.timers.length, 1);
+    page.timers.shift().callback(); await page.settle();
+  }
+  assert.equal(page.requests.length, 16);
+  assert.equal(page.timers.length, 0);
+  assert.equal(page.button.hidden, false);
+  assert.match(page.message.textContent, /点击“重试”/);
+  void page.button.click(); await page.settle();
+  assert.equal(page.requests.length, 17);
+  assert.equal(page.button.hidden, true);
+  assert.equal(page.timers.length, 1);
+});
+
+test('open page reuses only this user pairing and redirects an expired session to login', async () => {
+  const paired = await openPage({ stored: { 'wp.orca.pairedFor': 'alice', 'orca.web.runtimeEnvironment.v1': 'saved' } });
+  assert.equal(paired.location.href, '/_wp/orca/'); assert.equal(paired.requests.length, 0);
+  const login = await openPage({ replies: [{ status: 401, value: { login: '/_wp/login?next=orca' } }] });
+  assert.equal(login.location.href, '/_wp/login?next=orca'); assert.equal(login.timers.length, 0);
+  const missingRuntime = await openPage({ stored: { 'wp.orca.pairedFor': 'alice' } });
+  assert.equal(missingRuntime.requests.length, 1);
+});
+
+test('open page offers manual retry immediately on non-503 or malformed success', async () => {
+  for (const status of [401, 403, 500, 200]) {
+    const page = await openPage({ replies: [{ status }] });
+    assert.equal(page.button.hidden, false);
+    assert.equal(page.timers.length, 0);
+    assert.equal(page.location.href, undefined);
+  }
 });
 
 test('WebSocket Origin policy accepts the gateway and desktop app origins only', () => {
