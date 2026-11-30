@@ -29,7 +29,7 @@ test('static ETags change with image ID and exclude dynamic routes', () => {
   assert.equal(aionuiEtag('sha256:v1', { ...req, method: 'POST' }), null);
 });
 function botsFixture() {
-  let now = 0, revision = 1, gate, failure, subAllowed = true;
+  let now = 0, revision = 1, gate, failure, subAllowed = true, setup = 'unconnected';
   const calls = [];
   const handler = createFeishuBot({ organization: { server: { publicOrigin: 'https://test' }, runtime: { uid: 1 } },
     organizationData: () => ({ features: { feishuBot: true }, feishuBot: { allow: ['*'], subAgents: { allow: subAllowed ? ['*'] : [] } } }),
@@ -42,12 +42,46 @@ function botsFixture() {
         if (failure === 'exec') throw new Error('exec failed');
         return { exitCode: 0, stdout: failure === 'invalid' ? '{"ok":true}' : JSON.stringify(value) };
       }
-      return { exitCode: 0, stdout: JSON.stringify({ ok: true, agent, status: 'unconnected' }) };
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true, agent, status: setup }) };
     } } });
   return { handler, calls, get: (route = '/_wp/feishu-bot/bots', headers) => call(handler, route, headers),
     set time(v) { now = v; }, set revision(v) { revision = v; }, set gate(v) { gate = v; }, set failure(v) { failure = v; },
-    denySub() { subAllowed = false; } };
+    set setup(v) { setup = v; }, denySub() { subAllowed = false; } };
 }
+
+for (const initial of [undefined, 'waiting', 'connected']) test(`setup connected invalidates bots immediately after ${initial}`, async () => {
+  const f = botsFixture(), route = '/_wp/feishu-bot/agents/s12345678/setup';
+  if (initial) { f.setup = initial; await f.get(route); }
+  await f.get(); await f.get(undefined, { cookie: 'two' });
+  f.revision = 2; f.setup = 'connected';
+  assert.equal((await f.get()).data.bots[0].name, 'v1');
+  assert.equal((await f.get(route)).data.status, 'connected');
+  assert.equal((await f.get()).data.bots[0].name, 'v2');
+  assert.equal((await f.get(undefined, { cookie: 'two' })).data.bots[0].name, 'v1');
+});
+
+test('setup state changes invalidate only their user; unchanged polling retains bots cache', async () => {
+  const f = botsFixture(), route = '/_wp/feishu-bot/agents/s12345678/setup';
+  f.setup = 'waiting'; await f.get(route); await f.get();
+  await f.get(undefined, { cookie: 'two' });
+  // Another agent's observation must not overwrite this agent's last status.
+  f.setup = 'expired'; await f.get('/_wp/feishu-bot/agents/s87654321/setup'); await f.get();
+  f.revision = 2; f.setup = 'waiting'; await f.get(route);
+  assert.equal((await f.get()).data.bots[0].name, 'v1');
+  f.setup = 'expired'; assert.equal((await f.get(route)).data.status, 'expired');
+  assert.equal((await f.get()).data.bots[0].name, 'v2');
+  assert.equal((await f.get(undefined, { cookie: 'two' })).data.bots[0].name, 'v1');
+});
+
+test('setup connected discards an in-flight stale bots result', async () => {
+  const f = botsFixture(); await f.get(); f.time = 60001;
+  const gate = deferred(); f.gate = gate; await f.get();
+  f.setup = 'connected'; await f.get('/_wp/feishu-bot/agents/s12345678/setup');
+  f.gate = null; f.revision = 2;
+  assert.equal((await f.get()).data.bots[0].name, 'v2');
+  gate.resolve(); await tick();
+  assert.equal((await f.get()).data.bots[0].name, 'v2');
+});
 
 test('bots cache isolates users, preserves bodies and rechecks current policy', async () => {
   const f = botsFixture(), first = await f.get();
@@ -225,6 +259,25 @@ test('real gateway response chain handles compression, caching and broken upstre
   t.after(() => { globalThis.fetch = savedFetch; });
   const f = await gatewayFixture({ address: { host: 'fixture', port: 80 }, autoTitle: true, orca: true }); t.after(() => f.close());
   const request = (route = '/assets/app-AbCd1234.imm.js', headers = {}, method = 'GET') => memoryRequest(f.server, route, { cookie: f.cookie, ...headers }, method);
+  await t.test('onboarding restarted invalidates bots immediately through the real gateway callback', async () => {
+    const originalExec = f.runtime.exec;
+    let connected = false;
+    f.runtime.exec = async (_slug, argv) => {
+      if (argv[2] === 'connected') connected = true;
+      const data = argv[2] === 'info' ? { ok: true, bots: connected ? [{ appId: 'cli_NewMain', name: '新主机器人' }] : [] }
+        : argv[2] === 'status' ? { status: 'needs_restart' } : { ok: true };
+      return { exitCode: 0, stdout: JSON.stringify(data), logs: JSON.stringify(data) };
+    };
+    try {
+      const bots = async (headers = {}) => JSON.parse((await request('/_wp/feishu-bot/bots', headers)).body);
+      assert.deepEqual((await bots()).bots, []);
+      assert.deepEqual((await bots({ cookie: f.otherCookie })).bots, []);
+      const status = await request('/_wp/aionui/feishu/status');
+      assert.equal(status.status, 200); assert.deepEqual(JSON.parse(status.body), { status: 'connected' });
+      assert.equal((await bots()).bots[0]?.appId, 'cli_NewMain');
+      assert.deepEqual((await bots({ cookie: f.otherCookie })).bots, []);
+    } finally { f.runtime.exec = originalExec; }
+  });
   await t.test('Orca hashed assets stay private alongside private marked assets and gateway 304s', async () => {
     spec = {};
     const marked = await request(undefined, { 'accept-encoding': 'br' });

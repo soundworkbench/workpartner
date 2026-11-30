@@ -95,6 +95,22 @@ test('client.js: byte-identical to a gateway without feedback for everyone who m
   }
 });
 
+test('client.js: outsider cannot revalidate a member ETag containing feedback', LONG, async () => {
+  for (const preview of ['on', 'off']) {
+    const gateway = suite.gateways[preview + '/on'];
+    const member = await gateway.request('GET', CLIENT, { who: 'member' });
+    assert.equal(member.status, 200); cachePolicy(member);
+    assert.match(member.body.toString('utf8'), /feedback/i);
+    const outsider = await gateway.request('GET', CLIENT, { who: 'outsider', headers: { 'if-none-match': member.headers.etag } });
+    assert.equal(outsider.status, 200, `preview ${preview}: member ETag must not yield 304 for outsider`);
+    cachePolicy(outsider);
+    assert.notEqual(outsider.headers.etag, member.headers.etag);
+    assert.doesNotMatch(outsider.body.toString('utf8'), /feedback/i);
+    const plain = await suite.gateways[preview + '/off'].request('GET', CLIENT, { who: 'outsider' });
+    assert.ok(outsider.body.equals(plain.body));
+  }
+});
+
 test('page: no entry, style, dialog or request without access, even with the link parameter', LONG, async () => {
   const cases = [['outsider', 'outsider', suite.main], ['feature-off', 'member', suite.gateways['on/off']], ['feature-off-preview-off', 'member', suite.gateways['off/off']]];
   try {

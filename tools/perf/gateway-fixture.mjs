@@ -70,7 +70,7 @@ export async function gatewayFixture({ address, delay = 0, autoTitle = false, or
     const data = Buffer.from(JSON.stringify({ u: u.unionId, n: u.slug, e: Math.floor(Date.now() / 1000) + 600 })).toString('base64url');
     return `wp_sid=${data}.${crypto.createHmac('sha256', key).update(data).digest('base64url')}`;
   };
-  return { server, calls, org, cookie: cookieFor(user), otherCookie: cookieFor(other), close() {
+  return { server, calls, org, runtime, cookie: cookieFor(user), otherCookie: cookieFor(other), close() {
     server.closeAllConnections(); server.close();
     if (previousOrg === undefined) delete process.env.WORKPARTNER_ORG_DIR; else process.env.WORKPARTNER_ORG_DIR = previousOrg;
     fs.rmSync(dir, { recursive: true, force: true });

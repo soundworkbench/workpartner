@@ -80,6 +80,7 @@ function readJson(req) {
 export function createFeishuBot({ organization, organizationData, authenticate, runtime, now = Date.now, cacheEnabled = false }) {
   // 两个前端都会在页面打开时请求，网关集中缓存让所有人受益，也避免改前端后打开菜单再多等一次 exec。
   const pending = new Map(), restarting = new Map(), writes = new Map(), subAgentSupport = new Map(), cache = new Map(), versions = new Map();
+  const setupStates = new Map();
   const origin = organization.server.publicOrigin || `https://${organization.server.publicHost}`;
   function policy(sub = false) {
     try {
@@ -158,6 +159,11 @@ export function createFeishuBot({ organization, organizationData, authenticate, 
     const data = await command(user, 'feishu-onboard.py', ['status', '--agent', id], { timeout: 10000, status: true });
     const status = data.status === 'unconnected' ? 'none' : data.status;
     if (!STATES.includes(status)) throw fail(503);
+    const key = user.slug + ':' + id;
+    // 扫码由容器异步完成；网关观察到变化时也必须清列表，包括旧的并发 info。
+    if (status === 'connected' || setupStates.get(key) !== status) invalidate(user.slug);
+    setupStates.set(key, status);
+    while (setupStates.size > 3000) setupStates.delete(setupStates.keys().next().value);
     return { status,
       ...((typeof data.expiresAt === 'number' && Number.isFinite(data.expiresAt) && data.expiresAt >= 0 || typeof data.expiresAt === 'string' && Number.isFinite(Date.parse(data.expiresAt))) ? { expiresAt: data.expiresAt } : {}),
       ...(status === 'waiting' && typeof data.qr === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(data.qr) && !data.qr.includes('\n') ? { qr: data.qr } : {}) };
@@ -238,5 +244,6 @@ export function createFeishuBot({ organization, organizationData, authenticate, 
     return true;
   };
   handle.clientFor = user => admitted(user) ? feishuBotClient() : '';
+  handle.invalidate = invalidate;
   return handle;
 }

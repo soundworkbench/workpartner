@@ -67,7 +67,7 @@ const marketSkills = createMarketSkills({
 });
 const feishuOnboarding = createFeishuOnboarding({
   authenticate: req => userFor(req).user, runtime, uid: organization.runtime.uid,
-  origin: `https://${PUBLIC_HOST}`, restarted: slug => aionui.forget(slug),
+  origin: `https://${PUBLIC_HOST}`, restarted: slug => { aionui.forget(slug); feishuBot.invalidate(slug); },
 });
 
 // 登录凭证：{u: union_id, n: 姓名, e: 到期秒} 的 base64url 加 HMAC 签名，30 天有效。
