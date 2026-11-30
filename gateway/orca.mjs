@@ -15,6 +15,10 @@ function enabledFor(config, user) {
     && (config.users.includes('*') || config.users.includes(user.slug)));
 }
 
+function isImmutableAsset(path) {
+  return /^\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\.(?:js|mjs|css|woff2?|ttf|svg|png|jpe?g|webp|ico|wasm)$/.test(path);
+}
+
 function safeUpstreamPath(raw, prefix) {
   const pathname = String(raw || '').split('?')[0];
   if (pathname.includes('\0') || pathname.includes('\\') || /(?:^|\/)\.\.(?:\/|$)/.test(pathname)) return null;
@@ -132,11 +136,15 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
   function csrf(req) { return req.headers.origin === origin || req.headers.origin === `${origin}/`; }
   function proxy(req, res, user, path) {
     log(`orca http routed user=${user.slug}`);
+    const immutableAsset = (req.method === 'GET' || req.method === 'HEAD') && isImmutableAsset(path);
     return address(user).then(up => new Promise(resolve => {
       const headers = { ...req.headers }; delete headers.cookie; delete headers.host;
-      headers['cache-control'] = 'no-store';
+      if (!immutableAsset) headers['cache-control'] = 'no-store';
       const request = http.request({ ...up, path: `${path}${String(req.url).includes('?') ? `?${String(req.url).split('?')[1]}` : ''}`, method: req.method, headers }, response => {
         const out = { ...response.headers, ...noStore }; delete out['set-cookie'];
+        if (immutableAsset && (response.statusCode === 200 || response.statusCode === 304)) {
+          out['cache-control'] = 'private, max-age=31536000, immutable';
+        }
         res.writeHead(response.statusCode || 502, out); response.pipe(res); response.on('end', () => resolve(true));
       });
       request.on('error', () => { if (!res.headersSent) writePage(res, 503, 'Orca 正在准备', '<p>请稍后刷新。</p>'); resolve(true); });

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -18,6 +19,130 @@ function fixture({ user = { slug: 'alice' }, enabled = true } = {}) {
   const response = () => ({ status: 0, headers: {}, body: '', writeHead(status, headers) { this.status = status; this.headers = headers; }, end(body = '') { this.body = String(body); } });
   return { gateway, calls, logs, request, response, stateFile, users: [user], organization, runtime };
 }
+
+async function proxyFixture(t, options) {
+  const f = fixture(options);
+  t.after(() => fs.rmSync(path.dirname(f.stateFile), { recursive: true, force: true }));
+  const requests = [];
+  let status = 200;
+  const listen = server => new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server.address()));
+    t.after(() => new Promise(done => server.close(done)));
+  });
+  const upstream = await listen(http.createServer((req, res) => {
+    requests.push({ url: req.url, method: req.method, headers: req.headers });
+    res.writeHead(status, { 'cache-control': 'public, max-age=60', 'set-cookie': 'upstream=test', 'x-content-type-options': 'invalid' });
+    req.resume();
+    res.end('upstream response');
+  }));
+  f.runtime.address = async () => ({ host: upstream.address, port: upstream.port });
+  const gateway = await listen(http.createServer((req, res) => {
+    f.gateway.handle(req, res, new URL(req.url, 'https://workspace.test'), f.users).catch(error => res.destroy(error));
+  }));
+  const request = (url, { method = 'GET', headers = {} } = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ host: gateway.address, port: gateway.port, path: url, method,
+      headers: { host: 'workspace.test', cookie: 'wp_sid=test', origin: 'https://workspace.test', ...headers } }, res => {
+      res.resume();
+      res.on('error', reject);
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  return { request, requests, setStatus(value) { status = value; } };
+}
+
+test('hashed assets allow private immutable caching only for GET/HEAD successes and revalidation', async t => {
+  const f = await proxyFixture(t);
+  for (const method of ['GET', 'HEAD']) {
+    for (const status of [200, 304]) {
+      f.setStatus(status);
+      const out = await f.request('/_wp/orca/assets/app-AbCd1234.js', { method });
+      assert.equal(out.status, status);
+      assert.equal(out.headers['cache-control'], 'private, max-age=31536000, immutable');
+      assert.equal(out.headers['x-content-type-options'], 'nosniff');
+      assert.equal(out.headers['set-cookie'], undefined);
+      const upstream = f.requests.at(-1);
+      assert.equal(upstream.url, '/assets/app-AbCd1234.js');
+      assert.equal(upstream.method, method);
+      assert.equal(upstream.headers['cache-control'], undefined);
+      assert.equal(upstream.headers.cookie, undefined);
+      assert.notEqual(upstream.headers.host, 'workspace.test');
+    }
+  }
+  f.setStatus(200);
+  const out = await f.request('/_wp/orca/assets/app-AbCd1234.css?v=1', { headers: { 'cache-control': 'max-age=0' } });
+  assert.equal(out.headers['cache-control'], 'private, max-age=31536000, immutable');
+  assert.equal(f.requests.at(-1).headers['cache-control'], 'max-age=0');
+  assert.equal(f.requests.at(-1).url, '/assets/app-AbCd1234.css?v=1');
+});
+
+test('hashed asset errors and other non-200/304 responses remain no-store', async t => {
+  const f = await proxyFixture(t);
+  for (const method of ['GET', 'HEAD']) {
+    for (const status of [206, 302, 404, 500]) {
+      f.setStatus(status);
+      const out = await f.request('/_wp/orca/assets/app-AbCd1234.js', { method });
+      assert.equal(out.status, status);
+      assert.equal(out.headers['cache-control'], 'no-store');
+      assert.equal(out.headers['x-content-type-options'], 'nosniff');
+      assert.equal(out.headers['set-cookie'], undefined);
+    }
+  }
+});
+
+test('HTML, unhashed files, nested paths and non-read methods force no-store upstream and downstream', async t => {
+  const f = await proxyFixture(t);
+  for (const [method, url] of [
+    ['GET', '/_wp/orca/'], ['GET', '/_wp/orca/web-index.html'],
+    ['GET', '/_wp/orca/assets/nohash.js'], ['GET', '/_wp/orca/assets/app-Ab123.js'],
+    ['GET', '/_wp/orca/assets/app-AbCd1234.html'], ['GET', '/_wp/orca/assets/app-AbCd1234.js.map'],
+    ['GET', '/_wp/orca/assets/nested/app-AbCd1234.js'], ['GET', '/_wp/orca/other/app-AbCd1234.js'],
+    ['POST', '/_wp/orca/assets/app-AbCd1234.js'], ['PUT', '/_wp/orca/assets/app-AbCd1234.js'],
+  ]) {
+    for (const status of [200, 304]) {
+      f.setStatus(status);
+      const out = await f.request(url, { method, headers: { 'cache-control': 'public, max-age=60' } });
+      assert.equal(out.status, status);
+      assert.equal(out.headers['cache-control'], 'no-store', `${method} ${url}`);
+      assert.equal(out.headers['x-content-type-options'], 'nosniff');
+      assert.equal(out.headers['set-cookie'], undefined);
+      assert.equal(f.requests.at(-1).headers['cache-control'], 'no-store');
+      assert.equal(f.requests.at(-1).headers.cookie, undefined);
+      assert.notEqual(f.requests.at(-1).headers.host, 'workspace.test');
+    }
+  }
+});
+
+test('pairing, desktop endpoints and traversal attempts remain no-store without HTTP proxying', async t => {
+  const f = await proxyFixture(t);
+  for (const [method, url, status] of [
+    ['GET', '/_wp/orca/open', 200], ['POST', '/_wp/orca/pair', 200],
+    ['GET', '/_wp/orca/desktop', 200], ['POST', '/_wp/orca/desktop/pair', 200],
+    ['POST', '/_wp/orca/desktop/generate', 200], ['POST', '/_wp/orca/desktop/revoke', 200],
+    ['GET', '/_wp/orca-d/invalid/assets/app-AbCd1234.js', 404],
+    ['GET', '/_wp/orca/assets/../app-AbCd1234.js', 404],
+    ['GET', '/_wp/orca/assets/%252e%252e/app-AbCd1234.js', 404],
+  ]) {
+    const out = await f.request(url, { method });
+    assert.equal(out.status, status, url);
+    assert.equal(out.headers['cache-control'], 'no-store', url);
+    assert.equal(out.headers['x-content-type-options'], 'nosniff');
+  }
+  assert.equal(f.requests.length, 0);
+});
+
+test('hashed assets still require an admitted session and never cache access failures', async t => {
+  for (const [options, status] of [[{ user: null }, 302], [{ enabled: false }, 403]]) {
+    const f = await proxyFixture(t, options);
+    const out = await f.request('/_wp/orca/assets/app-AbCd1234.js');
+    assert.equal(out.status, status);
+    assert.equal(out.headers['cache-control'], 'no-store');
+    assert.equal(out.headers['x-content-type-options'], 'nosniff');
+    assert.equal(f.requests.length, 0);
+  }
+});
 
 test('Orca requires a session and gives disabled users a clear page', async () => {
   const f = fixture();
