@@ -36,7 +36,7 @@ export function materializeAppearance(destination, data = organizationData()) {
   for (const file of ['icon-512.png', 'icon-192.png', 'apple-touch-icon.png', 'favicon.svg', 'agents/chatgpt.svg', 'agents/claude.svg', 'wp-pet.js', 'wp-pet.css']) {
     readFileSync(join(destination, file));
   }
-  writeFileSync(join(destination, 'skin.json'), JSON.stringify({ productName, copy, themeColor: appearance.themeColor, avatarColor: appearance.avatarColor, bridgeEnabled: Boolean(data.bridge.template) }, null, 2) + '\n');
+  writeFileSync(join(destination, 'skin.json'), JSON.stringify({ productName, copy, themeColor: appearance.themeColor, avatarColor: appearance.avatarColor, bridgeEnabled: Boolean(data.bridge.template), orcaDefaultBotName: data.features?.orca?.defaultBot?.name || '工作伙伴' }, null, 2) + '\n');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) materializeAppearance(resolve(process.argv[2]));

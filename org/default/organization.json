@@ -166,7 +166,8 @@
     "feishuOnboarding": true,
     "marketSkills": true,
     "autoTitle": true,
-    "preview": true
+    "preview": true,
+    "orca": { "enabled": false, "users": [], "port": 6768 }
   },
   "market": {
     "autoPublish": false,

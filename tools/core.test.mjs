@@ -279,8 +279,17 @@ test('neutral image inputs assemble without a private organization', async t => 
   assert.deepEqual(selected.image.skills, []);
   assert.equal(selected.bridge.template, '');
   assert.ok(fs.existsSync(path.join(dir, 'brand/skin.json')));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'brand/skin.json'))).orcaDefaultBotName, '工作伙伴');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'image/bin/legacy-instructions.json'))),
     JSON.parse(fs.readFileSync(path.join(root, 'image/bin/legacy-instructions.json'))));
+});
+
+test('Orca skin uses the selected organization default bot name', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workpartner-orca-skin-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const data = organizationData({});
+  materializeAppearance(dir, { ...data, features: { ...data.features, orca: { defaultBot: { name: '示例助手' } } } });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'skin.json'))).orcaDefaultBotName, '示例助手');
 });
 
 test('selected model defaults reach both engine templates and the browser catalog', t => {

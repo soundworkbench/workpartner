@@ -64,26 +64,34 @@ if ! instructions_error=$(python3 -I /opt/workpartner/bin/wp-sync-instructions.p
   printf '警告：%s；继续启动，下次启动重试。\n' "$instructions_error" >&2
 fi
 
-# MCP discovery has a three-second total deadline; failures do not block startup.
-node /opt/workpartner/bin/wp-mcp-start.mjs || echo "Managed MCP setup unavailable; startup continues." >&2
-
+# Published credential links must exist before MCP clients and AionUi start.
 . /opt/workpartner/bin/wp-init-hooks.sh
 wp_ensure_srv_directory
 wp_init_hooks
 
+# MCP discovery has a three-second total deadline; failures do not block startup.
+node /opt/workpartner/bin/wp-mcp-start.mjs || echo "Managed MCP setup unavailable; startup continues." >&2
+
 cd /data/work
 bridge_supervisor_pid=''
+orca_supervisor_pid=''
+orca_provision_pid=''
+. /opt/workpartner/bin/orca-supervisor.sh
 cleanup() {
   local -a pids
   mapfile -t pids < <(jobs -p)
   if [ "${#pids[@]}" -gt 0 ]; then kill "${pids[@]}" 2>/dev/null || true; fi
   if [ -n "$bridge_supervisor_pid" ]; then wait "$bridge_supervisor_pid" 2>/dev/null || true; fi
+  if [ -n "$orca_supervisor_pid" ]; then wait "$orca_supervisor_pid" 2>/dev/null || true; fi
+  if [ -n "$orca_provision_pid" ]; then wait "$orca_provision_pid" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
 # Near the memory limit, end the largest agent tool command instead of losing the whole container.
 python3 -I /opt/workpartner/bin/wp-memory-watchdog.py &
 AIONUI_PORT=${AIONUI_PORT:-25808}
+
+start_orca_if_enabled
 # 上次被杀时还在回复的网页对话各加一行中断提示；飞书对话由消息桥自己续做或提示。
 python3 -I /opt/workpartner/bin/wp-interrupted.py /data/aionui-data/aionui-backend.db
 mark configured

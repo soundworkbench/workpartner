@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { registerHooks } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export async function gatewayFixture({ address, delay = 0, autoTitle = false, root = fileURLToPath(new URL('../../', import.meta.url)) } = {}) {
+export async function gatewayFixture({ address, delay = 0, autoTitle = false, orca = false, root = fileURLToPath(new URL('../../', import.meta.url)) } = {}) {
   const { organizationData, nextModelConfig } = await import(pathToFileURL(path.join(root, 'gateway/organization/resolve.mjs')));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-load-'));
   const org = structuredClone(organizationData({}));
@@ -17,6 +17,7 @@ export async function gatewayFixture({ address, delay = 0, autoTitle = false, ro
   for (const name of Object.keys(org.features)) org.features[name] = false;
   org.features.feishuBot = org.features.feishuOnboarding = true;
   org.features.autoTitle = autoTitle;
+  if (orca) org.features.orca = { enabled: true, users: ['*'], port: 6768 };
   org.feishuBot = { allow: ['*'], subAgents: { allow: ['*'] } };
   org.extensions = {};
   org.dataTools = null;
@@ -35,13 +36,17 @@ export async function gatewayFixture({ address, delay = 0, autoTitle = false, ro
   fs.writeFileSync(path.join(dir, 'organization.json'), JSON.stringify(org));
   const calls = [];
   const runtime = {
+    address: async () => address,
     inspect: async () => ({ exists: true, running: true, image: 'fixture-image', imageId: 'sha256:fixture',
-      address, env: ['WORKPARTNER_MODEL_CONFIG=' + JSON.stringify(nextModelConfig(org))] }),
+      address, env: ['WORKPARTNER_MODEL_CONFIG=' + JSON.stringify(nextModelConfig(org)),
+        ...(orca ? ['WP_ORCA=1', 'WP_ORCA_PORT=6768', 'WP_ORCA_ADDRESS=wss://perf.test/_wp/orca/'] : [])] }),
     imageId: async () => 'sha256:fixture', ensureIsolation: async () => {},
     exec: async (slug, argv) => {
       calls.push({ slug, argv });
       await new Promise(resolve => setTimeout(resolve, delay));
-      const data = argv.includes('status') ? { status: 'connected' } : { ok: true, bots: [] };
+      const data = argv[0] === 'orca' && argv[1] === 'pair'
+        ? { webClientUrl: 'https://perf.test/_wp/orca/web-index.html#pairing=synthetic' }
+        : argv.includes('status') ? { status: 'connected' } : { ok: true, bots: [] };
       const stdout = JSON.stringify(data);
       return { exitCode: 0, stdout, logs: stdout };
     },

@@ -36,6 +36,14 @@ function shell() {
   const route = navigationPolicy(origin, preview, loginOrigins, url => opened.push(url), () => time);
   return { opened, route, advance: ms => { time += ms; } };
 }
+test('Orca pairing redirects and home recovery remain in the main window', () => {
+  const { route, opened } = shell();
+  for (const path of ['/', '/_wp/orca/open', '/_wp/orca/web-index.html#pairing=fixture', '/_wp/orca/']) {
+    for (const source of ['navigation', 'redirect']) assert.equal(route(origin + path, source), 'main');
+    assert.equal(logTarget(origin + path).includes('#pairing='), false);
+  }
+  assert.deepEqual(opened, []);
+});
 test('重定向到飞书及 Lark 登录域保留在主窗口', () => {
   const { route, opened } = shell();
   for (const domain of ['feishu.cn', 'larksuite.com']) {

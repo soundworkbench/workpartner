@@ -3,6 +3,7 @@
 // 容器停了就启动；旧版后端 的一次性口令在这里换成登录 cookie，浏览器只和网关打交道。
 import { gatewayExtension } from './optional-modules.mjs';
 import { createGatewayServices } from './services.mjs';
+import { createDesktopRelay, rejectUpgrade } from './desktop-relay.mjs';
 import { resolveOrganization, organizationData, nextModelConfig } from "./organization/resolve.mjs";
 import http from "node:http";
 import net from "node:net";
@@ -20,6 +21,8 @@ import { createChatTitles } from "./title.mjs";
 import { isNavigation, notReady, updatingText } from "./starting.mjs";
 import { guidHideGuardClient } from './guid-hide-guard-client.mjs';
 import { proxyPipeline } from './proxy-pipeline.mjs';
+import { createOrcaGateway } from './orca.mjs';
+import { allowedUpgradeOrigin } from './ws-origin.mjs';
 
 import { createSharedSkillStore, createSharedSkillsHandler } from './market-shared.mjs';
 import { createMarketModelReview } from './market-model-review.mjs';
@@ -42,9 +45,14 @@ if (migration.kind === 'docker' && Object.keys(organization.runtime.k8s?.userIma
   console.warn('runtime.k8s.userImages is only supported on Kubernetes; ignoring it for Docker');
 }
 const runtime = migration.guardRuntime(createRuntime(organization), users);
+const orca = createOrcaGateway({
+  organization, runtime, userFor: req => userFor(req), uid: organization.runtime.uid,
+  log: message => console.warn(`[orca] ${message}`),
+});
 const legacyRuntime = migration.kind === 'k8s' ? undefined : migration.guardRuntime(createLegacyRuntime(organization), users);
 const aionui = createAionui({
   runtime, owns: migration.owns, kind: migration.kind, modelConfig: slug => nextModelConfig(organizationData(), {}, slug), image: organization.runtime.nextImage,
+  orca: organization.features.orca, publicHost: PUBLIC_HOST,
   userImages: migration.kind === 'k8s' ? organization.runtime.k8s?.userImages : undefined,
   uid: organization.runtime.uid, reconcileExclude: organization.runtime.k8s?.reconcileExclude,
   secretDir: `${organization.runtime.secureDirectory}/aionui`,
@@ -122,12 +130,18 @@ const sharedSkills = sharedStore && createSharedSkillsHandler({
   execute: executeSkill,
 });
 const dataTools = createDataTools({ organization, authenticate: req => tokenUser(req, SESSION_KEY, users()), sessionAuthenticate: req => userFor(req).user });
+const allowedGatewayHost = host => host === PUBLIC_HOST || host === `${PUBLIC_HOST}:443`
+  || (Boolean(legacy) && organization.server.legacyHosts.includes(host)) || host === new URL(organization.runtime.gatewayOrigin).host;
+const desktopAuth = createDesktopAuth({ organization, organizationData, users, sessionAuthenticate: sessionOf,
+  keyFor: modelKeyFor, keyFile: modelKeyFile, sessionKey: SESSION_KEY, onRevoke: unionId => desktopRelay?.revoke(unionId) });
+const desktopRelay = organizationData().desktop?.enabled === true
+  ? createDesktopRelay({ desktopAuth, migration, allowedHost: allowedGatewayHost }) : undefined;
 let feedback, myKey, voice, feishuBot; // Preview callbacks run per request after feature initialization.
 const extraClient = user => (user ? guidHideGuardClient() : '') + (feedback?.clientFor(user) || '') + (myKey?.clientFor(user) || '')
   + (voice?.clientFor(user) || '') + (feishuBot?.clientFor(user) || '');
 // Voice was historically served as no-store; keep that policy while other client.js variants negotiate.
 extraClient.cacheable = user => !(voice?.clientFor(user) || '');
-const services = await createGatewayServices({ extraClient, dataTools, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
+const services = await createGatewayServices({ extraClient, dataTools, desktopRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
 const { prepareNextFeishu, preview, feishu, feishuSettings } = services;
 services.listen(legacy);
 aionui.startKeepRunning(users, organization.runtime.k8s?.keepRunningIntervalMs);
@@ -151,9 +165,6 @@ myKey = organization.features.myKey === true ? createMyKey({ organization, organ
   authenticate: req => userFor(req).user, sessionAuthenticate: sessionOf, keyFor: modelKeyFor,
   runtime, restarted: slug => aionui.forget(slug), keyFile: modelKeyFile,
 }) : undefined;
-
-const desktopAuth = createDesktopAuth({ organization, organizationData, users, sessionAuthenticate: sessionOf,
-  keyFor: modelKeyFor, keyFile: modelKeyFile, sessionKey: SESSION_KEY });
 
 feishuBot = createFeishuBot({ organization, organizationData,
   authenticate: req => userFor(req).user, runtime, cacheEnabled: true,
@@ -271,7 +282,7 @@ li:first-child{border-top:0}
 a.go{display:block;margin-top:28px;padding:13px 0;border-radius:12px;background:${organization.appearance?.gateway?.accent || "#333"};color:#fff;text-align:center;text-decoration:none;font-weight:600}
 a.go:focus-visible{outline:3px solid ${organization.appearance?.gateway?.focus || "#333"};outline-offset:2px}
 p.note{margin:14px 0 0;color:${organization.appearance?.gateway?.muted || "#333"};font-size:14px;text-align:center}
-</style><main>${MARK}<h1>${title}</h1><ul>${lines.map((l) => `<li>${l}</li>`).join("")}</ul>${action ? `<a class="go" href="${action.href}">${action.text}</a>` : ""}${note ? `<p class="note">${note}</p>` : ""}</main></html>`);
+</style><main>${MARK}<h1>${title}</h1><ul>${lines.map((l) => `<li>${l}</li>`).join("")}</ul>${action ? `<a class="go" href="${action.href}">${action.text}</a>` : ""}${note ? `<p class="note">${note}</p>` : ""}</main>${title === "已退出登录" ? `<script>for(const k of ['wp.orca.pairedFor','orca.web.runtimeEnvironment.v1'])try{localStorage.removeItem(k)}catch{}</script>` : ""}</html>`);
 }
 
 function cookieOf(req, name) {
@@ -336,8 +347,13 @@ function welcomeNew(res, who) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `https://${PUBLIC_HOST}`);
+    if (url.pathname === "/desktop-mcp") { res.writeHead(404); return res.end(); }
     if (!desktopAuth.isDesktopRoute(url) && migration.forward(req, res, null)) return;
     const host = String(req.headers.host || "").toLowerCase();
+    const oldHost = Boolean(legacy) && organization.server.legacyHosts.includes(host);
+    if (preview?.isPreviewHost(host) && (url.pathname.startsWith('/_wp/orca') || url.pathname.startsWith('/_wp/orca-d/'))) {
+      res.writeHead(403, { 'cache-control': 'no-store' }); return res.end();
+    }
     if (preview?.isPreviewHost(host)) {
       const user = previewSessionUser(req, { key: SESSION_KEY, host: organization.server.previewHost, users });
       if (migration.forward(req, res, user)) return;
@@ -345,11 +361,13 @@ const server = http.createServer(async (req, res) => {
     }
     // A preview is untrusted code, even when it is a sibling on the same registrable domain.
     if (req.headers.origin && preview?.isPreviewHost(new URL(req.headers.origin).host)) {
-      res.writeHead(403); return res.end();
+      res.writeHead(403, { 'cache-control': 'no-store' }); return res.end();
     }
-    const oldHost = Boolean(legacy) && organization.server.legacyHosts.includes(host);
-    if (host !== PUBLIC_HOST && host !== `${PUBLIC_HOST}:443` && !oldHost && host !== new URL(organization.runtime.gatewayOrigin).host) {
-      res.writeHead(403); return res.end();
+    if (!allowedGatewayHost(host)) {
+      res.writeHead(403, { 'cache-control': 'no-store' }); return res.end();
+    }
+    if (url.pathname === '/_wp/orca' || url.pathname.startsWith('/_wp/orca/') || url.pathname.startsWith('/_wp/orca-d/')) {
+      if (await orca.handle(req, res, url, users())) return;
     }
     if (await desktopAuth(req, res, url)) return;
     const user = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
@@ -428,6 +446,8 @@ const server = http.createServer(async (req, res) => {
       if (r.updating) return preparing(req, res, ...updatingText(req));
       return preparing(req, res, "正在准备你的工作空间", "通常不超过半分钟，页面会自动刷新。");
     }
+    if (url.pathname === "/" && (req.method === "GET" || req.method === "HEAD")
+        && orca.enabledFor(r.user) && !url.searchParams.has("classic")) return redirect(res, "/_wp/orca/open");
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
@@ -445,6 +465,24 @@ const server = http.createServer(async (req, res) => {
 
 server.on("upgrade", async (req, socket, head) => {
   try {
+    // Desktop ownership is resolved only after authenticating its wpd. bearer.
+    if (new URL(req.url, 'http://gateway').pathname === '/_wp/desktop/ws') {
+      if (req.headers.origin && preview?.isPreviewHost(new URL(req.headers.origin).host)) return socket.destroy();
+      if (!desktopRelay) return rejectUpgrade(socket, 404);
+      return desktopRelay.upgrade(req, socket, head);
+    }
+    if (preview?.isPreviewHost(String(req.headers.host || '').toLowerCase())
+      && new URL(req.url, 'http://gateway').pathname.startsWith('/_wp/orca')) return socket.destroy();
+    const upgradePath = new URL(req.url, 'http://gateway').pathname;
+    if (upgradePath.startsWith('/_wp/orca/') || upgradePath.startsWith('/_wp/orca-d/')) {
+      const desktopOrca = upgradePath.startsWith('/_wp/orca-d/');
+      if (!allowedUpgradeOrigin(req.headers.origin, {
+        publicOrigin: organization.server.publicOrigin,
+        isPreviewHost: value => preview?.isPreviewHost?.(value),
+        desktop: desktopOrca,
+      })) return socket.destroy();
+      return await orca.upgrade(req, socket, head, users());
+    }
     if (migration.forward(req, socket, null, head)) return;
     if (preview?.isPreviewHost(String(req.headers.host || "").toLowerCase())) {
       const user = previewSessionUser(req, { key: SESSION_KEY, host: organization.server.previewHost, users });
@@ -468,5 +506,21 @@ server.on("upgrade", async (req, socket, head) => {
     socket.destroy();
   }
 });
+
+// Give connected assistants a bounded shutdown notification before the process exits.
+if (desktopRelay) {
+  let stopping = false;
+  const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
+    desktopRelay.close();
+    aionui.close();
+    server.close();
+    void services.close().catch(() => {});
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+}
 
 server.listen(PORT, "0.0.0.0", () => console.log(`工作伙伴网关 :${PORT}`));

@@ -178,7 +178,7 @@ def template_upgrades(config, template, upgrades):
                 yield path, key, source[key]
 
 
-def migrate(target, model, effort, *, apply=True, template=None, upgrades=(), catalog=None, keep_listed=False):
+def migrate(target, model, effort, *, apply=True, template=None, upgrades=(), catalog=None, keep_listed=False, orca_bot_id=None):
     """Atomically update all projects, or leave the original untouched on failure."""
     target = Path(target).resolve()
     if not target.exists():
@@ -192,11 +192,14 @@ def migrate(target, model, effort, *, apply=True, template=None, upgrades=(), ca
         raise ValueError('Missing bridge projects')
     original_models = [project.get('agent', {}).get('options', {}).get('model') for project in projects]
     for index in range(len(projects)):
-        for table, key, value in [('', 'type', 'claudecode'), ('options', 'mode', 'bypassPermissions'),
+        for table, key, value in [('', 'type', 'orca' if orca_bot_id else 'claudecode'), ('options', 'mode', 'bypassPermissions'),
                                   ('options', 'model', model), ('options', 'reasoning_effort', effort),
                                   ('options', 'append_system_prompt', BACKGROUND_PROMPT)]:
             path = ('projects', index, 'agent') + (('options',) if table else ())
             source = replace_key(source, path, key, value)
+    if orca_bot_id:
+        for index in range(len(projects)):
+            source = replace_key(source, ('projects', index, 'agent', 'options'), 'bot_id', orca_bot_id)
     for path, key, value in template_upgrades(tomllib.loads(source), template or {}, upgrades):
         source = replace_key(source, path, key, value)
     if catalog:
@@ -228,6 +231,59 @@ def organization():
         return json.loads((directory / 'organization.json').read_bytes())
     except FileNotFoundError:
         return None
+
+
+def orca_settings(warn=None):
+    """Validate optional image-side settings; malformed values disable Orca setup."""
+    warn = warn or (lambda message: print('警告：' + message, file=sys.stderr))
+    try:
+        selected = organization()
+        if selected is None:
+            selected = {}
+        value = selected
+        path = ''
+        for key in ('features', 'orca'):
+            if not isinstance(value, dict):
+                raise ValueError(path or 'organization')
+            value = value.get(key, {})
+            path = (path + '.' if path else '') + key
+        if not isinstance(value, dict):
+            raise ValueError(path)
+        default = value.get('defaultBot', {})
+        if not isinstance(default, dict):
+            raise ValueError('features.orca.defaultBot')
+        name = default.get('name', '工作伙伴')
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('features.orca.defaultBot.name')
+        bridge = value.get('feishuBridge', False)
+        if type(bridge) is not bool:
+            raise ValueError('features.orca.feishuBridge')
+        return {'name': name.strip(), 'feishuBridge': bridge}
+    except (OSError, ValueError) as error:
+        field = str(error) if type(error) is ValueError else 'organization.json'
+        # JSON decoder diagnostics can contain organization data.
+        if isinstance(error, json.JSONDecodeError):
+            field = 'organization.json'
+        warn(f'组织配置 {field} 类型或格式错误，Orca 开通和飞书桥按关闭处理')
+        return None
+
+
+def orca_bridge_settings():
+    if os.environ.get('WP_ORCA') != '1':
+        return None
+    settings = orca_settings()
+    if not settings or not settings['feishuBridge']:
+        return None
+    data_root = (os.environ.get('ORCA_USER_DATA') or
+                 os.environ.get('ORCA_USER_DATA_PATH') or '/data/.orca')
+    state = Path(data_root) / 'default-bot.json'
+    try:
+        saved = json.loads(state.read_bytes())
+        if isinstance(saved, dict) and isinstance(saved.get('id'), str) and saved['id'].strip():
+            return saved['id'].strip()
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def key_models():
@@ -305,7 +361,8 @@ def refresh(target, model=None, effort=None, *, apply=True):
         listed = (runtime.get('catalog') or {}).get('feishu')
         feishu = feishu_catalog(listed, key_models(), fallback) if listed else []
         return migrate(target, model, effort, apply=apply, template=template, upgrades=upgrades,
-                       catalog=feishu or catalog, keep_listed=bool(feishu))
+                       catalog=feishu or catalog, keep_listed=bool(feishu),
+                       orca_bot_id=orca_bridge_settings())
     except Exception as error:
         # Parser and OS exception messages can contain credentials; print type only.
         print(f'Warning: bridge defaults unchanged ({type(error).__name__}); continuing', file=sys.stderr)

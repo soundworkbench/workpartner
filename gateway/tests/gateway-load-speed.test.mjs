@@ -155,7 +155,7 @@ test('POST start failure still invalidates, and late status reads cannot repopul
   f.state = 'needs_identity'; assert.equal((await f.get()).data.status, 'needs_identity');
 });
 
-for (const [policy, expected] of [[undefined, 'private, max-age=31536000, immutable'], ['public, max-age=60', 'private, max-age=31536000, immutable'], ['immutable', 'private, max-age=31536000, immutable'], ['private', 'private'], ['public, no-store', 'public, no-store'], ['no-cache', 'no-cache'], ['public, no-transform', 'public, no-transform']]) {
+for (const [policy, expected] of [[undefined, 'public, max-age=31536000, immutable'], ['public, max-age=60', 'public, max-age=31536000, immutable'], ['immutable', 'public, max-age=31536000, immutable'], ['private', 'private'], ['public, no-store', 'public, no-store'], ['no-cache', 'no-cache'], ['public, no-transform', 'public, no-transform']]) {
   test(`immutable respects upstream policy ${policy}`, () => {
     const headers = policy ? { 'cache-control': policy } : {};
     assert.equal(aionuiResponseHeaders(headers, '"x"', 200, '/assets/app-AbCd1234%2Eimm.js?q=1')['cache-control'], expected);
@@ -223,14 +223,56 @@ test('real gateway response chain handles compression, caching and broken upstre
   let titleFetch = async () => { throw new Error('Unexpected outbound request'); };
   globalThis.fetch = (...args) => titleFetch(...args);
   t.after(() => { globalThis.fetch = savedFetch; });
-  const f = await gatewayFixture({ address: { host: 'fixture', port: 80 }, autoTitle: true }); t.after(() => f.close());
+  const f = await gatewayFixture({ address: { host: 'fixture', port: 80 }, autoTitle: true, orca: true }); t.after(() => f.close());
   const request = (route = '/assets/app-AbCd1234.imm.js', headers = {}, method = 'GET') => memoryRequest(f.server, route, { cookie: f.cookie, ...headers }, method);
+  await t.test('Orca hashed assets stay private alongside public marked assets and gateway 304s', async () => {
+    spec = {};
+    const marked = await request(undefined, { 'accept-encoding': 'br' });
+    assert.equal(marked.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.equal(marked.headers['content-encoding'], 'br');
+    const before = hits;
+    const cached = await request(undefined, { 'if-none-match': marked.headers.etag });
+    assert.equal(cached.status, 304); assert.equal(hits, before);
+    assert.equal(cached.headers['cache-control'], marked.headers['cache-control']);
+    for (const status of [200, 304]) {
+      spec = { status, headers: { etag: '"orca-asset"' } };
+      const forwarded = hits;
+      const asset = await request('/_wp/orca/assets/index-AbCd1234.js', {
+        'accept-encoding': 'br, gzip', 'if-none-match': marked.headers.etag,
+      });
+      assert.equal(asset.status, status); assert.equal(hits, forwarded + 1);
+      assert.equal(asset.headers['cache-control'], 'private, max-age=31536000, immutable');
+      assert.equal(asset.headers.etag, '"orca-asset"');
+      assert.equal(asset.headers['content-encoding'], undefined);
+    }
+  });
+  await t.test('Orca pairing pages, HTML and streams stay no-store and bypass gateway compression', async () => {
+    spec = { headers: { 'content-type': 'text/html', 'cache-control': 'public, max-age=60' } };
+    for (const [route, method = 'GET'] of [
+      ['/_wp/orca/open'], ['/_wp/orca/desktop'], ['/_wp/orca/'], ['/_wp/orca/web-index.html'],
+      ['/_wp/orca/pair', 'POST'], ['/_wp/orca/desktop/pair', 'POST'],
+    ]) {
+      const response = await request(route, { 'accept-encoding': 'br, gzip', origin: 'https://perf.test' }, method);
+      assert.equal(response.status, 200, route);
+      assert.equal(response.headers['cache-control'], 'no-store', route);
+      assert.equal(response.headers['content-encoding'], undefined, route);
+      assert.equal(response.headers.etag, undefined, route);
+    }
+    for (const headers of [{ 'content-type': 'text/event-stream' }, { 'x-accel-buffering': 'no' }]) {
+      spec = { headers };
+      const response = await request('/_wp/orca/events', { 'accept-encoding': 'br, gzip' });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers['cache-control'], 'no-store');
+      assert.equal(response.headers['content-encoding'], undefined);
+      assert.deepEqual(response.body, raw);
+    }
+  });
   for (const [encoding, decode] of [['br', brotliDecompressSync], ['gzip', gunzipSync]]) await t.test(`${encoding} round trip and 304 Vary`, async () => {
     spec = {};
     const first = await request(undefined, { 'accept-encoding': encoding });
     assert.equal(first.status, 200); assert.equal(first.headers['content-encoding'], encoding);
     assert.deepEqual(decode(first.body), raw); assert.equal(first.headers['content-length'], undefined);
-    assert.equal(first.headers['cache-control'], 'private, max-age=31536000, immutable');
+    assert.equal(first.headers['cache-control'], 'public, max-age=31536000, immutable');
     const forwarded = hits;
     const second = await request(undefined, { 'accept-encoding': encoding, 'if-none-match': first.headers.etag });
     assert.equal(second.status, 304); assert.equal(second.body.length, 0); assert.match(second.headers.vary, /accept-encoding/);
@@ -281,7 +323,7 @@ test('real gateway response chain handles compression, caching and broken upstre
     const second = await request(undefined, { 'accept-encoding': 'br', 'if-none-match': first.headers.etag });
     assert.equal(second.status, 304); assert.equal(second.body.length, 0); assert.equal(second.headers.etag, first.headers.etag);
   });
-  for (const route of ['/assets/index-AbCd1234.js', '/assets/favicon.svg', '/', '/index.html']) await t.test(`unmarked path remains no-cache: ${route}`, async () => {
+  for (const route of ['/assets/index-AbCd1234.js', '/assets/favicon.svg', '/?classic', '/index.html']) await t.test(`unmarked path remains no-cache: ${route}`, async () => {
     spec = {}; const first = await request(route, { 'accept-encoding': 'br' }); assert.equal(first.headers['cache-control'], 'no-cache');
     assert.equal(first.headers['content-encoding'], 'br');
     const forwarded = hits;
@@ -292,7 +334,7 @@ test('real gateway response chain handles compression, caching and broken upstre
   await t.test('marked asset 304 uses its path cache policy', async () => {
     spec = { headers: { 'cache-control': 'private, no-store' } }; const first = await request();
     assert.equal(first.headers['cache-control'], 'private, no-store');
-    const second = await request(undefined, { 'if-none-match': first.headers.etag }); assert.equal(second.headers['cache-control'], 'private, max-age=31536000, immutable');
+    const second = await request(undefined, { 'if-none-match': first.headers.etag }); assert.equal(second.headers['cache-control'], 'public, max-age=31536000, immutable');
   });
   await t.test('client.js final content and login state determine ETag', async () => {
     const route = '/_wp/preview/client.js', first = await request(route, { 'accept-encoding': 'br' });

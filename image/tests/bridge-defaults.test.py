@@ -27,6 +27,60 @@ ENV = {'PARTNER_BRIDGE_MODEL': 'fixture-claude', 'PARTNER_DEFAULT_EFFORT': 'high
 
 
 class BridgeDefaultsTest(unittest.TestCase):
+    def test_orca_bridge_conditions_and_disabled_bytes(self):
+        source = self.template().replace(b'__CLAUDE_MODEL__', b'fixture-claude') \
+            .replace(b'__EFFORT__', b'high')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            org, data = root / 'organization', root / 'orca'
+            org.mkdir(); data.mkdir()
+            target, baseline = root / 'config.toml', root / 'baseline.toml'
+            baseline.write_bytes(source)
+            bridge.migrate(baseline, ENV['PARTNER_BRIDGE_MODEL'], ENV['PARTNER_DEFAULT_EFFORT'])
+            original_behavior = baseline.read_bytes()
+            for switch, feature, state, expected in [
+                ('1', True, True, 'orca'), ('1', False, True, 'claudecode'),
+                ('', True, True, 'claudecode'), ('1', True, False, 'claudecode'),
+                ('1', None, True, 'claudecode'), ('1', 'true', True, 'claudecode'),
+            ]:
+                with self.subTest(switch=switch, feature=feature, state=state):
+                    settings = {'defaultBot': {'name': '工作伙伴', 'id': 'not-a-state-file'}}
+                    if feature is not None:
+                        settings['feishuBridge'] = feature
+                    (org / 'organization.json').write_text(json.dumps({'features': {'orca': settings}}))
+                    saved = data / 'default-bot.json'
+                    if state:
+                        saved.write_text(json.dumps({'id': 'bot-fixture'}))
+                    else:
+                        saved.unlink(missing_ok=True)
+                    target.write_bytes(source)
+                    with patch.dict(os.environ, dict(ENV, WP_ORCA=switch, ORCA_USER_DATA=str(data),
+                                                     WORKPARTNER_ORG_DIR=str(org))), \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        bridge.refresh(target)
+                        self.assertFalse(bridge.refresh(target))
+                    agent = tomllib.loads(target.read_text())['projects'][0]['agent']
+                    self.assertEqual(agent['type'], expected)
+                    if expected == 'orca':
+                        self.assertEqual(agent['options']['bot_id'], 'bot-fixture')
+                    else:
+                        self.assertEqual(target.read_bytes(), original_behavior)
+
+    def test_invalid_orca_configuration_is_disabled_with_chinese_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'organization.json'
+            for value in [None, [], {'defaultBot': False}, {'defaultBot': None},
+                          {'defaultBot': {'name': 123}}, {'feishuBridge': 1}]:
+                with self.subTest(value=value):
+                    path.write_text(json.dumps({'features': {'orca': value}}))
+                    warnings = []
+                    with patch.dict(os.environ, WORKPARTNER_ORG_DIR=directory):
+                        self.assertIsNone(bridge.orca_settings(warnings.append))
+                    self.assertIn('按关闭处理', ''.join(warnings))
+            path.write_text('{}')
+            with patch.dict(os.environ, WORKPARTNER_ORG_DIR=directory):
+                self.assertEqual(bridge.orca_settings(), {'name': '工作伙伴', 'feishuBridge': False})
+
     def test_work_dir_upgrade_is_always_ignored(self):
         for current in ({}, {'work_dir': '/data/agents/s12345678'}):
             config = {'projects': [{'agent': {'options': current}}]}

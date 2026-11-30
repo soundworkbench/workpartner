@@ -50,7 +50,7 @@ export function aionuiResponseHeaders(upstream, etag, status = 200, pathname = '
   if (['GET', 'HEAD'].includes(method) && status === 200 && immutableAsset(pathname)
     && !/(?:^|,)\s*(?:private|no-store|no-transform)(?:\s*(?:=|,|$))/i.test(policy)
     && (!policy || /(?:^|,)\s*(?:public|immutable)\s*(?:,|$)/i.test(policy))) {
-    headers['cache-control'] = 'private, max-age=31536000, immutable';
+    headers['cache-control'] = 'public, max-age=31536000, immutable';
   }
   if (etag && status === 200) headers.etag = etag;
   return headers;
@@ -198,6 +198,11 @@ export function createAionui(o) {
     if (info.exists && modelConfig && !(info.env || []).includes(`WORKPARTNER_MODEL_CONFIG=${modelConfig}`)) stale = true;
     if (info.exists && o.sharedSkills && !(info.env || []).includes(`WORKPARTNER_SHARED_SKILLS=${o.sharedSkills.container}`)) stale = true;
     if (info.exists && o.sharedSkills && !(info.env || []).includes(`WORKPARTNER_MARKET_PREINSTALLED=${JSON.stringify(o.sharedSkills.preinstalled)}`)) stale = true;
+    const orcaEnabled = o.orca?.enabled === true && (o.orca.users?.includes('*') || o.orca.users?.includes(slug));
+    const orcaEnv = info.env || [];
+    if (orcaEnabled !== orcaEnv.includes('WP_ORCA=1')) stale = true;
+    if (orcaEnabled && (!orcaEnv.includes(`WP_ORCA_PORT=${o.orca.port ?? 6768}`)
+      || !orcaEnv.includes(`WP_ORCA_ADDRESS=wss://${o.publicHost}/_wp/orca/`))) stale = true;
     return stale;
   }
 
@@ -346,6 +351,8 @@ export function createAionui(o) {
       log(`查 ${slug} 消息桥进程失败（${e.message}），按空闲处理`);
       return false;
     }
+    // orcad keeps its own process alive while idle; only agent descendants make it busy.
+    if (orcaProcessesBusy(procs)) return true;
     const roots = new Set(procs.filter((p) => /(^|\/)cc-connect$/.test(p.args.split(/\s+/)[0])).map((p) => p.pid));
     if (!procs.some((p) => roots.has(p.ppid))) return false;
     try {
@@ -485,4 +492,43 @@ export function createAionui(o) {
   const close = () => { clearInterval(keepRunningTimer); clearInterval(reconcileTimer); };
 
   return { upstream, updating: (slug) => updating.has(slug), session, forget, keepRunning, startKeepRunning, reconcileImages, startReconcileImages, close, pending: (slug) => jobs.get(slug) };
+}
+/** Agent commands Orca can launch inside a managed runtime. */
+export const ORCA_AGENT_COMMANDS = Object.freeze([
+  'claude', 'claude-code', 'codex', 'gemini', 'aider', 'goose', 'opencode', 'cursor-agent', 'cline', 'amp',
+]);
+
+const orcaRoot = args => {
+  const value = String(args || '');
+  // The real 1.4.281 tree contains a node CLI entry, an orcad-server, and a
+  // daemon-entry process.  Wrappers are allowed, so identify the Orca path or
+  // executable anywhere in argv rather than requiring argv[0] to be `orcad`.
+  return /(?:^|[\s/])orcad\/out\/cli\/index\.js(?:[\s]|$).*\bserve\b/.test(value)
+    || /(?:^|[\s/])orcad\/(?:orcad-server|daemon-entry|orcad)\.js(?:[\s]|$)/.test(value)
+    || /(?:^|[\s/])(?:orca-ide|orcad)(?:[\s]|$)/.test(value);
+};
+
+const agentProcess = args => {
+  const value = String(args || '');
+  return ORCA_AGENT_COMMANDS.some(command => new RegExp(`(?:^|[\\s/])${command.replace('-', '\\-')}(?:[\\s]|$)`, 'i').test(value));
+};
+
+/** Return whether an Orca daemon has an agent descendant doing work. */
+export function orcaProcessesBusy(processes = []) {
+  const children = new Map();
+  for (const process of processes) {
+    const parent = String(process.ppid ?? '');
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(process);
+  }
+  const queue = processes.filter(process => orcaRoot(process.args)).map(process => String(process.pid));
+  const descendants = new Set();
+  while (queue.length) {
+    const pid = queue.shift();
+    for (const child of children.get(pid) || []) {
+      const childPid = String(child.pid);
+      if (!descendants.has(childPid)) { descendants.add(childPid); queue.push(childPid); }
+    }
+  }
+  return processes.some(process => descendants.has(String(process.pid)) && agentProcess(process.args));
 }

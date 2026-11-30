@@ -106,8 +106,12 @@ test('trusted host matching parses URL hostname before suffix checks', () => {
 });
 
 test('trusted domains suppress links and superseded versions leave pending', async t => {
+  // Superseding compares creation timestamps; distinct submissions must not share a millisecond.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1) });
   const store = fixture(t, { trustedDomains: ['example.org'] }); const first = await store.submit(author, bundle(), meta('1.0.0')); await store.review(reviewer, first.name, first.version, 'approve');
+  t.mock.timers.tick(1);
   const pending = await store.submit(author, bundle('https://evil.example'), meta('1.1.0')); assert.equal(pending.status, 'pending');
+  t.mock.timers.tick(1);
   const next = await store.submit(author, bundle('# clean'), meta('1.2.0')); assert.equal(next.status, 'approved');
   assert.equal(store.list(reviewer).pending.length, 0); assert.equal(store.list(reviewer).reviewed.some(v => v.semver === '1.1.0' && v.status === 'superseded'), true);
 });

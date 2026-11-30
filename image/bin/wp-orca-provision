@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Create the default bot with a temporary paired owner web client."""
+import base64
+import contextlib
+import io
+import json
+import fcntl
+import runpy
+import signal
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+
+def orca_data_root():
+    """Return the persistent Orca data root using the launcher precedence."""
+    return Path(os.environ.get('ORCA_USER_DATA') or
+                os.environ.get('ORCA_USER_DATA_PATH') or '/data/.orca')
+
+
+DATA = orca_data_root()
+LOG = Path(os.environ.get('ORCA_PROVISION_LOG', '/data/.orca-logs/provision.log'))
+STATE = DATA / 'default-bot.json'
+DEVICE = DATA / 'provision-device.json'
+ORCA = os.environ.get('WP_ORCA_BIN', 'orca')
+
+
+class ProvisionError(Exception):
+    pass
+
+
+class ProvisionInterrupted(BaseException):
+    pass
+
+
+def log(message):
+    LOG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with LOG.open('a', encoding='utf-8') as stream:
+        stream.write(time.strftime('%Y-%m-%d %H:%M:%S UTC ', time.gmtime()) + message + '\n')
+
+
+def run_json(args, timeout=30):
+    environment = os.environ.copy()
+    # The released Orca CLI reads ORCA_USER_DATA_PATH. Set it explicitly so
+    # raw CLI binaries and the image wrapper use the same root as orcad.
+    environment['ORCA_USER_DATA_PATH'] = str(orca_data_root())
+    try:
+        result = subprocess.run(args, check=False, capture_output=True, timeout=timeout,
+                                text=True, env=environment)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ProvisionError(type(error).__name__) from None
+    if result.returncode != 0:
+        raise ProvisionError('orca command failed')
+    try:
+        value = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        raise ProvisionError('orca returned invalid json') from None
+    if not isinstance(value, dict) or value.get('ok') is not True:
+        raise ProvisionError('orca returned an error')
+    return value.get('result') if isinstance(value.get('result'), dict) else {}
+
+
+def bot_list():
+    result = run_json([ORCA, 'bot', 'list', '--json'])
+    bots = result.get('bots')
+    return bots if isinstance(bots, list) else []
+
+
+def wait_for_orca(timeout=90):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return bot_list()
+        except Exception:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
+def atomic_json(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.provision-', delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(json.dumps(value, ensure_ascii=False).encode('utf-8'))
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+class CdpSocket:
+    def __init__(self, url):
+        parsed = urlsplit(url)
+        self.sock = socket.create_connection((parsed.hostname, parsed.port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode('ascii')
+        request = (f'GET {parsed.path or "/"} HTTP/1.1\r\nHost: {parsed.hostname}:{parsed.port}\r\n'
+                   f'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n'
+                   'Sec-WebSocket-Version: 13\r\n\r\n')
+        self.sock.sendall(request.encode('ascii'))
+        response = b''
+        while b'\r\n\r\n' not in response:
+            chunk = self.sock.recv(1)
+            if not chunk:
+                raise ProvisionError('Chromium connection closed')
+            response += chunk
+        if b' 101 ' not in response:
+            raise ProvisionError('Chromium DevTools unavailable')
+        self.seq = 0
+
+    def _read(self, count):
+        value = b''
+        while len(value) < count:
+            chunk = self.sock.recv(count - len(value))
+            if not chunk:
+                raise ProvisionError('Chromium connection closed')
+            value += chunk
+        return value
+
+    def send(self, value):
+        payload = json.dumps(value, separators=(',', ':')).encode('utf-8')
+        mask = os.urandom(4)
+        size = len(payload)
+        if size < 126:
+            header = bytes((0x81, 0x80 | size))
+        elif size < 65536:
+            header = bytes((0x81, 0xFE)) + struct.pack('>H', size)
+        else:
+            header = bytes((0x81, 0xFF)) + struct.pack('>Q', size)
+        self.sock.sendall(header + mask + bytes(item ^ mask[i % 4] for i, item in enumerate(payload)))
+
+    def recv(self):
+        while True:
+            first, second = self._read(2)
+            opcode, size = first & 15, second & 127
+            if size == 126:
+                size = struct.unpack('>H', self._read(2))[0]
+            elif size == 127:
+                size = struct.unpack('>Q', self._read(8))[0]
+            payload = self._read(size)
+            if opcode == 8:
+                raise ProvisionError('Chromium connection closed')
+            if opcode == 1:
+                return json.loads(payload.decode('utf-8'))
+
+    def call(self, method, params=None):
+        self.seq += 1
+        call_id = self.seq
+        value = {'id': call_id, 'method': method}
+        if params is not None:
+            value['params'] = params
+        self.send(value)
+        while True:
+            result = self.recv()
+            if result.get('id') == call_id:
+                if 'error' in result:
+                    raise ProvisionError('Chromium command failed')
+                return result
+
+
+def evaluate(cdp, expression):
+    result = cdp.call('Runtime.evaluate', {'expression': expression, 'returnByValue': True,
+                                           'awaitPromise': True})
+    if 'exceptionDetails' in result.get('result', {}):
+        raise ProvisionError('Orca web action failed')
+    return result.get('result', {}).get('result', {}).get('value')
+
+
+def click_button(cdp, text):
+    expression = """(() => {
+      const all = [...document.querySelectorAll('button')];
+      const found = all.filter(e => e.innerText.trim() === %s && e.getBoundingClientRect().width > 0);
+      if (!found.length) return false;
+      found[found.length - 1].click();
+      return true;
+    })()""" % json.dumps(text, ensure_ascii=False)
+    return evaluate(cdp, expression) is True
+
+
+def fill(cdp, selector, value):
+    if evaluate(cdp, f"Boolean(document.querySelector({json.dumps(selector)}))") is not True:
+        raise ProvisionError('new bot form unavailable')
+    evaluate(cdp, f"document.querySelector({json.dumps(selector)}).focus()")
+    # Chromium's insertText follows the same input path as a human keystroke,
+    # which keeps React's controlled fields in sync.
+    cdp.call('Input.insertText', {'text': value})
+
+
+def remove_device(device_id):
+    if not isinstance(device_id, str) or not device_id:
+        raise ProvisionError('temporary device id missing')
+    # Orca explicitly treats disk removal as admin revocation, including live auth
+    # checks. Preserve every other device; its writer merges external removals.
+    path = orca_data_root() / 'orca-devices.json'
+    for _ in range(20):
+        stamp = path.stat()
+        value = json.loads(path.read_bytes())
+        if not isinstance(value, list):
+            raise ProvisionError('device registry unavailable')
+        revoked = {device_id}
+        while True:
+            children = {entry['deviceId'] for entry in value
+                        if entry.get('forkedFrom') in revoked or entry.get('parentDeviceId') in revoked}
+            if children <= revoked:
+                break
+            revoked |= children
+        kept = [entry for entry in value if entry.get('deviceId') not in revoked]
+        if len(kept) == len(value):
+            return
+        if path.stat() != stamp:
+            time.sleep(0.1)
+            continue
+        atomic_json(path, kept)
+        time.sleep(0.1)
+    raise ProvisionError('temporary device revocation failed')
+
+
+def provision(name):
+    existing = wait_for_orca()
+    for bot in existing:
+        if isinstance(bot, dict) and bot.get('name') == name and isinstance(bot.get('id'), str):
+            return bot
+    host = os.environ.get('WP_ORCA_LOCAL_HOST', '127.0.0.1')
+    origin = f'http://{host}:{os.environ.get("WP_ORCA_PORT", "6768")}'
+    address = origin.replace('http:', 'ws:', 1)
+    offer = run_json([ORCA, 'pair', '--address', address, '--rotate', '--json'])
+    pairing = offer.get('pairingUrl')
+    device_id = offer.get('deviceId')
+    if not isinstance(device_id, str) or not device_id:
+        raise ProvisionError('pairing device unavailable')
+    process = cdp = profile = None
+    try:
+        atomic_json(DEVICE, {'id': device_id})
+        port = free_port()
+        chrome = os.environ.get('WP_ORCA_CHROMIUM') or shutil.which('chromium') or '/opt/workpartner/bin/chromium'
+        profile = tempfile.mkdtemp(prefix='wp-orca-provision-')
+        if not isinstance(pairing, str) or not pairing:
+            raise ProvisionError('pairing offer unavailable')
+        process = subprocess.Popen([chrome, '--headless=new', '--lang=en-US', '--accept-lang=en-US',
+                                    '--disable-gpu', '--disable-dev-shm-usage',
+                                    '--disable-extensions', '--disable-background-networking', '--no-first-run',
+                                    '--renderer-process-limit=1', '--js-flags=--max-old-space-size=128',
+                                    f'--unsafely-treat-insecure-origin-as-secure={origin}',
+                                    f'--remote-debugging-port={port}', f'--user-data-dir={profile}',
+                                    'about:blank'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
+        deadline = time.monotonic() + 30
+        cdp_info = None
+        while time.monotonic() < deadline:
+            try:
+                with urlopen(f'http://127.0.0.1:{port}/json/list', timeout=1) as response:
+                    cdp_info = json.loads(response.read())
+                # Recent Chromium also exposes its toolbar as a DevTools target.
+                # Navigate the blank tab we launched, never an internal UI target.
+                cdp_info = [target for target in cdp_info
+                            if target.get('type') == 'page' and target.get('url') == 'about:blank']
+                if cdp_info:
+                    break
+            except Exception:
+                time.sleep(0.2)
+        if not cdp_info:
+            raise ProvisionError('Chromium did not start')
+        cdp = CdpSocket(cdp_info[0]['webSocketDebuggerUrl'])
+        cdp.call('Page.enable')
+        cdp.call('Runtime.enable')
+        # This disposable automation profile uses English selectors. Declare its
+        # preference before the brand bootstrap; users' fresh profiles default to zh.
+        cdp.call('Page.addScriptToEvaluateOnNewDocument', {'source':
+            'localStorage.setItem("orca.web.settings.v1", JSON.stringify({uiLanguage:"en"}));'})
+        cdp.call('Page.navigate', {'url': f'{origin}/web-index.html#pairing={pairing}'})
+        ready = time.monotonic() + 45
+        while time.monotonic() < ready:
+            text = evaluate(cdp, 'document.body ? document.body.innerText : ""') or ''
+            if 'New bot' in text:
+                break
+            time.sleep(0.5)
+        else:
+            raise ProvisionError('Orca web client did not load')
+        # The initial React tree can expose the sidebar label before its
+        # runtime connection is ready; let the first roster settle.
+        time.sleep(2)
+        # First-run tips can cover the sidebar button. They are local UI state,
+        # so dismissing them is safe and makes the flow deterministic.
+        for tip in ('Got it', 'Hide'):
+            if click_button(cdp, tip):
+                time.sleep(0.5)
+        # A tip may have been mounted after the first dismissal.
+        if click_button(cdp, 'Got it'):
+            time.sleep(0.3)
+        if not click_button(cdp, 'New bot'):
+            raise ProvisionError('new bot button unavailable')
+        form_deadline = time.monotonic() + 15
+        while time.monotonic() < form_deadline:
+            if evaluate(cdp, 'Boolean(document.querySelector("input[aria-label=Name]"))'):
+                break
+            time.sleep(0.2)
+        else:
+            raise ProvisionError('new bot form unavailable')
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            point = evaluate(cdp, """(() => {
+              const trigger = document.querySelector('[role=group][aria-label=Agent] [data-agent-launch-picker-trigger]');
+              if (!trigger || trigger.disabled) return null;
+              trigger.scrollIntoView({block: "center"});
+              const r = trigger.getBoundingClientRect();
+              return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+            })()""")
+            if point:
+                for kind in ('mousePressed', 'mouseReleased'):
+                    cdp.call('Input.dispatchMouseEvent', {'type': kind, 'button': 'left', 'clickCount': 1, **point})
+                break
+            time.sleep(0.2)
+        else:
+            raise ProvisionError('agent picker unavailable')
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            # A delayed first-run tip can intercept the initial picker click.
+            if click_button(cdp, 'Got it'):
+                time.sleep(0.3)
+                point = evaluate(cdp, """(() => {
+                  const trigger = document.querySelector('[role=group][aria-label=Agent] [data-agent-launch-picker-trigger]');
+                  if (!trigger || trigger.disabled) return null;
+                  trigger.scrollIntoView({block: "center"});
+                  const r = trigger.getBoundingClientRect();
+                  return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+                })()""")
+                if point:
+                    for kind in ('mousePressed', 'mouseReleased'):
+                        cdp.call('Input.dispatchMouseEvent', {'type': kind, 'button': 'left', 'clickCount': 1, **point})
+            if evaluate(cdp, """(() => {
+              const row = [...document.querySelectorAll('[data-agent-launch-row], [role=tab], [role=menuitem]')]
+                .find(e => (e.innerText.trim().startsWith('Claude Code') || e.getAttribute('aria-label') === 'Claude') && e.getBoundingClientRect().width > 0);
+              if (!row) return false;
+              row.click(); return true;
+            })()"""):
+                break
+            time.sleep(0.2)
+        else:
+            raise ProvisionError('Claude Code choice unavailable')
+        cdp.call('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
+        cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
+        fill(cdp, 'input[aria-label="Name"]', name)
+        fill(cdp, 'textarea[aria-label="Identity"]',
+             'Claude Code 工作伙伴。飞书消息的回复只写在最终消息里，不要调用 orchestration reply（会报 terminal_not_found）。')
+        time.sleep(1)
+        created = evaluate(cdp, """(() => {
+          const dialog = [...document.querySelectorAll('[role=dialog]')].find(e => e.innerText.includes('New bot'));
+          const button = dialog && dialog.querySelector('button[type=submit]');
+          if (!button) return false;
+          button.click();
+          return true;
+        })()""")
+        if created is not True:
+            raise ProvisionError('create button unavailable')
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if not evaluate(cdp, 'Boolean(document.querySelector("input[aria-label=Name]"))'):
+                break
+            time.sleep(0.2)
+        else:
+            raise ProvisionError('create form did not complete')
+    finally:
+        if cdp is not None:
+            cdp.sock.close()
+        if process is not None and process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+        if profile is not None:
+            shutil.rmtree(profile, ignore_errors=True)
+        remove_device(device_id)
+        DEVICE.unlink(missing_ok=True)
+    for _ in range(10):
+        for bot in bot_list():
+            if bot.get('name') == name and isinstance(bot.get('id'), str):
+                return bot
+        time.sleep(0.5)
+    raise ProvisionError('created bot was not listed')
+
+
+def refresh_bridge():
+    helper = runpy.run_path(str(Path(__file__).with_name('wp-bridge-defaults.py')))
+    base = Path(os.environ.get('WP_CC_CONNECT_DIR', '/data/.cc-connect'))
+    warnings = io.StringIO()
+    with contextlib.redirect_stderr(warnings):
+        changed = helper['refresh'](base / 'config.toml')
+    if warnings.getvalue():
+        log('飞书桥配置刷新有警告，下次启动重试')
+    if changed:
+        subprocess.run(['python3', '-I', str(Path(__file__).with_name('wp-feishu-bot.py')), 'restart'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False)
+
+
+def interrupted(*_):
+    raise ProvisionInterrupted('provision interrupted or timed out')
+
+
+def main():
+    if os.environ.get('WP_ORCA') != '1':
+        return 0
+    os.umask(0o077)
+    try:
+        settings = runpy.run_path(str(Path(__file__).with_name('wp-bridge-defaults.py')))['orca_settings'](log)
+        if not settings:
+            return 0
+        DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (DATA / 'provision.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            signal.signal(signal.SIGTERM, interrupted)
+            signal.signal(signal.SIGINT, interrupted)
+            signal.signal(signal.SIGALRM, interrupted)
+            signal.alarm(240)
+            if DEVICE.exists():
+                remove_device(json.loads(DEVICE.read_bytes())['id'])
+                DEVICE.unlink()
+            bots = wait_for_orca()
+            try:
+                saved = json.loads(STATE.read_bytes())
+            except (OSError, ValueError):
+                saved = {}
+            if isinstance(saved, dict) and any(bot.get('id') == saved.get('id') for bot in bots):
+                refresh_bridge()
+                log('默认机器人已存在，跳过创建')
+                return 0
+            bot = provision(settings['name'])
+            if bot.get('agent') != 'claude':
+                raise ProvisionError('default bot must use Claude Code')
+            atomic_json(STATE, {'id': bot['id'], 'name': bot['name'],
+                                'createdAt': int(time.time())})
+            refresh_bridge()
+            log('默认机器人已就绪；临时设备已撤销')
+            return 0
+    except (Exception, ProvisionInterrupted) as error:
+        reason = str(error) if isinstance(error, (ProvisionError, ProvisionInterrupted)) else type(error).__name__
+        log(f'开通失败（{reason}），稍后自动重试')
+        return 1
+    finally:
+        signal.alarm(0)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
