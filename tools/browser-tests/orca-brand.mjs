@@ -86,6 +86,12 @@ try {
   await page.locator('#bots').evaluate((el,html)=>{el.insertAdjacentHTML('beforeend',html);el.querySelector('[data-bot-sidebar-chat]').remove();},card());
   await page.waitForFunction(()=>window.cardClicks===1);
   await page.context().close();
+  // An upstream first-run informational tip is not user navigation.
+  page=await pageWith();
+  await page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">First-run tip</div>'));
+  await page.locator('#bots').evaluate((el,html)=>el.insertAdjacentHTML('beforeend',html),card());
+  await page.waitForFunction(()=>window.homeClicks===1);
+  await page.context().close();
   // Real trusted pointer/keyboard actions cancel the default before and during the grace period.
   for (const action of ['pointer','keyboard','pending']) {
     page=await pageWith();
@@ -124,18 +130,26 @@ try {
     Object.assign(env,{HOME:join(scratch,'home'),ORCA_USER_DATA_PATH:join(scratch,'data'),
       ORCA_SERVE_SUPERVISOR_APP_ROOT:join(scratch,'app'),DO_NOT_TRACK:'1',ORCA_TELEMETRY_DISABLED:'1',IS_SANDBOX:'1'});
     mkdirSync(env.HOME);
+    mkdirSync(join(scratch,'fake-bin'));
+    writeFileSync(join(scratch,'fake-bin/codex'),'#!/bin/sh\nif [ "$1" = --version ]; then echo "codex-cli 0.169.1"; exit 0; fi\nexit 1\n',{mode:0o755});
+    env.PATH=`${join(scratch,'fake-bin')}:${env.PATH}`;
+    env.CODEX_HOME=join(scratch,'codex-home');
     // The CLI resolves its server entry from the supplied app root. Reuse that
     // read-only code while serving only the copied, branded renderer.
     const packageRoot=resolve(realpathSync(process.env.ORCA_REAL_BIN),'../..');
     symlinkSync(join(packageRoot,'out/main'),join(scratch,'app/out/main'));
+    for(const name of ['orcad','runtimes','VERSION','LICENSE','bin']) {
+      symlinkSync(join(packageRoot,name),join(scratch,'app',name));
+    }
     let diagnostics='';
     daemon=spawn(process.env.ORCA_REAL_BIN,['serve','--bind','127.0.0.1','--port',String(port),'--pairing-address',`ws://127.0.0.1:${port}`,'--refuse-public'],{env,detached:true,stdio:['ignore','pipe','pipe']});
     for(const stream of [daemon.stdout,daemon.stderr]) stream.on('data',chunk=>{
-      diagnostics+=chunk.toString().split('\n').filter(line=>/error|failed|missing|ENOENT/i.test(line)&&!/pair|token|secret/i.test(line)).join('\n');
+      diagnostics+=chunk.toString().split('\n').filter(line=>!/pair|token|secret/i.test(line)).join('\n');
     });
     const origin=`http://127.0.0.1:${port}`;
     let ready=false;
     for(let i=0;i<100;i++) {
+      if(daemon.exitCode!==null) break;
       try { if((await page.request.get(`${origin}/web-index.html`)).status()===200){ready=true;break;} } catch {}
       await page.waitForTimeout(200);
     }
@@ -151,10 +165,24 @@ try {
     assert.equal(await page.locator('h1[data-wp-orca-heading]').textContent(),'示例伙伴');
     const created=await page.evaluate(()=>window.api.runtime.call({method:'bots.create',params:{name:'示例助手',agent:'codex'}}));
     assert.equal(created.ok,true,JSON.stringify(created.error));
+    await page.reload();
     await page.waitForFunction(()=>!!document.querySelector('[data-bot-sidebar-entry]'),{timeout:30000});
+    await page.waitForTimeout(1000);
     await page.waitForFunction(()=>!document.querySelector('h1[data-wp-orca-heading]'),{timeout:30000});
     assert.ok(await page.locator('[data-worktree-card-active="primary"]').count(),'native Home Chat is active');
+    const dismiss=page.getByRole('dialog').getByRole('button',{name:'关闭',exact:true});
+    if(await dismiss.count()) await dismiss.click();
+    for(const path of JSON.parse(readFileSync(join(officialWeb,'.orca-web-client-files.json'))).filter(p=>p.startsWith('assets/wp-'))) {
+      assert.equal((await page.request.get(`${origin}/${path}`)).status(),200,'orcad allowlist: '+path);
+    }
     await page.screenshot({path:join(root,'tools/browser-tests/output/orca-brand-official-chat.png')});
+    await page.emulateMedia({colorScheme:'dark'});
+    await page.screenshot({path:join(root,'tools/browser-tests/output/orca-brand-official-dark.png')});
+    for(const width of [390,360]) {
+      await page.setViewportSize({width,height:844});
+      await page.screenshot({path:join(root,`tools/browser-tests/output/orca-brand-official-${width}.png`)});
+    }
+    await page.setViewportSize({width:1280,height:800});
     await page.evaluate(()=>window.api.settings.set({uiLanguage:'en'}));
     await page.reload();
     await page.waitForFunction(()=>!!window.api?.settings);

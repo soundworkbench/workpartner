@@ -31,7 +31,7 @@ configuration. `orcaDefaultBotName` is materialized from
   Matching is scoped to the exact configured bot name. Ambiguous names do nothing.
 - Navigation is attempted once per page load, after a 350 ms restoration grace
   period, only while the empty landing is present. Saved workspaces, active chat
-  cards, dialogs or trusted pointer/keyboard input prevent it. Input is observed
+  cards or trusted pointer/keyboard input prevent it. Input is observed
   from the synchronous bootstrap, including while Orca is loading. Returning to
   the landing later does not navigate again.
 - The provisioning utility has English UI selectors. Its disposable browser

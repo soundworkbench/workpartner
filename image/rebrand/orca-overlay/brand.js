@@ -93,7 +93,7 @@
     pending = setTimeout(() => {
       pending = null;
       if (finished || boot.interacted || !surface.isConnected || !homeRow() || hasActiveChat()
-          || hasRestoredWorkspace() || document.querySelector('[role="dialog"]')) return stop();
+          || hasRestoredWorkspace()) return stop();
       if (homeRow() !== target || target.getClientRects().length === 0) return;
       stop();
       target.click();
