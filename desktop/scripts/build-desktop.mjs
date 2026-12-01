@@ -59,7 +59,7 @@ export async function buildInstaller(workspace, target) {
     } catch { throw new Error('DMG_HYBRID_FAILED'); }
     try {
       quietRun('hdiutil', ['convert', intermediate, '-format', 'UDZO', '-o', join(release, `${name}-${version}-arm64.dmg`)]);
-    } catch { throw new Error('DMG_CONVERT_FAILED'); }
+    } catch (error) { throw new Error(`DMG_CONVERT_FAILED:${error.reason}`); }
     await rm(intermediate, { force: true });
   }
 }
@@ -118,7 +118,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (mode === 'cleanup') await cleanup(workspace);
     else throw new Error('Invalid operation');
   } catch (error) {
-    const phase = ['PACKAGE_FAILED', 'DMG_HYBRID_FAILED', 'DMG_CONVERT_FAILED'].includes(error.message) ? error.message : 'FAILED';
+    const phase = /^(?:PACKAGE_FAILED|DMG_HYBRID_FAILED|DMG_CONVERT_FAILED:(?:FILE_NOT_FOUND|FILE_EXISTS|RESOURCE_UNAVAILABLE|RESOURCE_BUSY|NOT_PERMITTED|PERMISSION_DENIED|INVALID_ARGUMENT|NOT_RECOGNIZED|DEVICE_UNAVAILABLE|NO_SPACE|UNKNOWN))$/.test(error.message) ? error.message : 'FAILED';
     console.error(`Desktop operation ${phase}; verify inputs, secrets and build prerequisites.`);
     process.exitCode = 1;
   }

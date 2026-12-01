@@ -17,7 +17,20 @@ export function quietRun(command, args, options = {}) {
       env: childEnvironment(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024,
       windowsHide: true, ...options,
     });
-  } catch { throw new Error('Desktop subprocess failed'); }
+  } catch (failure) {
+    // Classify only fixed OS diagnostics. Never propagate raw subprocess output.
+    const diagnostics = [
+      ['No such file or directory', 'FILE_NOT_FOUND'], ['File exists', 'FILE_EXISTS'],
+      ['Resource temporarily unavailable', 'RESOURCE_UNAVAILABLE'], ['Resource busy', 'RESOURCE_BUSY'],
+      ['Operation not permitted', 'NOT_PERMITTED'], ['Permission denied', 'PERMISSION_DENIED'],
+      ['Invalid argument', 'INVALID_ARGUMENT'], ['not recognized', 'NOT_RECOGNIZED'],
+      ['Device not configured', 'DEVICE_UNAVAILABLE'], ['No space left', 'NO_SPACE'],
+    ];
+    const stderr = String(failure.stderr ?? '');
+    const error = new Error('Desktop subprocess failed');
+    error.reason = diagnostics.find(([needle]) => stderr.includes(needle))?.[1] ?? 'UNKNOWN';
+    throw error;
+  }
 }
 
 async function rejectLinks(path) {
