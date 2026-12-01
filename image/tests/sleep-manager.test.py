@@ -126,7 +126,7 @@ class SleepManagerTest(unittest.TestCase):
             with patch.object(sleep, "aionui_busy", return_value=False):
                 self.assertTrue(manager.enter_sleep())
             try:
-                with urlopen(f"http://127.0.0.1:{config.port}/_wp/sleep/status") as response:
+                with urlopen(f"http://127.0.0.1:{config.port}/_sleep_status") as response:
                     self.assertEqual(response.status, 200)
                     self.assertEqual(json.loads(response.read()), {"sleeping": True, "mode": "light"})
                 request = Request(f"http://127.0.0.1:{config.port}/wake")

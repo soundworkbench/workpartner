@@ -258,7 +258,7 @@ class WakeHandler(BaseHTTPRequestHandler):
         return
 
     def _handle_request(self):
-        if self.command == "GET" and urlsplit(self.path).path == "/_wp/sleep/status":
+        if self.command == "GET" and urlsplit(self.path).path == "/_sleep_status":
             body = b'{"sleeping":true,"mode":"light"}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
