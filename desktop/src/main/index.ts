@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { testMode, testLog } from './test-mode.js';
 import { join } from 'node:path';
 import { createWindow, type Brand } from './window.js';
+import { topbarState } from './topbar.js';
 import { registerProtocol } from './protocol.js';
 import { deepTarget } from './links.js';
 import { createTray } from './tray.js';
@@ -61,7 +62,9 @@ function start() {
   }
   let loggingOut = false;
   const sync = () => { if (!loggingOut && !quitting) void auth.sync(); };
-  const { win, navigate, probe } = createWindow(brand, sync);
+  const { win, page, navigate, probe, updateTopbar } = createWindow(brand, sync, {
+    read: topbarView, openSettings: () => access.open(), emergencyStop
+  });
   open = url => {
     if (!testMode) {
       if (win.isMinimized()) win.restore();
@@ -81,7 +84,8 @@ function start() {
     }
   }
   let notice = '', authDetail = '尚未登录';
-  function changed() { tray?.render(); access.changed(); }
+  function changed() { tray?.render(); access.changed(); updateTopbar(topbarView()); }
+  function topbarView() { return topbarState(view(), brand.displayName); }
   async function confirmAll() {
     if (testMode) return false;
     const options: Electron.MessageBoxOptions = { type: 'warning', title: brand.displayName,
@@ -180,8 +184,8 @@ function start() {
     emergencyStop, logout, login: () => { void logout(false, true); }
   });
   win.on('focus', () => relay.active());
-  win.webContents.ipc.on('wp-online', event => {
-    if (event.senderFrame === win.webContents.mainFrame) relay.wake();
+  page.ipc.on('wp-online', event => {
+    if (event.sender === page && event.senderFrame === page.mainFrame) relay.wake();
   });
   powerMonitor.on('unlock-screen', () => relay.wake());
   // Release native input synchronously before any other quit handlers run.
@@ -207,7 +211,7 @@ function start() {
   if (testMode) {
     store.setPermissionCheckHandler(() => false);
     store.setPermissionRequestHandler((_wc, _permission, done) => done(false));
-  } else permissions(store, origin, win.webContents);
+  } else permissions(store, origin, page);
   store.on('will-download', (event, item, owner) => {
     if (testMode) { event.preventDefault(); return; }
     item.setSaveDialogOptions({ title: '保存文件', buttonLabel: '保存' });
@@ -218,10 +222,13 @@ function start() {
     item.once('done', () => { if (!host.isDestroyed()) host.setProgressBar(-1); });
   });
   if (!testMode) Menu.setApplicationMenu(Menu.buildFromTemplate([
-    { label: brand.displayName, submenu: [{ label: '打开主窗口', click: () => open?.() }, { label: '完全退出', role: 'quit' }] },
+    { label: brand.displayName, submenu: [{ label: '打开主窗口', click: () => open?.() },
+      { label: '本机访问设置…', accelerator: 'CmdOrCtrl+,', click: () => access.open() },
+      { type: 'separator' }, { label: '完全退出', role: 'quit' }] },
     { label: '编辑', submenu: [{ label: '撤销', role: 'undo' }, { label: '重做', role: 'redo' }, { type: 'separator' },
       { label: '剪切', role: 'cut' }, { label: '复制', role: 'copy' }, { label: '粘贴', role: 'paste' }, { label: '全选', role: 'selectAll' }] },
-    { label: '窗口', submenu: [{ label: '重新加载', role: 'reload' }, { label: '最小化', role: 'minimize' }, { label: '关闭窗口', role: 'close' }] }
+    { label: '窗口', submenu: [{ label: '重新加载', accelerator: 'CmdOrCtrl+R', click: () => { if (!page.isDestroyed()) page.reload(); } },
+      { label: '最小化', role: 'minimize' }, { label: '关闭窗口', role: 'close' }] }
   ]));
   win.on('close', event => {
     if (quitting || testMode) return;

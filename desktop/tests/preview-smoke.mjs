@@ -9,6 +9,7 @@ import { app, session } from 'electron';
 import { installPreviewClient } from './preview-client.mjs';
 import { testMode } from './main/build-mode.js';
 import { createWindow } from './main/window.js';
+import { topbarState } from './main/topbar.js';
 
 async function run() {
   assert.equal(testMode, true);
@@ -48,13 +49,19 @@ async function run() {
   }
   const failures = [];
   async function check(name, action) {
-    let nativeHandler;
-    app.once('web-contents-created', (_event, contents) => {
+    const handlers = new Map();
+    const capture = (_event, contents) => {
       const install = contents.setWindowOpenHandler.bind(contents);
-      contents.setWindowOpenHandler = handler => { nativeHandler = handler; install(handler); };
-    });
-    const { win } = createWindow({ defaultGatewayUrl: gateway, previewHost, displayName: 'Smoke', loginOrigins: [provider] }, () => {});
-    const wc = win.webContents;
+      contents.setWindowOpenHandler = handler => { handlers.set(contents, handler); install(handler); };
+    };
+    app.on('web-contents-created', capture);
+    let state = topbarState({ connection: 'connected', canRevoke: true, allowedRoots: [],
+      desktopControlEnabled: false, controlling: false, platform: 'Windows' }, 'Smoke');
+    const actions = [];
+    const { win, page: wc, updateTopbar, probe } = createWindow(
+      { defaultGatewayUrl: gateway, previewHost, displayName: 'Smoke', loginOrigins: [provider] }, () => {},
+      { read: () => state, openSettings: () => actions.push('settings'), emergencyStop: () => actions.push('stop') });
+    app.removeListener('web-contents-created', capture);
     wc.setBackgroundThrottling(false);
     const js = script => wc.executeJavaScript(script);
     async function click(handler, selector = 'button') {
@@ -76,9 +83,10 @@ async function run() {
     try {
       visits.length = 0;
       wc.debugger.attach();
-      await win.loadURL(gateway + '/');
+      await wc.loadURL(gateway + '/');
       await js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-      await action({ click, js, none, wc, win, nativeHandler });
+      await action({ click, js, none, wc, win, nativeHandler: handlers.get(wc), actions, probe,
+        update: value => { state = value; updateTopbar(value); } });
       assert.ok([win, ...win.getChildWindows()].every(window => !window.isVisible()));
       console.log('PASS', name);
     } catch (error) {
@@ -88,10 +96,53 @@ async function run() {
       if (wc.debugger.isAttached()) wc.debugger.detach();
       for (const child of win.getChildWindows()) child.destroy();
       win.destroy();
+      await until(() => wc.isDestroyed(), '主窗口关闭后未释放网页视图');
     }
   }
   const open = 'window.open(' + JSON.stringify(local) + ', "_blank", "noopener")';
   const loaded = () => until(() => visits.includes(final), '预览窗口没有加载网关改写后的完整地址');
+  await check('顶栏与主网页隔离、首帧状态、设置入口和急停状态实时更新', async ({ wc, win, js, actions, update }) => {
+    const bar = win.webContents;
+    await until(() => bar.getURL().endsWith('/topbar/index.html') && !bar.isLoadingMainFrame(), '顶栏未加载');
+    const barJS = script => bar.executeJavaScript(script);
+    assert.equal(await barJS('document.getElementById("label").textContent'), '本机访问 · 未授权目录');
+    assert.notEqual(bar.getOSProcessId(), wc.getOSProcessId());
+    assert.notEqual(bar.session, wc.session);
+    assert.deepEqual(await js('[typeof window.wpTopbar, window.top === window, window.parent === window]'), ['undefined', true, true]);
+    assert.equal(await barJS('typeof window.wpDesktop'), 'undefined');
+    assert.equal(win.contentView.children[0].getBounds().y, 36);
+    await barJS('document.getElementById("access").click()');
+    await until(() => actions.length === 1, '顶栏未打开设置');
+    assert.deepEqual(actions, ['settings']);
+    update(topbarState({ connection: 'connected', canRevoke: true, allowedRoots: [],
+      desktopControlEnabled: true, controlling: true, platform: 'Windows' }, 'Smoke'));
+    await barJS('new Promise(resolve => setTimeout(resolve, 30))');
+    assert.equal(await barJS('document.getElementById("access").dataset.state'), 'controlling');
+    await barJS('document.getElementById("access").click()');
+    await until(() => actions.length === 2, '顶栏未触发急停');
+    assert.deepEqual(actions, ['settings', 'stop']);
+    bar.ipc.emit('wp-topbar-open-settings', { sender: wc, senderFrame: wc.mainFrame });
+    assert.deepEqual(actions, ['settings', 'stop']);
+    wc.reload();
+    await until(() => !wc.isLoadingMainFrame(), '网页刷新未完成');
+    assert.equal(await barJS('document.getElementById("access").dataset.state'), 'controlling');
+    const url = bar.getURL();
+    await barJS('location.assign("https://docs.example.org/")');
+    await delay(50);
+    assert.equal(bar.getURL(), url);
+  });
+  await check('离线页与重连只替换主网页，保留顶栏', async ({ wc, win, probe }) => {
+    const bar = win.webContents;
+    await until(() => bar.getURL().endsWith('/topbar/index.html') && !bar.isLoadingMainFrame(), '顶栏未加载');
+    const url = bar.getURL();
+    wc.ipc.emit('wp-offline', { sender: wc, senderFrame: wc.mainFrame });
+    await until(() => wc.getURL().endsWith('/main/offline.html') && !wc.isLoadingMainFrame(), '离线页未加载');
+    assert.equal(bar.getURL(), url);
+    assert.equal(await wc.executeJavaScript('typeof window.wpTopbar'), 'undefined');
+    await probe();
+    await until(() => wc.getURL() === gateway + '/' && !wc.isLoadingMainFrame(), '网页未重连');
+    assert.equal(bar.getURL(), url);
+  });
   await check('主 frame 真实按钮点击经 client.mjs 和桌面 API 打开预览', async ({ click, js, win }) => {
     await click(open);
     assert.equal(await js('window.trusted'), true);
