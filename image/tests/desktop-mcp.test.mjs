@@ -35,7 +35,10 @@ async function startProxy(t, f, port) {
 }
 function request(port, body = '{}', options = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST', ...options }, res => {
+    const headers = { 'content-type': 'application/json', ...options.headers };
+    if (headers['content-type'] === undefined) delete headers['content-type'];
+    const req = http.request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST', ...options,
+      headers }, res => {
       const chunks = []; res.on('data', b => chunks.push(b)); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
       res.on('error', reject);
     });
@@ -99,17 +102,65 @@ test('proxy is loopback only, rotates credentials, bounds requests, streams mult
   result = await request(port, 'upstream-fail');
   assert.equal(result.status, 502); assert.deepEqual(JSON.parse(result.body), { error: 'desktop_upstream_unavailable' });
   // First bytes must arrive while the upstream response is still open.
-  const stream = http.request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST' }); stream.end('stream');
+  const stream = http.request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST', headers: { 'content-type': 'application/json' } }); stream.end('stream');
   const [response] = await once(stream, 'response'); const [first] = await once(response, 'data');
   assert.equal(response.statusCode, 207); assert.equal(first.toString(), 'data: first\n\n');
   response.destroy(); await streamClosed; releaseStream();
   // Also cancel while the gateway is awaiting human confirmation (no response headers yet).
-  const blocked = http.request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST' }); blocked.on('error', () => {}); blocked.end('wait');
+  const blocked = http.request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST', headers: { 'content-type': 'application/json' } }); blocked.on('error', () => {}); blocked.end('wait');
   await waiting; blocked.destroy(); await waitingClosed;
   const source = fs.readFileSync('image/bin/wp-desktop-mcp-proxy.mjs', 'utf8'); assert.match(source, /setTimeout\(180000/); assert.match(source, /server.requestTimeout = 0/);
   for (const secret of ['fixture-token-one', 'fixture-token-two', 'private-input', 'private-response', 'private-upstream-error', 'aW1hZ2U=']) assert.ok(!proxy.logs().includes(secret));
   proxy.child.kill('SIGTERM'); await once(proxy.child, 'exit'); assert.equal(proxy.child.exitCode, 0);
   assert.equal(proxy.logs(), '');
+});
+
+test('proxy rejects browser requests, invalid Host and non-JSON POST before credentials or upstream access', { timeout: 10000 }, async t => {
+  const f = fixture(t), calls = [];
+  const upstream = http.createServer((req, res) => {
+    calls.push(req.headers);
+    req.resume(); res.end('{}');
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  f.env.PARTNER_INTERNAL_ORIGIN = `http://127.0.0.1:${upstreamPort}`;
+  f.env.WP_MARKET_TOKEN_FILE = path.join(f.root, 'credential');
+  const port = await freePort();
+  await startProxy(t, f, port);
+  const forbidden = [
+    ...['https://evil.example', 'null', ''].flatMap(origin =>
+      ['text/plain', 'application/json'].map(type => ({ headers: { origin, 'content-type': type } }))),
+    ...[`evil.example:${port}`, `localhost:${port}`, '127.0.0.1', `127.0.0.1:${port + 1}`, ''].map(host => ({ setHost: false, headers: { host } })),
+    { setHost: false },
+    ...['cross-site', 'same-site', 'same-origin', ''].map(site => ({ headers: { 'sec-fetch-site': site } })),
+  ];
+  // Rejections must precede token lookup, even when credentials are unavailable.
+  for (const withToken of [false, true]) {
+    if (withToken) fs.writeFileSync(f.env.WP_MARKET_TOKEN_FILE, 'fixture-token');
+    for (const options of forbidden) {
+      const result = await request(port, '{}', options);
+      assert.equal(result.status, 403, JSON.stringify(options));
+      assert.equal(result.body, '{"error":"forbidden"}');
+      assert.equal(result.headers['content-type'], 'application/json');
+      assert.equal(calls.length, 0);
+    }
+    for (const type of [undefined, '', 'text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=fixture', 'application/jsonp']) {
+      const result = await request(port, '{}', { headers: { 'content-type': type } });
+      assert.equal(result.status, 415, type);
+      assert.equal(result.body, '{"error":"unsupported_media_type"}');
+      assert.equal(calls.length, 0);
+    }
+  }
+  for (const headers of [
+    { 'content-type': 'application/json' },
+    { 'content-type': 'Application/JSON; charset=UTF-8', 'sec-fetch-site': 'none' },
+  ]) {
+    const result = await request(port, '{}', { headers: { host: `127.0.0.1:${port}`, ...headers } });
+    assert.equal(result.status, 200);
+    assert.equal(calls.at(-1).authorization, 'Bearer fixture-token');
+    assert.equal(calls.at(-1)['content-type'], headers['content-type']);
+  }
+  assert.equal(calls.length, 2);
 });
 
 test('SIGINT and SIGTERM cancel in-flight confirmation requests and close the listener', { timeout: 10000 }, async t => {

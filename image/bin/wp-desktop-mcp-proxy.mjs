@@ -15,12 +15,21 @@ function fail(res, status, error) {
 }
 
 function start(settings) {
-  const server = http.createServer(async (req, res) => {
+  // Handle missing Host here too, so every forbidden request gets the same JSON response.
+  const server = http.createServer({ requireHostHeader: false }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    if (req.headers.host?.toLowerCase() !== `127.0.0.1:${settings.port}`
+        || req.headers.origin !== undefined
+        || (req.headers['sec-fetch-site'] !== undefined && req.headers['sec-fetch-site'] !== 'none')) {
+      fail(res, 403, 'forbidden'); return;
+    }
     if (req.url !== '/mcp') { fail(res, 404, 'not_found'); req.resume(); return; }
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
       fail(res, 405, 'method_not_allowed'); req.resume(); return;
+    }
+    if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+      fail(res, 415, 'unsupported_media_type'); return;
     }
     let upstream;
     const cancel = () => upstream?.destroy();
