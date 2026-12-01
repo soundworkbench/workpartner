@@ -150,5 +150,275 @@
       },
       "additionalProperties": false
     }
+  },
+  {
+    "name": "desktop_write_file",
+    "description": "在本机可读写授权目录内写入 UTF-8 文本（最大 2 MiB），需用户在桌面端二次确认；用户拒绝后请停止操作，不要重复弹窗。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 2097152
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "overwrite",
+            "create_only",
+            "append"
+          ],
+          "default": "overwrite"
+        },
+        "create_parents": {
+          "type": "boolean",
+          "default": false
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "device_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "desktop_move_file",
+    "description": "移动或重命名本机文件，源与目标均须位于可读写授权目录内，需用户在桌面端二次确认。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "source_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "destination_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "overwrite": {
+          "type": "boolean",
+          "default": false
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "device_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_path",
+        "destination_path"
+      ]
+    }
+  },
+  {
+    "name": "desktop_trash_file",
+    "description": "将本机可读写授权目录内的文件移入回收站，绝不永久删除，需用户在桌面端二次确认。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "device_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "desktop_list_windows",
+    "description": "列出本机窗口，需用户手动开启桌面操控并完成系统权限授权。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "device_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "include_minimized": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "desktop_capture_screen",
+    "description": "截取本机屏幕，返回图片和屏幕尺寸元数据；需用户手动开启桌面操控并完成系统权限授权。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "device_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "display_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "max_dimension": {
+          "type": "integer",
+          "minimum": 320,
+          "maximum": 1920,
+          "default": 1440
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 95,
+          "default": 75
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "desktop_mouse_action",
+    "description": "使用逻辑坐标移动、点击、拖拽鼠标或滚轮滚动；需开启桌面操控，用户急停后必须停止后续操作。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "move",
+            "click",
+            "double_click",
+            "right_click",
+            "drag",
+            "scroll"
+          ]
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 32768
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 32768
+        },
+        "to_x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 32768
+        },
+        "to_y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 32768
+        },
+        "delta_x": {
+          "type": "integer",
+          "minimum": -5000,
+          "maximum": 5000
+        },
+        "delta_y": {
+          "type": "integer",
+          "minimum": -5000,
+          "maximum": 5000
+        },
+        "device_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "desktop_keyboard_action",
+    "description": "输入文本或按键与快捷键；需开启桌面操控，用户急停后必须停止后续操作。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "type_text",
+            "key_press"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "modifiers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "command",
+              "control",
+              "alt",
+              "shift"
+            ]
+          },
+          "maxItems": 4
+        },
+        "device_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action"
+      ]
+    }
   }
 ]

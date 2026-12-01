@@ -20,7 +20,7 @@ export function createDesktopMcp({ authenticate, desktopRelay }) {
         const chunks = [];
         req.on('data', chunk => {
           size += chunk.length;
-          if (size > 262144) {
+          if (size > 3145728) {
             if (!over) { over = true; chunks.length = 0; reject(new Error('limit')); }
           } else if (!over) chunks.push(chunk);
         });
