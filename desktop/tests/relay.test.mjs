@@ -64,7 +64,7 @@ test('handshake, heartbeat, activity, state and routing of all four tools', asyn
   assert.equal(req.app, '0.3.0');
   assert.ok(req.headers.includes('authorization'));
   assert.equal(entry.deviceName, '工作台');
-  assert.deepEqual(entry.capabilities, ['fs.read']);
+  assert.deepEqual(entry.capabilities, ['fs.read', 'fs.write']);
   assert.deepEqual(entry.allowedRoots, []);
   const pong = once(entry.ws, 'pong');
   entry.ws.ping();
@@ -86,7 +86,7 @@ test('handshake, heartbeat, activity, state and routing of all four tools', asyn
   assert.equal((await gw.call('desktop_unknown', {})).error.code, 'TOOL_NOT_SUPPORTED');
   const audit = fs.readFileSync(path.join(a.store, 'logs', fs.readdirSync(path.join(a.store, 'logs'))[0]), 'utf8');
   assert.ok(!audit.includes(content) && !audit.includes(gw.token));
-  assert.ok(audit.trim().split('\n').some(line => JSON.parse(line).decision === 'policy_deny'));
+  assert.ok(audit.trim().split('\n').some(line => JSON.parse(line).decision === 'rejected'));
   a.settings.removeDirectory(a.root);
   await until(() => entry.allowedRoots.length === 0);
   const closed = once(entry.ws, 'close');
@@ -101,6 +101,7 @@ test('handshake, heartbeat, activity, state and routing of all four tools', asyn
 
 test('actual local deadline, frame overflow, four in-flight calls, cancellation and disconnect', async t => {
   const gw = await mockGateway(t), real = device(t, gw);
+  gw.ack.maxFrameBytes = 1048576; // A smaller negotiated limit must still be honored.
   await real.settings.addDirectory();
   await real.online();
   const d = gw.devices.get(real.settings.deviceId);
@@ -163,7 +164,7 @@ test('network loss backs off, system wake retries promptly and binary frames are
   await a.online();
   d = gw.devices.get(a.settings.deviceId);
   const over = once(d.ws, 'close');
-  d.ws.send('x'.repeat(1048577));
+  d.ws.send('x'.repeat(4194305));
   assert.equal((await over)[0], 1009);
 });
 

@@ -1,10 +1,10 @@
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, rmSync, writeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { ErrorCode } from './helper-errors.js';
 
-const known = ['desktop_list_dir','desktop_read_file','desktop_search_files'];
-const policyDenials = ['NO_ALLOWED_ROOTS','PATH_NOT_ALLOWED','SENSITIVE_PATH_BLOCKED','NOT_A_DIRECTORY',
-  'NOT_A_REGULAR_FILE','BINARY_FILE_UNSUPPORTED','FILE_TOO_LARGE','INVALID_PARAMS','TOOL_NOT_SUPPORTED'];
+const known = ['desktop_list_dir','desktop_read_file','desktop_search_files', 'desktop_write_file', 'desktop_move_file', 'desktop_trash_file',
+  'desktop_list_windows', 'desktop_capture_screen', 'desktop_mouse_action', 'desktop_keyboard_action', 'desktop_emergency_stop'];
 type Event = { reqId: string; tool: string; args: Record<string, unknown>; code?: ErrorCode;
   durationMs: number; returnedBytes: number; truncated: boolean };
 export function createAudit(userData: string, now = Date.now) {
@@ -34,7 +34,9 @@ export function createAudit(userData: string, now = Date.now) {
     // Paths and free-form strings may themselves contain credentials. Only persist bounded metadata.
     const line = JSON.stringify({ ts, reqId: /^req_[a-f0-9-]{1,64}$/i.test(event.reqId) ? event.reqId : null,
       tool: known.includes(event.tool) ? event.tool : null, argsSummary,
-      decision: event.code && policyDenials.includes(event.code) ? 'policy_deny' : 'auto_allow',
+      paths: Object.fromEntries(['path', 'source_path', 'destination_path'].filter(key => typeof event.args[key] === 'string')
+        .map(key => [key, 'sha256:' + createHash('sha256').update(event.args[key] as string).digest('hex').slice(0, 16)])),
+      decision: event.code === 'USER_STOPPED' ? 'stopped' : event.code ? 'rejected' : 'allowed',
       ok: !event.code, errorCode: event.code || null, durationMs: event.durationMs,
       returnedBytes: event.returnedBytes, truncated: event.truncated }) + '\n';
     const fd = openSync(join(dir, 'audit-' + day + '.jsonl'), constants.O_APPEND | constants.O_WRONLY |

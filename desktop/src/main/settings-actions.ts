@@ -1,5 +1,6 @@
 import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import type { HelperSettings } from './helper-settings.js';
+import type { Permissions } from './helper-cua.js';
 import type { Connection } from './relay.js';
 
 export const connectionLabels: Record<Connection, string> = {
@@ -9,11 +10,13 @@ export const connectionLabels: Record<Connection, string> = {
 
 export type SettingsView = ReturnType<HelperSettings['snapshot']> & {
   connection: Connection; connectionLabel: string; detail: string; canRetry: boolean; canRevoke: boolean;
-  platform: string; version: string; notice: string;
+  platform: string; version: string; notice: string; permissions: Permissions; controlling: boolean;
 };
 
+export type ControlActions = { setEnabled(enabled: boolean): void; emergencyStop(): void; openPermission(kind: 'accessibility' | 'screen'): Promise<void> };
+
 export function settingsHandler(owner: WebContents, page: string, settings: HelperSettings,
-  view: () => SettingsView, logout: (all: boolean) => Promise<void>) {
+  view: () => SettingsView, logout: (all: boolean) => Promise<void>, control?: ControlActions) {
   return (event: IpcMainInvokeEvent, action: unknown, ...args: unknown[]) => {
     const frame = event.senderFrame;
     if (owner.isDestroyed() || event.sender !== owner || !frame || frame !== owner.mainFrame ||
@@ -26,6 +29,17 @@ export function settingsHandler(owner: WebContents, page: string, settings: Help
         if (args.length === 1 && typeof value === 'string' && settings.snapshot().allowedRoots.includes(value))
           return settings.removeDirectory(value);
         break;
+      case 'setDirectoryAccess':
+        if (args.length === 2 && typeof value === 'string' && settings.snapshot().allowedRoots.includes(value) &&
+            (args[1] === 'read' || args[1] === 'readwrite')) return settings.setDirectoryAccess(value, args[1]);
+        break;
+      case 'setDesktopControlEnabled':
+        if (control && args.length === 1 && typeof value === 'boolean') return control.setEnabled(value);
+        break;
+      case 'openPermission':
+        if (control && args.length === 1 && (value === 'accessibility' || value === 'screen')) return control.openPermission(value);
+        break;
+      case 'emergencyStop': if (control && !args.length) return control.emergencyStop(); break;
       case 'setDeviceName':
         if (args.length === 1 && typeof value === 'string' && value.trim() && value.length <= 128 &&
             !/[\u0000-\u001f\u007f-\u009f]/.test(value)) return settings.setDeviceName(value);

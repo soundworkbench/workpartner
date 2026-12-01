@@ -2,18 +2,21 @@ import { retryDelay } from './retry-delay.js';
 export { retryDelay } from './retry-delay.js';
 import WebSocket from 'ws';
 import type { HelperSettings } from './helper-settings.js';
-import { createToolRunner, type RunTool } from './helper-runner.js';
+import type { RunTool } from './helper-runner.js';
+import { createMainToolRunner } from './helper-main-runner.js';
+import { desktopTools } from './helper-cua.js';
+import { mutationTools } from './helper-tools.js';
 import { createAudit } from './helper-audit.js';
-import { errorCode, wireError, type ErrorCode } from './helper-errors.js';
+import { errorCode, wireError, ToolError, type ErrorCode } from './helper-errors.js';
 import type { ToolData } from './helper-tools.js';
 
-const maxBytes = 1048576;
-const maxBufferedBytes = 4 * maxBytes;
+const maxBytes = 4194304;
+const maxBufferedBytes = maxBytes + 14;
 const slowRetryMs = 600000;
 const deviceLimitStatus = '在线桌面设备已达上限（5 台），稍后重试';
 type Auth = { token(): string | undefined; refresh(): Promise<boolean>; markRevoked(): void };
 type Options = { origin: string; appVersion: string; settings: HelperSettings; auth: Auth;
-  status: (text: string, connection: Connection) => void; loopbackTest?: boolean; run?: RunTool };
+  status: (text: string, connection: Connection) => void; loopbackTest?: boolean; run?: RunTool; platform?: NodeJS.Platform };
 type Incoming = Record<string, unknown>;
 function object(v: unknown): v is Incoming { return v !== null && typeof v === 'object' && !Array.isArray(v); }
 function positive(v: unknown): v is number { return typeof v === 'number' && Number.isSafeInteger(v) && v > 0; }
@@ -40,6 +43,7 @@ export class DesktopRelay {
   private concurrency = 4;
   private inflight = new Map<string, AbortController>();
   private roots: string[] = [];
+  private writable: string[] = [];
   private run: RunTool;
   private audit: ReturnType<typeof createAudit>;
   state = '尚未登录';
@@ -50,7 +54,7 @@ export class DesktopRelay {
     if (this.url.protocol === 'https:') this.url.protocol = 'wss:';
     else if (opts.loopbackTest && this.url.protocol === 'http:' && this.url.hostname === '127.0.0.1') this.url.protocol = 'ws:';
     else throw new Error('本机助手需要安全连接');
-    this.run = opts.run || createToolRunner();
+    this.run = opts.run || createMainToolRunner(opts.settings);
     this.audit = createAudit(opts.settings.userData);
   }
   private status(text: string, connection: Connection = 'offline') {
@@ -111,7 +115,12 @@ export class DesktopRelay {
     this.connect();
   }
   credentialsChanged(state: 'available' | 'cleared' | 'revoked', unionId?: string) {
+    const previous = this.opts.settings.epoch;
     this.opts.settings.bindAccount(state === 'available' ? unionId : undefined);
+    if (previous !== this.opts.settings.epoch) {
+      this.abortAll();
+      if (this.ws) this.stop('user_logout');
+    }
     if (state === 'available') this.connect();
     else if (state === 'revoked') this.credentialsRevoked();
     else this.stop('user_logout');
@@ -188,7 +197,7 @@ export class DesktopRelay {
       const { deviceName, allowedRoots, preferred } = settings.snapshot();
       this.roots = allowedRoots;
       this.send(ws, JSON.stringify({ type: 'hello', protocolVersion: 1, deviceId: settings.deviceId, deviceName, allowedRoots, preferred,
-        appVersion, platform: process.platform, arch: process.arch, capabilities: ['fs.read'] }));
+        appVersion, platform: process.platform, arch: process.arch, ...this.accessState() }));
       watch(5000);
     });
     ws.on('ping', data => {
@@ -234,15 +243,22 @@ export class DesktopRelay {
     if (typeof frame === 'string') ws.send(frame);
     else ws.pong(frame);
   }
+  private accessState() {
+    const { desktopControlEnabled, paused } = this.opts.settings.snapshot();
+    return { writableRoots: this.opts.settings.writableRoots(), capabilities: ['fs.read', 'fs.write',
+      ...(desktopControlEnabled && !paused && (this.opts.platform ?? process.platform) === 'darwin' ? ['desktop.control'] : [])] };
+  }
   settingsChanged() {
     const { paused, deviceName, allowedRoots, preferred } = this.opts.settings.snapshot();
+    const access = this.accessState();
+    if (this.ready) this.send(this.ws, JSON.stringify({ type: 'state_update', deviceName, allowedRoots, preferred, ...access }));
     if (paused) { this.stop('helper_paused'); return; }
-    if (this.roots.some(root => !allowedRoots.includes(root))) {
+    if (this.roots.some(root => !allowedRoots.includes(root)) || this.writable.some(root => !access.writableRoots.includes(root))) {
       for (const job of this.inflight.values()) job.abort('PATH_NOT_ALLOWED');
     }
     this.roots = allowedRoots;
-    if (this.ready) this.send(this.ws, JSON.stringify({ type: 'state_update', deviceName, allowedRoots, preferred }));
-    else if (this.connection === 'paused' && !this.opts.auth.token()) this.status('尚未登录');
+    this.writable = access.writableRoots;
+    if (!this.ready && this.connection === 'paused' && !this.opts.auth.token()) this.status('尚未登录');
     else this.connect();
   }
   active() {
@@ -261,22 +277,30 @@ export class DesktopRelay {
     const start = Date.now();
     let code: ErrorCode | undefined, data: ToolData | undefined, returnedBytes = 0;
     let controller: AbortController | undefined;
+    let timer: NodeJS.Timeout | undefined;
     try {
       if (this.inflight.size >= this.concurrency) code = 'CONCURRENCY_LIMIT_EXCEEDED';
       else if (msg.method !== 'tools/call' || !positive(msg.timeoutMs) || !name || !object(params.arguments)) code = 'INVALID_PARAMS';
       else {
         controller = new AbortController();
         this.inflight.set(reqId, controller);
-        data = await this.run({ name, args, roots: this.opts.settings.grants(), userData: this.opts.settings.userData,
-          timeout: Math.min(10000, msg.timeoutMs) }, controller.signal);
+        const timeout = Math.min(mutationTools.includes(name) ? 120000 : desktopTools.includes(name) ? 30000 : 10000, msg.timeoutMs);
+        const current = controller;
+        // Read workers own their deadlines so searches can return partial results.
+        if (mutationTools.includes(name) || desktopTools.includes(name))
+          timer = setTimeout(() => current.abort(new ToolError('TOOL_TIMEOUT')), timeout);
+        data = await this.run({ name, args, roots: this.opts.settings.grants(), userData: this.opts.settings.userData, timeout }, controller.signal);
       }
     } catch (e) { code = errorCode(e); }
     finally {
+      clearTimeout(timer);
       if (controller && this.inflight.get(reqId) === controller) this.inflight.delete(reqId);
     }
     const removedRoot = controller?.signal.reason === 'PATH_NOT_ALLOWED';
     if (removedRoot) code = 'PATH_NOT_ALLOWED';
-    const cancelled = (controller?.signal.aborted && !removedRoot) || this.ws !== ws || ws.readyState !== WebSocket.OPEN;
+    const timedOut = controller?.signal.reason instanceof ToolError;
+    if (timedOut) code = errorCode(controller!.signal.reason);
+    const cancelled = (controller?.signal.aborted && !removedRoot && !timedOut) || this.ws !== ws || ws.readyState !== WebSocket.OPEN;
     if (cancelled) code = 'TOOL_TIMEOUT';
     let frame = '';
     if (!code && data) {

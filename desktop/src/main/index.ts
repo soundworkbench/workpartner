@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, Menu, Notification, powerMonitor, safeStorage, session } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, shell, systemPreferences, Menu, Notification, powerMonitor, safeStorage, session } from 'electron';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { testMode, testLog } from './test-mode.js';
@@ -10,6 +10,11 @@ import { createTray } from './tray.js';
 import { settingsWindow } from './settings-window.js';
 import { connectionLabels, logoutAction, type SettingsView } from './settings-actions.js';
 import { HelperSettings } from './helper-settings.js';
+import { createMainToolRunner } from './helper-main-runner.js';
+import { DesktopControl } from './helper-cua.js';
+import { createControlBanner } from './helper-cua-banner.js';
+import { createAudit } from './helper-audit.js';
+import { fail } from './helper-errors.js';
 import { DesktopRelay } from './relay.js';
 import { logoutDesktop } from './logout.js';
 import { DesktopAuth } from './auth.js';
@@ -105,7 +110,31 @@ function start() {
     if (testMode || !owner) return;
     const { canceled, filePaths } = await dialog.showOpenDialog(owner, { properties: ['openDirectory'] });
     if (!owner.isDestroyed() && !canceled && filePaths.length === 1) return filePaths[0];
-  }, () => { relay.settingsChanged(); changed(); });
+  }, () => { control.sync(); relay.settingsChanged(); changed(); });
+  function emergencyStop() {
+    try { control.emergencyStop(); }
+    catch { notice = '操控已急停，但设置保存失败，请检查磁盘空间。'; changed(); }
+  }
+  const banner = createControlBanner(emergencyStop);
+  const audit = createAudit(app.getPath('userData'));
+  const control = new DesktopControl({ settings,
+    permissions: () => ({ supported: process.platform === 'darwin',
+      accessibility: process.platform === 'darwin' && systemPreferences.isTrustedAccessibilityClient(false),
+      screen: process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('screen') === 'granted' }),
+    backend: async () => (await import('./helper-cua-mac.js')).macBackend,
+    active: value => { banner.show(value); changed(); },
+    shortcut: (enabled, stop) => {
+      if (testMode) return true;
+      if (enabled) return globalShortcut.register('Alt+Shift+Escape', () => {
+        try { stop(); } catch { notice = '操控已急停，但设置保存失败，请检查磁盘空间。'; changed(); }
+      });
+      globalShortcut.unregister('Alt+Shift+Escape'); return true;
+    },
+    stopped: () => {
+      try { audit({ reqId: '', tool: 'desktop_emergency_stop', args: {}, code: 'USER_STOPPED', durationMs: 0, returnedBytes: 0, truncated: false }); }
+      catch { notice = '急停已生效，审计日志保存失败'; changed(); }
+    }
+  });
   const auth = new DesktopAuth(origin, filename('desktop-token.enc'), safeStorage, {
     cookie: async () => (await store.cookies.get({ url: origin, name: 'wp_sid' }))[0]?.value,
     authorize: url => authorize(store, url),
@@ -117,9 +146,11 @@ function start() {
       notice = '';
     }
     relay.credentialsChanged(state, unionId);
+    control.sync();
     changed();
   }, () => settings.snapshot().deviceName);
-  const relay: DesktopRelay = new DesktopRelay({ origin, settings, auth, appVersion: app.getVersion(), status: (text, connection) => {
+  const relay: DesktopRelay = new DesktopRelay({ origin, settings, auth, appVersion: app.getVersion(),
+    run: createMainToolRunner(settings, { control, ...(testMode ? { confirm: async () => false } : {}) }), status: (text, connection) => {
     if (connection === 'revoked') authDetail = text;
     testLog(text); changed();
   } });
@@ -130,23 +161,32 @@ function start() {
       (relay.state === '尚未登录' || connection === 'revoked') ? authDetail : relay.state;
     return { ...config, connection, connectionLabel: connectionLabels[connection], detail, canRetry: relay.canRetry, canRevoke: !!auth.token(),
       notice, platform: process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux',
-      version: app.getVersion() };
+      version: app.getVersion(), permissions: control.permissions(), controlling: control.controlling };
   }
-  const access = settingsWindow('本机访问 · ' + brand.displayName, settings, view, logout);
+  const access = settingsWindow('本机访问 · ' + brand.displayName, settings, view, logout, {
+    setEnabled: value => control.setEnabled(value), emergencyStop,
+    openPermission: async kind => {
+      if (process.platform !== 'darwin') fail('UNSUPPORTED_PLATFORM');
+      await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?' +
+        (kind === 'accessibility' ? 'Privacy_Accessibility' : 'Privacy_ScreenCapture'));
+    }
+  });
   const tray = testMode ? undefined : createTray(brand, view, {
     show: () => open?.(), settings: access.open, retry: () => relay.wake(),
     pause: value => {
       try { settings.setPaused(value); }
       catch { notice = '暂停设置保存失败，请重试'; changed(); }
     },
-    logout, login: () => { void logout(false, true); }
+    emergencyStop, logout, login: () => { void logout(false, true); }
   });
   win.on('focus', () => relay.active());
   win.webContents.ipc.on('wp-online', event => {
     if (event.senderFrame === win.webContents.mainFrame) relay.wake();
   });
   powerMonitor.on('unlock-screen', () => relay.wake());
-  app.on('before-quit', () => relay.stop('app_quit'));
+  // Release native input synchronously before any other quit handlers run.
+  app.prependListener('before-quit', () => { control.dispose(); });
+  app.on('before-quit', () => { banner.destroy(); void relay.stop('app_quit'); });
   store.cookies.on('changed', (_event, cookie, cause, removed) => {
     void handleCookieChange(cookie, cause, removed).catch(() => { /* The next session check retries. */ });
   });

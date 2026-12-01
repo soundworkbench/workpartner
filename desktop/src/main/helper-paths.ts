@@ -8,7 +8,7 @@ import { checkWindowsAttributes, pinWindowsPath } from './helper-windows.js';
 export type CheckedPath = {
   path: string; name: string; stat: BigIntStats; sourceStat: BigIntStats; verify(opened?: BigIntStats): void;
 };
-export type RootGrant = { path: string; dev: string; ino: string };
+export type RootGrant = { path: string; dev: string; ino: string; access?: 'read' | 'readwrite' };
 function inspect(path: string) {
   const stat = lstatSync(path, { bigint: true });
   checkWindowsAttributes(path);
@@ -74,6 +74,14 @@ export class PathPolicy {
     this.sensitive(selected);
     if (selected === path.parse(selected).root) fail('PATH_NOT_ALLOWED');
     return selected;
+  }
+
+  validateMutation(input: string) {
+    const target = this.validateRoot(input);
+    // Moving/trashing an ancestor must not relocate protected application or
+    // system data just because its own basename is otherwise ordinary.
+    if (this.protectedDirs.some(dir => contains(target.toLowerCase(), dir.toLowerCase()))) fail('SENSITIVE_PATH_BLOCKED');
+    return target;
   }
 
   selectedDirectory(input: string) {

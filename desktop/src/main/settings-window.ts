@@ -1,14 +1,14 @@
 import { BrowserWindow, session } from 'electron';
 import { fileURLToPath } from 'node:url';
 import type { HelperSettings } from './helper-settings.js';
-import { settingsHandler, type SettingsView } from './settings-actions.js';
+import { settingsHandler, type ControlActions, type SettingsView } from './settings-actions.js';
 import { testMode } from './test-mode.js';
 
 const page = new URL('../settings/index.html', import.meta.url);
 const resources = new Set([page.href, ...['settings.css', 'settings.js'].map(name => new URL(name, page).href)]);
 
 export function settingsWindow(title: string, settings: HelperSettings, view: () => SettingsView,
-  logout: (all: boolean) => Promise<void>) {
+  logout: (all: boolean) => Promise<void>, control?: ControlActions) {
   let window: BrowserWindow | undefined;
   function open() {
     if (window) {
@@ -29,7 +29,7 @@ export function settingsWindow(title: string, settings: HelperSettings, view: ()
     wc.setWindowOpenHandler(() => ({ action: 'deny' }));
     wc.on('will-frame-navigate', event => event.preventDefault());
     wc.on('will-redirect', event => event.preventDefault());
-    wc.ipc.handle('local-access', settingsHandler(wc, page.href, settings, view, logout));
+    wc.ipc.handle('local-access', settingsHandler(wc, page.href, settings, view, logout, control));
     win.once('closed', () => { window = undefined; });
     win.once('ready-to-show', () => { if (!testMode && !win.isDestroyed()) win.show(); });
     void win.loadFile(fileURLToPath(page)).catch(() => { if (!win.isDestroyed()) win.close(); });

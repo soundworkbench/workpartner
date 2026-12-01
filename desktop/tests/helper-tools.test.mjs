@@ -48,7 +48,8 @@ test('identity and private settings survive restart and directory changes', asyn
   config.setPaused(true);
   const next = settings();
   assert.equal(next.deviceId, config.deviceId);
-  assert.deepEqual(next.snapshot(), { deviceName: '桌面' + 'a'.repeat(126), allowedRoots: [root], paused: true, preferred: true });
+  assert.deepEqual(next.snapshot(), { deviceName: '桌面' + 'a'.repeat(126), allowedRoots: [root], paused: true, preferred: true,
+    grants: next.grants(), writableRoots: [], desktopControlEnabled: false });
   next.setDeviceName(' \n ');
   assert.equal(next.snapshot().deviceName, 'WorkPartner Desktop');
   next.removeDirectory(root);
@@ -483,4 +484,17 @@ test('macOS rejects an unavailable or mismatched volume alias before child I/O',
       assert.equal(enumerate.mock.callCount(), 0);
     } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
   }
+});
+
+test('mutation/control audit hashes paths and omits content, reasons and images with explicit decisions', t => {
+  const { store } = fixture(t), audit = createAudit(store);
+  const secret = randomUUID(), args = { path: secret, source_path: secret, destination_path: secret, content: secret, reason: secret, image_base64: secret };
+  for (const [tool, code] of [['desktop_write_file', undefined], ['desktop_move_file', 'USER_REJECTED'], ['desktop_trash_file', 'USER_STOPPED'], ['desktop_capture_screen', undefined]]) {
+    audit({ reqId: 'req_' + randomUUID(), tool, args, code, durationMs: 5, returnedBytes: 0, truncated: false });
+  }
+  const logs = path.join(store, 'logs'), text = fs.readFileSync(path.join(logs, fs.readdirSync(logs)[0]), 'utf8');
+  assert.ok(!text.includes(secret));
+  const rows = text.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map(row => row.decision), ['allowed', 'rejected', 'stopped', 'allowed']);
+  assert.match(rows[0].paths.path, /^sha256:[a-f0-9]{16}$/);
 });

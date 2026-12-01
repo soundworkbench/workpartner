@@ -1,4 +1,11 @@
 const messages = {
+  WRITE_ACCESS_DISABLED: '该目录未开启读写权限。',
+  DESKTOP_CONTROL_DISABLED: '本机桌面操控尚未开启。',
+  PERMISSION_REQUIRED: '请先授予辅助功能与屏幕录制权限。',
+  USER_REJECTED: '用户拒绝了本次操作。',
+  USER_STOPPED: '用户已停止本次操作。',
+  FILE_EXISTS: '目标已存在，请选择其他路径或明确允许覆盖。',
+  UNSUPPORTED_PLATFORM: '当前平台暂不支持桌面操控。',
   NO_ALLOWED_ROOTS: '尚未配置授权目录，请在桌面端添加文件夹。',
   PATH_NOT_ALLOWED: '目标路径不在已授权的目录内。',
   SENSITIVE_PATH_BLOCKED: '目标命中敏感文件或系统目录保护规则。',
@@ -28,6 +35,7 @@ export function errorCode(e: unknown): ErrorCode {
   switch ((e as NodeJS.ErrnoException)?.code) {
     case 'EMFILE': case 'ENFILE': return 'LIMIT_EXCEEDED';
     case 'ENOTDIR': return 'NOT_A_DIRECTORY';
+    case 'EEXIST': return 'FILE_EXISTS';
     case 'ENOENT': return 'PATH_NOT_FOUND';
     case 'EPERM': case 'EACCES': case 'ELOOP': return 'PATH_NOT_ALLOWED';
     default: return 'INTERNAL_ERROR';

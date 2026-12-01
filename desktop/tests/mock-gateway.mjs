@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 
 export async function mockGateway(t) {
-  const http = createServer(), wss = new WebSocketServer({ noServer: true, maxPayload: 1048576 });
+  const http = createServer(), wss = new WebSocketServer({ noServer: true, maxPayload: 4194304 });
   const devices = new Map(), pending = new Map(), attempts = [], replies = [];
   const token = 'wpd.' + randomUUID();
   const mock = { devices, attempts, replies, token, reject: 0, ack: {}, beforeAck: undefined };
@@ -50,14 +50,14 @@ export async function mockGateway(t) {
           mock.beforeAck?.(device);
           ws.send(JSON.stringify({
             type: 'hello_ack', protocolVersion: 1, minProtocolVersion: 1, maxProtocolVersion: 1,
-            serverTime: Date.now(), heartbeatSec: 25, heartbeatTimeoutSec: 60, maxFrameBytes: 1048576, maxConcurrency: 4, ...mock.ack
+            serverTime: Date.now(), heartbeatSec: 25, heartbeatTimeoutSec: 60, maxFrameBytes: 4194304, maxConcurrency: 4, ...mock.ack
           }));
         } else if (msg.type === 'state_update') {
           if (msg.active === true) {
             device.active = Date.now();
             device.activeUpdates++;
           }
-          for (const k of ['allowedRoots', 'deviceName', 'preferred']) if (k in msg) device[k] = msg[k];
+          for (const k of ['allowedRoots', 'writableRoots', 'capabilities', 'deviceName', 'preferred']) if (k in msg) device[k] = msg[k];
         } else if (msg.type === 'rpc_res') {
           device.active = Date.now();
           replies.push(msg.reqId);
