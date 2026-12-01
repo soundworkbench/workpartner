@@ -131,6 +131,7 @@ export function createAionui(o) {
   const updating = new Set();     // slug -> 进行中的任务在替换或重启已有容器（页面显示“正在更新”）
   const forcePending = new Map(); // slug -> 判定强制重建的时间：任务已满还没起任务；有空位时直接重建、不再重查；超过 newRoundGapMs 作废，回到正常判断
   const wakingSlugs = new Set();
+  const lightWaking = new Map();
   const localSleepActivity = new Map();
   const activity = o.sleepActivity || { lastWebAt: slug => {
     if (!localSleepActivity.has(slug)) localSleepActivity.set(slug, now());
@@ -458,25 +459,28 @@ export function createAionui(o) {
     });
   }
 
-  // 返回 {status, cookie}；网络错误或超时抛出。
+  // 返回 {status, cookie, waking}；网络错误或超时抛出。
   async function login(up, pass) {
     const r = await call(up.address, "POST", "/login", { username: "admin", password: pass });
     const cookie = (r.headers["set-cookie"] || []).map((c) => c.split(";")[0]).filter((c) => c.includes("=")).join("; ");
-    return { status: r.status, cookie: r.status === 200 && cookie ? cookie : null };
+    return { status: r.status, cookie: r.status === 200 && cookie ? cookie : null,
+      waking: r.status === 503 && String(r.headers["x-wp-waking"] || "") === "1" };
   }
 
   /** 本人的 AionUi 会话；force 时重新登录。只有 /login 明确返回 401/403（口令错了，如被人在容器里重置过）
    *  才作废口令文件，下一次 upstream 在后台重置口令；网络错误、超时、5xx、429、无 cookie 都只返回 null
    *  （页面显示“正在准备”并自动刷新），口令和容器不动，下次请求重试。 */
   async function session(slug, up, force = false) {
-    if (!force && sessions.has(slug)) return sessions.get(slug);
+    if (!force && sessions.has(slug)) { lightWaking.delete(slug); return sessions.get(slug); }
     sessions.delete(slug);
     let pass;
     try { pass = fs.readFileSync(passFile(slug), "utf8").trim(); } catch { return null; }
     let r;
     try { r = await login(up, pass); } catch (e) { log(`新版工作伙伴登录出错 ${slug}：${e.message}`); return null; }
+    if (r.waking) lightWaking.set(slug, now() + 30000);
     if (r.status === 401 || r.status === 403) { fs.rmSync(passFile(slug), { force: true }); return null; }
     if (!r.cookie) return null;
+    lightWaking.delete(slug);
     sessions.set(slug, r.cookie);
     return r.cookie;
   }
@@ -568,7 +572,7 @@ export function createAionui(o) {
   }
   const close = () => { clearInterval(keepRunningTimer); clearInterval(reconcileTimer); clearInterval(sleepIdleTimer); };
 
-  return { upstream, waking: (slug) => wakingSlugs.has(slug), updating: (slug) => updating.has(slug), session, forget, keepRunning, startKeepRunning, reconcileImages, startReconcileImages, sleepIdle, startSleepIdle, close, pending: (slug) => jobs.get(slug) };
+  return { upstream, waking: (slug) => wakingSlugs.has(slug) || (lightWaking.get(slug) ?? 0) > now(), updating: (slug) => updating.has(slug), session, forget, keepRunning, startKeepRunning, reconcileImages, startReconcileImages, sleepIdle, startSleepIdle, close, pending: (slug) => jobs.get(slug) };
 }
 /** Agent commands Orca can launch inside a managed runtime. */
 export const ORCA_AGENT_COMMANDS = Object.freeze([

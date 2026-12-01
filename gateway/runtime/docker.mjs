@@ -132,10 +132,10 @@ export function createDockerRuntime(o = {}) {
 
   async function inspect(slug) {
     const info = await inspectJson(`/containers/${names(slug).container}/json`);
-    if (!info) return { exists: false, running: false, image: null, imageId: null, address: null, sleeping: false };
+    if (!info) return { exists: false, running: false, image: null, imageId: null, address: null };
     const host = info.NetworkSettings?.Networks?.[names(slug).network]?.IPAddress;
     return { exists: true, running: !!info.State?.Running, image: info.Config?.Image, imageId: info.Image,
-      env: info.Config?.Env || [], name: names(slug).container, address: host ? { host, port } : null, sleeping: false };
+      env: info.Config?.Env || [], name: names(slug).container, address: host ? { host, port } : null };
   }
 
   async function execNamed(container, cmd, { stdin, detached = false, env, user, timeout = 30000, createTimeout = 10000, maxOutputBytes, strictOutput = false } = {}) {

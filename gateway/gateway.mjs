@@ -43,7 +43,8 @@ if (migration.kind === 'docker' && Object.keys(organization.runtime.k8s?.userIma
   console.warn('runtime.k8s.userImages is only supported on Kubernetes; ignoring it for Docker');
 }
 const runtime = migration.guardRuntime(createRuntime(organization), users);
-const sleepActivity = createSleepActivity({ stateDir: organization.runtime.stateDirectory });
+const sleepActivity = organization.features.sleep?.enabled === true
+  ? createSleepActivity({ stateDir: organization.runtime.stateDirectory }) : null;
 const orca = createOrcaGateway({
   organization, runtime, userFor: req => userFor(req), uid: organization.runtime.uid,
   log: message => console.warn(`[orca] ${message}`),
@@ -207,6 +208,7 @@ async function resolve(req) {
     if (!up) return { user, backend: "aionui", updating: aionui.updating(user.slug), waking: aionui.waking(user.slug) };
     const cookie = await aionui.session(user.slug, up);
     return { user, up, cookie, backend: "aionui", port: up.address.port, headers: aionuiHeaders, responseHeaders: aionuiResponseHeaders,
+      waking: !cookie && aionui.waking(user.slug),
       etag: (req) => aionuiEtag(up.imageId, req),
       relogin: () => aionui.session(user.slug, up, true), lost: () => aionui.forget(user.slug) };
   }
@@ -355,7 +357,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (await desktopAuth(req, res, url)) return;
     const user = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
-    if (user) sleepActivity.touch(user.slug);
+    if (user) sleepActivity?.touch(user.slug);
     const loginCallback = (url.pathname === '/_wp/callback' || url.pathname === organization.identity.callbackPath)
       && !String(url.searchParams.get('state') || '').startsWith('feishu-');
     const local = ['/_wp/login', '/_wp/logout', '/_wp/pilot'].includes(url.pathname)
@@ -479,7 +481,7 @@ server.on("upgrade", async (req, socket, head) => {
     if (migration.forward(req, socket, userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users())), head)) return;
     if (legacy?.upgrade?.(req, socket, head)) return;
     const wsUser = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
-    if (wsUser) sleepActivity.touch(wsUser.slug);
+    if (wsUser) sleepActivity?.touch(wsUser.slug);
     const r = await resolve(req);
     if (!r.cookie) return socket.destroy();
     const up = net.connect(r.up.address.port, r.up.address.host, () => {
@@ -503,7 +505,7 @@ if (desktopRelay) {
     stopping = true;
     desktopRelay.close();
     aionui.close();
-    sleepActivity.close();
+    sleepActivity?.close();
     server.close();
     void services.close().catch(() => {});
     setTimeout(() => process.exit(0), 1500).unref();

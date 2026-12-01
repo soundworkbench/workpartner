@@ -6,7 +6,7 @@ import path from 'node:path';
  * Unknown users are initialized at process start (or first observation), so a
  * newly enabled policy never treats an existing user as idle for a full week.
  */
-export function createSleepActivity({ stateDir, now = Date.now, writeIntervalMs = 60000, fsImpl = fs } = {}) {
+export function createSleepActivity({ stateDir, now = Date.now, writeIntervalMs = 60000, fsImpl = fs, log = console.warn } = {}) {
   if (typeof stateDir !== 'string' || !stateDir) throw new Error('stateDir is required');
   const file = path.join(stateDir, 'sleep-activity.json');
   const values = new Map();
@@ -31,14 +31,16 @@ export function createSleepActivity({ stateDir, now = Date.now, writeIntervalMs 
   };
   const write = () => {
     const data = Object.fromEntries(values);
-    fsImpl.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const temporary = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
     try {
+      fsImpl.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       fsImpl.writeFileSync(temporary, JSON.stringify(data), { mode: 0o600 });
       try { fsImpl.chmodSync(temporary, 0o600); } catch { /* best effort on unusual filesystems */ }
       fsImpl.renameSync(temporary, file);
       try { fsImpl.chmodSync(file, 0o600); } catch { /* best effort */ }
       lastWrite = now();
+    } catch (error) {
+      try { log(`写入休眠活动记录失败：${error.message}`); } catch { /* logging must not break requests */ }
     } finally { try { fsImpl.rmSync(temporary, { force: true }); } catch { /* ignored */ } }
   };
   const schedule = () => {

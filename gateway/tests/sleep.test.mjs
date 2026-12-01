@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createSleepActivity } from '../sleep-activity.mjs';
@@ -26,6 +27,27 @@ test('sleep activity persists atomically, reloads and initializes unknown users 
   const second = createSleepActivity({ stateDir, now: () => clock });
   assert.equal(second.lastWebAt('existing'), 1000);
   assert.equal(second.lastWebAt('new-user'), 2000);
+});
+
+test('light sleep login marks the workspace as waking', async () => {
+  const secretDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-aionui-pass-'));
+  fs.writeFileSync(path.join(secretDir, 'aionui-alice.pass'), 'pass');
+  const server = http.createServer((req, res) => {
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/login');
+    res.writeHead(503, { 'x-wp-waking': '1' });
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const aionui = createAionui({ runtime: {}, secretDir, now: () => 1000, log() {} });
+  try {
+    const address = { host: '127.0.0.1', port: server.address().port };
+    assert.equal(await aionui.session('alice', { address }), null);
+    assert.equal(aionui.waking('alice'), true);
+  } finally {
+    aionui.close();
+    await new Promise(resolve => server.close(resolve));
+  }
 });
 
 test('deep sleep probe sleeps an idle no-bridge workspace and keep-running skips its annotation', async () => {

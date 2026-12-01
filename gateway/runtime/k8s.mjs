@@ -332,14 +332,13 @@ export function createK8sRuntime(o = {}) {
     if (cached && cached.expires > Date.now()) return copy(cached.value);
     const generation = generations.get(slug), c = await client();
     const sts = await c.get(`${apps}/${n.container}`);
-    let value = { exists: false, running: false, image: null, imageId: null, address: null, replicas: null, sleeping: false, annotations: {} };
+    let value = { exists: false, running: false, image: null, imageId: null, address: null, replicas: null, annotations: {} };
     if (sts) {
       const pod = await c.get(`${core}/pods/${n.pod}`), container = sts.spec.template.spec.containers.find(c => c.name === 'workspace');
       value = { exists: true, running: running(pod), image: container?.image, imageId: sts.metadata.annotations?.['workpartner/image-id'] ?? null,
         env: (container?.env ?? []).map(e => `${e.name}=${e.value ?? ''}`), name: n.container,
         address: running(pod) ? { host: pod.status.podIP, port } : null,
         replicas: sts.spec.replicas ?? null, paused: Object.hasOwn(sts.metadata.annotations ?? {}, 'workpartner/paused'),
-        sleeping: Object.hasOwn(sts.metadata.annotations ?? {}, 'workpartner/sleeping'),
         annotations: sts.metadata.annotations ?? {} };
     }
     if (generation === generations.get(slug)) caches.set(slug, { value: copy(value), expires: Date.now() + cacheMs });
