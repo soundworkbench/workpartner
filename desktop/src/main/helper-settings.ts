@@ -20,8 +20,8 @@ function atomic(file: string, value: string) {
 function cleanName(name: string) {
   return name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, 128).replace(/[\uD800-\uDBFF]$/, '') || 'WorkPartner Desktop';
 }
-type Config = { deviceName: string; allowedRoots: string[]; preferred: boolean; paused: boolean };
-type AccountSettings = { grants: RootGrant[]; preferred: boolean };
+type Config = { deviceName: string; allowedRoots: string[]; writableRoots: string[]; grants: RootGrant[]; preferred: boolean; paused: boolean; desktopControlEnabled: boolean };
+export type AccountSettings = { grants: RootGrant[]; preferred: boolean; desktopControlEnabled: boolean };
 type StoredSettings = { deviceName: string; paused: boolean; accounts: Record<string, AccountSettings> };
 export class HelperSettings {
   readonly deviceId: string;
@@ -53,27 +53,32 @@ export class HelperSettings {
             try {
               if (policy.validateRoot(grant.path) === grant.path && typeof grant.dev === 'string' &&
                   /^\d+$/.test(grant.dev) && typeof grant.ino === 'string' && /^[1-9]\d*$/.test(grant.ino) &&
-                  !grants.some(g => g.path === grant.path)) grants.push({ path: grant.path, dev: grant.dev, ino: grant.ino });
+                  !grants.some(g => g.path === grant.path)) grants.push({ path: grant.path, dev: grant.dev, ino: grant.ino, access: grant.access === 'readwrite' ? 'readwrite' : 'read' });
             } catch { /* Ignore malformed grants. */ }
           }
-          this.config.accounts[key] = { grants, preferred: 'preferred' in profile && profile.preferred === true };
+          this.config.accounts[key] = { grants, preferred: 'preferred' in profile && profile.preferred === true,
+            desktopControlEnabled: 'desktopControlEnabled' in profile && profile.desktopControlEnabled === true };
         }
       } catch { /* Fail closed on malformed configuration. */ }
     } else atomic(this.file, JSON.stringify(this.config));
   }
   bindAccount(unionId?: string) {
     const key = unionId ? hash(unionId) : undefined;
-    if (key !== this.account) this.accountEpoch++;
+    if (key !== this.account) {
+      this.accountEpoch++;
+      // Logging out / switching accounts never silently re-arms desktop input.
+      for (const profile of Object.values(this.config.accounts)) profile.desktopControlEnabled = false;
+    }
     this.account = key;
   }
   private profile(): AccountSettings {
-    return (this.account && this.config.accounts[this.account]) || { grants: [], preferred: false };
+    return (this.account && this.config.accounts[this.account]) || { grants: [], preferred: false, desktopControlEnabled: false };
   }
   grants() { return this.profile().grants.map(grant => ({ ...grant })); }
   snapshot(): Config {
     const { deviceName, paused } = this.config;
-    const { grants, preferred } = this.profile();
-    return { deviceName, paused, preferred, allowedRoots: grants.map(g => g.path) };
+    const { grants, preferred, desktopControlEnabled } = this.profile();
+    return { deviceName, paused, preferred, desktopControlEnabled, grants: this.grants(), allowedRoots: grants.map(g => g.path), writableRoots: this.writableRoots() };
   }
   private saveProfile(change: Partial<AccountSettings>) {
     if (!this.account) fail('PATH_NOT_ALLOWED');
@@ -94,7 +99,21 @@ export class HelperSettings {
     const roots = this.profile().grants;
     if (roots.some(g => g.path === dir.path)) return;
     if (roots.length >= 32) fail('INVALID_PARAMS');
-    this.saveProfile({ grants: [...roots, dir] });
+    this.saveProfile({ grants: [...roots, { ...dir, access: 'read' }] });
+  }
+  get epoch() { return this.accountEpoch; }
+  writableRoots() { return this.profile().grants.filter(g => g.access === 'readwrite').map(g => g.path); }
+  setDirectoryAccess(dir: string, access: 'read' | 'readwrite') {
+    if (!['read', 'readwrite'].includes(access) || !this.profile().grants.some(g => g.path === dir)) fail('INVALID_PARAMS');
+    this.saveProfile({ grants: this.profile().grants.map(g => g.path === dir ? { ...g, access } : g) });
+  }
+  setDesktopControlEnabled(enabled: boolean) {
+    if (typeof enabled !== 'boolean') fail('INVALID_PARAMS');
+    try { this.saveProfile({ desktopControlEnabled: enabled }); }
+    catch (error) {
+      if (!enabled && this.account) { this.config.accounts[this.account] = { ...this.profile(), desktopControlEnabled: false }; this.changed(); }
+      throw error;
+    }
   }
   removeDirectory(dir: string) { this.saveProfile({ grants: this.profile().grants.filter(g => g.path !== dir) }); }
   setDeviceName(name: string) { if (typeof name !== 'string') fail('INVALID_PARAMS'); this.save({ deviceName: cleanName(name) }); }

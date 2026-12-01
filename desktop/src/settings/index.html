@@ -25,8 +25,8 @@
     </section>
     <section class="card">
       <div class="section-head split">
-        <div><div class="row"><h2>授权目录（白名单）</h2><span class="badge">只读</span><span id="count" class="badge">0 / 32</span></div>
-        <p>网页对话里的 AI 只能浏览、搜索和读取已授权文件夹中的文件。</p></div>
+        <div><div class="row"><h2>授权目录（白名单）</h2><span class="badge">默认为空</span><span class="badge violet">写删需二次确认</span><span id="count" class="badge">0 / 32</span></div>
+        <p>逐个目录设置访问权限。新添加的目录默认仅只读。</p></div>
         <button id="add" class="primary">添加目录</button>
       </div>
       <div id="empty" class="empty" hidden>
@@ -36,6 +36,21 @@
         <button id="addFirst" class="primary">添加第一个目录</button>
       </div>
       <ul id="roots" aria-label="已授权的目录"></ul>
+      <p class="guardrail">不允许永久删除（仅支持移入回收站），每次写入、覆盖、移动或移入回收站均需弹出系统确认框由本人同意。</p>
+    </section>
+    <section class="card" aria-labelledby="controlTitle">
+      <div class="section-head split">
+        <div><div class="row"><h2 id="controlTitle">本机桌面操控</h2><span id="controlStatus" class="badge" role="status">已关闭（默认）</span></div>
+        <p id="controlHint">允许 AI 看屏、识别窗口并操作键盘和鼠标。开启后可随时急停。</p></div>
+        <input id="desktopControl" type="checkbox" role="switch" aria-labelledby="controlTitle" aria-describedby="controlHint">
+      </div>
+      <div id="macPermissions" class="permissions" hidden>
+        <div class="permission"><strong>辅助功能权限</strong><span id="accessibilityStatus" class="badge">待授权</span><button id="accessibilityGrant">去授权</button></div>
+        <div class="permission"><strong>屏幕录制权限</strong><span id="screenStatus" class="badge">待授权</span><button id="screenGrant">去授权</button></div>
+        <div class="row"><button id="refreshPermissions">刷新状态</button><p>授权后请刷新；若系统提示，请重新启动客户端。</p></div>
+      </div>
+      <p id="unsupportedControl" class="padded" hidden>Windows 桌面操控即将支持，当前授权文件夹读写删已可用。</p>
+      <div class="stop-hint split"><p><strong>随时急停：<kbd>Option + Shift + Esc</kbd></strong><br>立即中断操控并关闭总开关，重新开启需由本人操作。</p><button id="emergencyStop" class="stop-button" hidden>一键急停</button></div>
     </section>
     <section class="card padded split">
       <div><label for="preferred"><strong>设为首选设备</strong></label>
@@ -43,7 +58,7 @@
       <input id="preferred" type="checkbox" role="switch" aria-describedby="preferenceHint">
     </section>
     <details class="card protection" open>
-      <summary>哪些文件永远不会被读取</summary>
+      <summary>哪些文件永远不会被访问</summary>
       <div class="rules">
         <p><strong>环境变量与密钥</strong><br>任一路径段以 <code>.env</code> 开头的都拦截。也会拦截 <code>*.pem</code>、<code>*.key</code> 等密钥文件。</p>
         <p><strong>账号凭据与配置</strong><br><code>.ssh</code>、<code>.aws</code>、<code>.gnupg</code>、<code>.kube</code>、<code>.npmrc</code> 等敏感路径。</p>

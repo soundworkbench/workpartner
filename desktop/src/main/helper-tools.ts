@@ -248,3 +248,6 @@ export function executeTool(name: string, args: Args, roots: RootGrant[], userDa
   if (name === 'desktop_read_file') return readFile(policy, args, check);
   return search(policy, args, check, progress, scanCount);
 }
+
+// Mutations must use the main-process confirmation route, never the read worker.
+export const mutationTools = ['desktop_write_file', 'desktop_move_file', 'desktop_trash_file'];

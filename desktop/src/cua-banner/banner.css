@@ -1,0 +1,4 @@
+:root { color-scheme: light dark; font: 13px system-ui, sans-serif; }
+body { margin: 0; height: 50px; display: flex; align-items: center; justify-content: center; gap: 14px; background: #fff4df; color: #653000; border: 1px solid #e59a25; }
+span { color: #df6400; } button { border: 0; border-radius: 6px; background: #b42318; color: white; padding: 8px 12px; font: inherit; cursor: pointer; }
+button:focus-visible { outline: 2px solid #111; outline-offset: 2px; }

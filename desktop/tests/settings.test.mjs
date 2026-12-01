@@ -62,8 +62,8 @@ test('sandbox preload exposes named actions in the main frame and forwards neith
   run(false);
   assert.equal(api, undefined);
   run(true);
-  assert.deepEqual(Object.keys(api).sort(), ['addDirectory', 'logout', 'logoutAll', 'onChanged', 'read',
-    'removeDirectory', 'setDeviceName', 'setPaused', 'setPreferred']);
+  assert.deepEqual(Object.keys(api).sort(), ['addDirectory', 'emergencyStop', 'logout', 'logoutAll', 'onChanged', 'openPermission', 'read',
+    'removeDirectory', 'setDesktopControlEnabled', 'setDeviceName', 'setDirectoryAccess', 'setPaused', 'setPreferred']);
   await api.addDirectory('unselected');
   assert.deepEqual(messages, [['local-access', 'addDirectory']]);
   let received;
@@ -97,4 +97,28 @@ test('both logout entry points share one confirmation, cancellation preserves th
   token = undefined;
   await logout(true);
   assert.equal(prompts, 3);
+});
+
+test('new directory and control IPC actions strictly validate origin, membership and arguments', async () => {
+  const owner = { mainFrame: { url: page }, getURL: () => page, isDestroyed: () => false };
+  const event = { sender: owner, senderFrame: owner.mainFrame }, calls = [];
+  const settings = { snapshot: () => ({ allowedRoots: ['shared'] }), setDirectoryAccess: (...args) => calls.push(['access', ...args]) };
+  const control = { setEnabled: value => calls.push(['enabled', value]), emergencyStop: () => calls.push(['stop']),
+    openPermission: async kind => { calls.push(['permission', kind]); } };
+  const handle = settingsHandler(owner, page, settings, () => 'state', async () => {}, control);
+  for (const args of [['setDirectoryAccess', 'other', 'readwrite'], ['setDirectoryAccess', 'shared', 'write'],
+    ['setDirectoryAccess', 'shared', 'read', 'extra'], ['setDesktopControlEnabled', 1], ['setDesktopControlEnabled', true, false],
+    ['openPermission', 'https://example.invalid'], ['openPermission', 'screen', 'extra'], ['emergencyStop', true]]) {
+    assert.throws(() => handle(event, ...args), /参数/);
+  }
+  for (const action of ['setDirectoryAccess', 'setDesktopControlEnabled', 'openPermission', 'emergencyStop']) {
+    assert.throws(() => handle({ ...event, senderFrame: { url: page } }, action), /来源/);
+  }
+  assert.deepEqual(calls, []);
+  handle(event, 'setDirectoryAccess', 'shared', 'readwrite');
+  handle(event, 'setDesktopControlEnabled', true);
+  await handle(event, 'openPermission', 'accessibility');
+  await handle(event, 'openPermission', 'screen');
+  handle(event, 'emergencyStop');
+  assert.deepEqual(calls, [['access', 'shared', 'readwrite'], ['enabled', true], ['permission', 'accessibility'], ['permission', 'screen'], ['stop']]);
 });
