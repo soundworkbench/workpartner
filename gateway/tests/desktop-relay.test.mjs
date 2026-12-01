@@ -651,6 +651,28 @@ test('Windows write roots match case-insensitively and preserve directory bounda
   }
 });
 
+test('Windows sensitive aliases are blocked for writes, both move endpoints and trash without forwarding', async t => {
+  const roots = ['C:\\Users\\demo'];
+  const f = await fixture(t), c = await connect(f.wsUrl, { hello: {
+    platform: 'win32', capabilities: ['fs.write'], allowedRoots: roots, writableRoots: roots,
+  } });
+  const forwarded = [];
+  c.ws.on('message', bytes => forwarded.push(JSON.parse(bytes)));
+  for (const alias of ['.npmrc.', '.npmrc ', 'secret.key.', 'secret.key ', 'secret.pem ', '.ssh.', '.ssh./id_rsa',
+    '.npmrc:stream', '.npmrc::$DATA', '.npmrc. :stream']) {
+    for (const target of [`C:\\Users\\demo\\${alias.replaceAll('/', '\\')}`, `c:/USERS/DEMO/${alias.toUpperCase()}`]) {
+      for (const [name, args] of [
+        ['desktop_write_file', { path: target, content: 'hello' }],
+        ['desktop_move_file', { source_path: target, destination_path: 'C:/Users/demo/safe.txt' }],
+        ['desktop_move_file', { source_path: 'C:/Users/demo/safe.txt', destination_path: target }],
+        ['desktop_trash_file', { path: target }],
+      ]) code(await f.call(args, person, name), 'SENSITIVE_PATH_BLOCKED');
+    }
+  }
+  const pong = once(c.ws, 'pong'); c.ws.ping(); await pong;
+  assert.deepEqual(forwarded, []);
+});
+
 test('all seven new tools traverse MCP with correct deadlines, unchanged arguments and sanitized audit', async t => {
   const f = await fixture(t), c = await connect(f.wsUrl, { hello: stage3 });
   const privateText = 'KEYBOARD-CONTENT-NEVER-LOG';

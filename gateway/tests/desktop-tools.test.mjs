@@ -117,3 +117,25 @@ test('lexical path checks preserve sensitive and boundary protections on POSIX a
     ['win32', ['C:\\Docs'], 'C:\\Docs\\.env', 'SENSITIVE_PATH_BLOCKED'],
   ]) assert.equal(precheck(target, roots, platform), expected);
 });
+
+test('Windows sensitive path checks strip trailing dots, spaces and NTFS streams from every segment', () => {
+  const aliases = ['.npmrc.', '.npmrc ', 'secret.key.', 'secret.key ', 'secret.pem ', '.ssh.', '.ssh./id_rsa',
+    '.npmrc:stream', '.npmrc::$DATA', '.npmrc. :stream', '.ssh. :stream/id_rsa', '.ssh./../visible',
+    '.docker. /config.json. :stream', '.config. /google-chrome. /Default/Cookies',
+    '.mozilla. /firefox. /profile', 'AppData. /Local. /Google. /Chrome. /User Data. /Default/Cookies',
+    'AppData. /Roaming. /Mozilla. /Firefox. /profile'];
+  for (const alias of aliases) {
+    for (const target of [`C:\\Users\\demo\\${alias.replaceAll('/', '\\')}`, `c:/USERS/DEMO/${alias.toUpperCase()}`]) {
+      assert.equal(precheck(target, ['C:\\Users\\demo'], 'win32'), 'SENSITIVE_PATH_BLOCKED', target);
+    }
+  }
+  for (const target of ['C:/Windows. /System32', 'C:/Program Files./app', 'C:/Program Files (x86) :stream/app', 'C:/ProgramData::$DATA/app']) {
+    assert.equal(precheck(target, ['C:/'], 'win32'), 'SENSITIVE_PATH_BLOCKED', target);
+  }
+  for (const target of ['C:/Users/demo/notes.txt', 'c:/USERS/DEMO/notes.txt:stream', 'C:/Users/demo/.npmrc.backup']) {
+    assert.equal(precheck(target, ['C:\\Users\\demo'], 'win32'), null, target);
+  }
+  for (const alias of ['.npmrc.', '.npmrc ', 'secret.key.', 'secret.pem ', '.ssh.', '.npmrc:stream']) {
+    assert.equal(precheck(`/documents/${alias}`, ['/documents'], 'linux'), null, alias);
+  }
+});

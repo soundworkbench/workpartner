@@ -79,8 +79,13 @@ export function precheck(target, roots, platform) {
   if (target === undefined) return null;
   const win = platform === 'win32', paths = win ? path.win32 : path.posix;
   if (target.includes('\0') || (win ? !/^[a-z]:[\\/]/i.test(target) : !paths.isAbsolute(target))) return 'PATH_NOT_ALLOWED';
-  const normalized = paths.normalize(target), slash = normalized.replaceAll('\\', '/').toLowerCase();
-  const segments = target.replaceAll('\\', '/').toLowerCase().split('/');
+  const normalized = paths.normalize(target);
+  // Windows aliases must match the same sensitive rules as their base names.
+  // Keep the drive colon, but strip ADS suffixes before trailing dots/spaces.
+  const sensitiveSegments = value => value.replaceAll('\\', '/').toLowerCase().split('/').map((part, index) =>
+    win && !(index === 0 && /^[a-z]:$/.test(part)) ? part.split(':', 1)[0].replace(/[. ]+$/, '') : part);
+  const slash = sensitiveSegments(normalized).join('/');
+  const segments = sensitiveSegments(target);
   if (segments.some(part => part.startsWith('.env') || ['.ssh', '.aws', '.gnupg', '.kube', '.git-credentials', '.npmrc', '.pypirc', '.netrc'].includes(part)
       || /\.(pem|key|p12|pfx|jks|kdbx)$/.test(part))
     || /(?:^|\/)\.docker\/config\.json(?:\/|$)/.test(slash)
