@@ -83,7 +83,7 @@ test('manual workflow restricts secrets, runners, upload paths and unconditional
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   const inputs = workflow.on.workflow_dispatch.inputs;
   assert.deepEqual(inputs.target.options, ['mac', 'win', 'both']);
-  assert.equal(inputs.target.default, 'mac');
+  assert.equal(inputs.target.default, 'both');
   assert.deepEqual(inputs.brand_profile.options, ['default', 'stage', 'prod']);
   assert.equal(inputs.brand_profile.default, 'default');
   assert.equal(inputs.encrypt_artifact.type, 'boolean');

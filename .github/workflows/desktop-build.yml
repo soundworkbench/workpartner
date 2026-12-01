@@ -5,7 +5,7 @@ on:
       target:
         description: Build target platform
         type: choice
-        default: mac
+        default: both
         options: [mac, win, both]
       brand_profile:
         description: Brand profile (default uses open-source defaults; stage/prod require brand secrets)

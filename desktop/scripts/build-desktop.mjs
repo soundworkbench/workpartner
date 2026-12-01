@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { childEnvironment, privateDirectory, quietRun } from './apply-brand-repo.mjs';
+import { childEnvironment, privateDirectory, quietRun, removeTree } from './apply-brand-repo.mjs';
 import { transformArtifact } from './artifact-crypto.mjs';
 
 export function requiresEncryption(profile, requested) {
@@ -44,7 +44,7 @@ export async function buildInstaller(workspace, target) {
     cwd: desktop, shell: process.platform === 'win32',
     env: { ...childEnvironment(), CSC_IDENTITY_AUTO_DISCOVERY: 'false', WP_DESKTOP_OUTPUT: 'release' },
   });
-  await rm(release, { recursive: true, force: true });
+  await removeTree(release);
   try {
     npmRun(['run', 'package', '--', ...(target === 'mac' ? ['--mac', 'dir', '--arm64'] : ['--win', 'nsis', '--x64']), '--publish', 'never']);
   } catch { throw new Error('PACKAGE_FAILED'); }
@@ -63,7 +63,7 @@ export async function buildInstaller(workspace, target) {
     try {
       quietRun('hdiutil', ['convert', intermediate, '-format', 'UDZO', '-o', join(release, `${name}-${version}-arm64.dmg`)]);
     } catch (error) { throw new Error(`DMG_CONVERT_FAILED:${error.reason}`); }
-    await rm(intermediate, { force: true });
+    await removeTree(intermediate);
   }
 }
 
@@ -74,7 +74,7 @@ export async function prepareArtifact(workspace, target, profile, requested, pas
   const release = join(workspace, 'desktop/release'), upload = join(workspace, 'upload');
   const staging = join(release, 'artifact');
   const tar = join(release, 'artifact.tar');
-  await rm(upload, { recursive: true, force: true });
+  await removeTree(upload);
   try {
     const installers = (await readdir(release)).filter(name => name.endsWith(extension));
     if (installers.length !== 1) throw new Error('Expected exactly one installer');
@@ -95,17 +95,17 @@ export async function prepareArtifact(workspace, target, profile, requested, pas
       await copyFile(join(staging, 'SHA256SUMS.txt'), join(upload, 'SHA256SUMS.txt'));
     }
     // Upload is a separate step and cannot run until this deletion succeeds.
-    await rm(release, { recursive: true, force: true });
+    await removeTree(release);
   } catch (error) {
-    await rm(upload, { recursive: true, force: true });
+    await removeTree(upload);
     throw error;
-  } finally { await rm(release, { recursive: true, force: true }); }
+  } finally { await removeTree(release); }
 }
 
 export async function cleanup(workspace, runnerTemp = process.env.RUNNER_TEMP) {
   // Attempt every deletion even if an earlier one fails (e.g. a locked file).
   const paths = [privateDirectory(workspace, runnerTemp), ...['release', 'dist', 'brand/default'].map(p => join(workspace, 'desktop', p))];
-  const results = await Promise.allSettled(paths.map(path => rm(path, { recursive: true, force: true, maxRetries: 3 })));
+  const results = await Promise.allSettled(paths.map(path => removeTree(path)));
   if (results.some(result => result.status === 'rejected')) throw new Error('Private file cleanup failed');
 }
 
