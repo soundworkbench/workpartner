@@ -1,0 +1,37 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f7f7fa; --line: #dedde6; --ink: #21202a; --muted: #5f5e70;
+  --accent: #4b348a; --soft: #eee8fc; --success: #176336; --info: #274a99;
+  --warn: #805214; --danger: #a52228; --stop-bg: #ffedca; --stop-line: #d48c2c;
+  font: 12px/1.4 system-ui, sans-serif; color: var(--ink); background: var(--bg);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #25242e; --line: #403f4a; --ink: #f1eff7; --muted: #b7b5c3;
+    --accent: #d7c6ff; --soft: #352b4c; --success: #83df9e; --info: #9db9ff;
+    --warn: #f2ca84; --danger: #ffa5a7; --stop-bg: #503718; --stop-line: #dca453;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; overflow: hidden; }
+header { height: 36px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.identity { min-width: 0; display: flex; align-items: center; gap: 8px; color: var(--muted); }
+#brand { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.tag { flex-shrink: 0; font-size: 10px; padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; }
+button { flex-shrink: 0; height: 28px; display: inline-flex; align-items: center; gap: 7px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line)); border-radius: 20px; background: var(--soft); color: var(--accent); font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; }
+button:hover { background: color-mix(in srgb, var(--soft), var(--accent) 12%); border-color: var(--accent); }
+button:active { transform: translateY(1px); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+[data-state=connected] .dot { background: var(--success); }
+[data-state=connecting] .dot { background: var(--info); }
+[data-state=offline] .dot { background: var(--warn); }
+[data-state=revoked] .dot { background: var(--danger); }
+[data-state=controlling] { color: var(--warn); background: var(--stop-bg); border-color: var(--stop-line); }
+[data-state=controlling]:hover { background: color-mix(in srgb, var(--stop-bg), var(--stop-line) 20%); }
+[data-state=controlling] .dot { background: var(--stop-line); animation: pulse 1.4s ease-in-out infinite; }
+svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--stop-line) 25%, transparent); } }
+@media (prefers-reduced-motion: reduce) { [data-state=controlling] .dot { animation: none; } }
+@media (max-width: 500px) { .tag { display: none; } }

@@ -1,14 +1,19 @@
-import { app, BrowserWindow, WebContentsView, net, screen, shell, type WebContents, type WebFrameMain } from 'electron';
+import { app, BrowserWindow, WebContentsView, net, screen, session, shell, type WebContents, type WebFrameMain } from 'electron';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { testLog, testMode } from './test-mode.js';
 import { linkGesture, logTarget, navigationPolicy } from './links.js';
 import { desktopLog } from './protocol.js';
+import { topbarHandler, type TopbarActions, type TopbarView } from './topbar.js';
 
 export type Brand = { productName: string; displayName: string; appId: string; protocol: string; defaultGatewayUrl: string; previewHost: string; loginOrigins: string[] };
 const offlineFile = fileURLToPath(new URL('./offline.html', import.meta.url));
 const offlineURL = pathToFileURL(offlineFile).href;
+export const TOPBAR_HEIGHT = 36;
+const topbarFile = fileURLToPath(new URL('../topbar/index.html', import.meta.url));
+const topbarURL = pathToFileURL(topbarFile).href;
+const topbarResources = new Set([topbarURL, ...['topbar.js', 'topbar.css'].map(name => new URL(name, topbarURL).href)]);
 const safePrefs = { sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInSubFrames: false, disableDialogs: testMode,
   offscreen: testMode, preload: fileURLToPath(new URL('../preload/shell-preload.cjs', import.meta.url)) };
 
@@ -22,13 +27,48 @@ function initialBounds(file: string) {
   return { width: 1160, height: 800 };
 }
 
-export function createWindow(brand: Brand, onGateway: () => void) {
+export function createWindow(brand: Brand, onGateway: () => void, topbar: TopbarActions) {
   const origin = new URL(brand.defaultGatewayUrl).origin;
   const file = join(app.getPath('userData'), 'window.json');
+  const local = session.fromPartition('desktop-topbar');
+  local.webRequest.onBeforeRequest((request, done) => done({ cancel: !topbarResources.has(request.url) }));
+  local.setPermissionRequestHandler((_wc, _permission, done) => done(false));
+  local.setPermissionCheckHandler(() => false);
   const win = new BrowserWindow({ ...initialBounds(file), show: false, title: brand.displayName,
-    minWidth: 600, minHeight: 400, webPreferences: { ...safePrefs,
-      additionalArguments: ['--wp-version=' + app.getVersion()] } });
-  const wc = win.webContents;
+    minWidth: 600, minHeight: 400, webPreferences: { session: local, sandbox: true, contextIsolation: true,
+      nodeIntegration: false, nodeIntegrationInSubFrames: false, disableDialogs: testMode, offscreen: testMode,
+      preload: fileURLToPath(new URL('../preload/topbar-preload.cjs', import.meta.url)) } });
+  const pageView = new WebContentsView({ webPreferences: { ...safePrefs,
+    additionalArguments: ['--wp-version=' + app.getVersion()] } });
+  const wc = pageView.webContents;
+  win.contentView.addChildView(pageView);
+  const layout = () => {
+    const [width, height] = win.getContentSize();
+    pageView.setBounds({ x: 0, y: TOPBAR_HEIGHT, width, height: Math.max(0, height - TOPBAR_HEIGHT) });
+  };
+  layout();
+  win.on('resize', layout);
+  win.on('page-title-updated', event => event.preventDefault());
+  const bar = win.webContents;
+  let topbarLoaded = false;
+  bar.setWindowOpenHandler(() => ({ action: 'deny' }));
+  bar.on('will-navigate', event => { if (event.url !== topbarURL) event.preventDefault(); });
+  bar.on('will-frame-navigate', event => { if (!event.isMainFrame || event.url !== topbarURL) event.preventDefault(); });
+  bar.on('will-redirect', event => event.preventDefault());
+  bar.on('did-start-loading', () => { topbarLoaded = false; });
+  bar.on('render-process-gone', () => { topbarLoaded = false; });
+  bar.on('did-finish-load', () => {
+    topbarLoaded = bar.getURL() === topbarURL;
+    updateTopbar(topbar.read());
+  });
+  const handle = topbarHandler(bar, topbarURL, topbar);
+  bar.ipc.handle('wp-topbar-read', (event, ...args) => handle(event, 'read', ...args));
+  bar.ipc.on('wp-topbar-open-settings', (event, ...args) => { handle(event, 'openSettings', ...args); });
+  bar.ipc.on('wp-topbar-emergency-stop', (event, ...args) => { handle(event, 'emergencyStop', ...args); });
+  function updateTopbar(view: TopbarView) {
+    if (!win.isDestroyed() && !bar.isDestroyed() && topbarLoaded && bar.getURL() === topbarURL)
+      bar.send('wp-topbar-state', view);
+  }
   const route = navigationPolicy(origin, brand.previewHost, brand.loginOrigins, url => {
     if (testMode) testLog('记录外链', url);
     else void shell.openExternal(url).catch(() => {});
@@ -36,20 +76,21 @@ export function createWindow(brand: Brand, onGateway: () => void) {
   let destination = origin + '/', offline = false, probing = false;
 
   function disconnected() {
-    if (offline || win.isDestroyed()) return;
+    if (offline || win.isDestroyed() || wc.isDestroyed()) return;
     offline = true;
     testLog('显示离线页');
-    void win.loadFile(offlineFile).catch(() => {});
+    void wc.loadFile(offlineFile).catch(() => {});
   }
   function navigate(url: string) {
+    if (win.isDestroyed() || wc.isDestroyed()) return;
     offline = false;
     if (new URL(url).origin === origin) destination = url;
     testLog('加载', url);
     // did-fail-load handles network errors. A cancelled redirect is not a disconnect.
-    void win.loadURL(url).catch(() => {});
+    void wc.loadURL(url).catch(() => {});
   }
   async function probe() {
-    if (win.isDestroyed()) return;
+    if (win.isDestroyed() || wc.isDestroyed()) return;
     if (!net.isOnline()) { disconnected(); return; }
     if (!offline || probing) return;
     probing = true;
@@ -171,7 +212,7 @@ export function createWindow(brand: Brand, onGateway: () => void) {
   }
 
   bind(wc, false);
-  wc.ipc.on('wp-offline', event => { if (event.senderFrame === wc.mainFrame) disconnected(); });
+  wc.ipc.on('wp-offline', event => { if (event.sender === wc && event.senderFrame === wc.mainFrame) disconnected(); });
   wc.on('did-fail-load', (_event, code, _desc, _url, main) => { if (main && code !== -3) disconnected(); });
   wc.on('did-finish-load', () => {
     if (URL.canParse(wc.getURL()) && new URL(wc.getURL()).origin === origin) {
@@ -190,6 +231,10 @@ export function createWindow(brand: Brand, onGateway: () => void) {
   };
   win.on('move', remember);
   win.on('resize', remember);
-  win.on('closed', () => { clearInterval(interval); clearTimeout(debounce); });
-  return { win, navigate, probe };
+  win.on('closed', () => {
+    clearInterval(interval); clearTimeout(debounce);
+    if (!wc.isDestroyed()) wc.close({ waitForBeforeUnload: false });
+  });
+  void win.loadFile(topbarFile).catch(() => {});
+  return { win, page: wc, navigate, probe, updateTopbar };
 }
