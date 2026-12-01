@@ -78,6 +78,7 @@ orca_supervisor_pid=''
 orca_provision_pid=''
 desktop_mcp_proxy_supervisor_pid=''
 oauth_mcp_proxy_supervisor_pid=''
+sleep_manager_pid=''
 . /opt/workpartner/bin/orca-supervisor.sh
 cleanup() {
   local -a pids
@@ -88,6 +89,7 @@ cleanup() {
   if [ -n "$orca_provision_pid" ]; then wait "$orca_provision_pid" 2>/dev/null || true; fi
   if [ -n "$desktop_mcp_proxy_supervisor_pid" ]; then wait "$desktop_mcp_proxy_supervisor_pid" 2>/dev/null || true; fi
   if [ -n "$oauth_mcp_proxy_supervisor_pid" ]; then wait "$oauth_mcp_proxy_supervisor_pid" 2>/dev/null || true; fi
+  if [ -n "$sleep_manager_pid" ]; then wait "$sleep_manager_pid" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
@@ -100,8 +102,15 @@ start_orca_if_enabled
 # 上次被杀时还在回复的网页对话各加一行中断提示；飞书对话由消息桥自己续做或提示。
 python3 -I /opt/workpartner/bin/wp-interrupted.py /data/aionui-data/aionui-backend.db
 mark configured
-/opt/aionui/aionui-web start --static-dir /opt/aionui/static-wp --remote --port "$AIONUI_PORT" --no-open --data-dir /data/aionui-data &
-service_pids=("$!")
+if [ "${WP_SLEEP_ENABLED:-}" = 1 ]; then
+  # 轻休眠管理器独立托管网页和预览；消息桥、OAuth 代理和本脚本继续运行。
+  python3 -I /opt/workpartner/bin/wp-sleep-manager.py &
+  sleep_manager_pid=$!
+  service_pids=("$sleep_manager_pid")
+else
+  /opt/aionui/aionui-web start --static-dir /opt/aionui/static-wp --remote --port "$AIONUI_PORT" --no-open --data-dir /data/aionui-data &
+  service_pids=("$!")
+fi
 python3 -I /opt/workpartner/bin/wp-agent sync || echo "警告：未同步助手说明，继续启动" >&2
 python3 -I /opt/workpartner/bin/wp-sync-instructions.py \
   /opt/workpartner/home/CLAUDE.md /data/work "${PARTNER_USER_NAME:-同事}" --watch &
@@ -134,7 +143,7 @@ mark web-answered
 python3 -I /opt/workpartner/bin/wp-seed.py "http://127.0.0.1:$AIONUI_PORT"
 
 # 网关启用预览时先写入个人 relay key；独立启动且没有 key 时只运行对话入口。
-if [ -f /data/.zp-preview-relay-key ]; then
+if [ "${WP_SLEEP_ENABLED:-}" != 1 ] && [ -f /data/.zp-preview-relay-key ]; then
   node /opt/workpartner/preview/workspace.mjs "$PARTNER_GATEWAY_ORIGIN" &
   service_pids+=("$!")
 fi
