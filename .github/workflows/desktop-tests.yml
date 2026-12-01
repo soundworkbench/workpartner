@@ -1,0 +1,47 @@
+name: Desktop tests
+on:
+  pull_request:
+    paths: ['desktop/**', '.github/workflows/desktop-*.yml']
+  push:
+    branches: [main]
+    paths: ['desktop/**', '.github/workflows/desktop-*.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --prefix desktop --no-fund --no-audit
+      - name: Run full desktop tests on Linux
+        if: runner.os == 'Linux'
+        run: npm test --prefix desktop
+      - name: Check packaging scripts on native platforms
+        if: runner.os != 'Linux'
+        run: node --test desktop/tests/artifact-crypto.test.mjs desktop/tests/apply-brand-repo.test.mjs desktop/tests/desktop-build.test.mjs
+      - name: Build neutral installer on native platforms
+        if: runner.os != 'Linux'
+        run: node desktop/scripts/build-desktop.mjs build
+        env:
+          BUILD_TARGET: ${{ runner.os == 'macOS' && 'mac' || 'win' }}
+      - name: Encrypt neutral smoke artifact with a disposable password
+        if: runner.os != 'Linux'
+        run: >-
+          node --input-type=module -e "import { randomBytes } from 'node:crypto';
+          import { prepareArtifact } from './desktop/scripts/build-desktop.mjs';
+          await prepareArtifact(process.cwd(), process.env.BUILD_TARGET, 'default', 'true', randomBytes(32).toString('hex'));"
+        env:
+          BUILD_TARGET: ${{ runner.os == 'macOS' && 'mac' || 'win' }}
+      - name: Clean smoke build files
+        if: always()
+        run: node desktop/scripts/build-desktop.mjs cleanup
