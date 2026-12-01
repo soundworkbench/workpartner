@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPublishedFiles } from './published-files.mjs';
-import { oauthMcpEnvValue, taskTier } from '../organization/resolve.mjs';
+import { oauthMcpEnvValue, sleepEnabledFor, taskTier } from '../organization/resolve.mjs';
 
 const partOf = { 'app.kubernetes.io/part-of': 'workpartner' };
 const dnsLabel = value => typeof value === 'string' && value.length <= 63 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(value);
@@ -263,6 +263,7 @@ export function createK8sRuntime(o = {}) {
       const spec = podSpec(image, n, pvc, systemNamespace(c), oldwork);
       const orcaEnabled = o.orca?.enabled && (o.orca.users?.includes('*') || o.orca.users?.includes(slug));
       const oauthMcpValue = oauthMcpEnvValue(o.oauthMcp, user);
+      const sleepEnabled = sleepEnabledFor(o.sleep, user);
       const overrides = o.userResources?.[slug] ?? {};
       for (const resource of ['memory', 'cpu']) for (const kind of ['limits', 'requests']) {
         const value = overrides[kind === 'limits' ? resource : `${resource}Request`];
@@ -273,6 +274,11 @@ export function createK8sRuntime(o = {}) {
       spec.containers[0].env = [
         { name: o.modelBaseEnvironment ?? 'MODEL_BASE_URL', value: String(o.modelBaseUrl) },
         { name: 'PARTNER_USER_NAME', value: user.name || '' },
+        ...(sleepEnabled ? [
+          { name: 'WP_SLEEP_ENABLED', value: '1' },
+          { name: 'WP_IDLE_REAP_MINUTES', value: String(o.sleep.idleReapMinutes) },
+          { name: 'WP_WEB_SLEEP_MINUTES', value: String(o.sleep.webSleepMinutes) },
+        ] : []),
         ...(orcaEnabled ? [
           { name: 'WP_ORCA', value: '1' },
           { name: 'WP_ORCA_PORT', value: String(o.orca.port ?? 6768) },
@@ -326,13 +332,14 @@ export function createK8sRuntime(o = {}) {
     if (cached && cached.expires > Date.now()) return copy(cached.value);
     const generation = generations.get(slug), c = await client();
     const sts = await c.get(`${apps}/${n.container}`);
-    let value = { exists: false, running: false, image: null, imageId: null, address: null, replicas: null, annotations: {} };
+    let value = { exists: false, running: false, image: null, imageId: null, address: null, replicas: null, sleeping: false, annotations: {} };
     if (sts) {
       const pod = await c.get(`${core}/pods/${n.pod}`), container = sts.spec.template.spec.containers.find(c => c.name === 'workspace');
       value = { exists: true, running: running(pod), image: container?.image, imageId: sts.metadata.annotations?.['workpartner/image-id'] ?? null,
         env: (container?.env ?? []).map(e => `${e.name}=${e.value ?? ''}`), name: n.container,
         address: running(pod) ? { host: pod.status.podIP, port } : null,
         replicas: sts.spec.replicas ?? null, paused: Object.hasOwn(sts.metadata.annotations ?? {}, 'workpartner/paused'),
+        sleeping: Object.hasOwn(sts.metadata.annotations ?? {}, 'workpartner/sleeping'),
         annotations: sts.metadata.annotations ?? {} };
     }
     if (generation === generations.get(slug)) caches.set(slug, { value: copy(value), expires: Date.now() + cacheMs });
@@ -359,8 +366,15 @@ export function createK8sRuntime(o = {}) {
     if (!sts || sts.metadata.deletionTimestamp) throw new Error('Runtime StatefulSet is unavailable');
     if ((await userPods(c, slug)).some(p => p.metadata.name !== n.pod)) throw new Error('User already has another Pod');
     await syncTier(c, slug);
-    await c.patch(`${apps}/${n.container}`, { spec: { replicas: 1 } }, 'merge');
+    await c.patch(`${apps}/${n.container}`, { metadata: { annotations: { 'workpartner/sleeping': null } }, spec: { replicas: 1 } }, 'merge');
     await waitRunning(c, slug);
+  });
+  const sleep = (slug, reason) => exclusive(slug, async c => {
+    const route = `${apps}/${names(slug).container}`;
+    const sts = await c.get(route);
+    if (!sts || sts.metadata.deletionTimestamp) return;
+    await c.patch(route, { metadata: { annotations: { 'workpartner/sleeping': new Date().toISOString() } } }, 'merge');
+    await c.patch(route, { spec: { replicas: 0 } }, 'merge');
   });
   const stop = slug => exclusive(slug, async c => {
     const route = `${apps}/${names(slug).container}`;
@@ -438,7 +452,7 @@ export function createK8sRuntime(o = {}) {
     const factory = o.createK8sFiles ?? (await import('./k8s-files.mjs')).createK8sFiles;
     return factory({ ...await context(), exec });
   })();
-  return { inspect, ensureIsolation, ensureTier, create, start, stop, restart, rekey, remove, runOnce, imageId, exec,
+  return { inspect, ensureIsolation, ensureTier, create, start, sleep, stop, restart, rekey, remove, runOnce, imageId, exec,
     execNamed: async (name, ...args) => {
       if (!dnsLabel(name)) throw new Error('Invalid runtime Pod name');
       return (await execMethods(o.systemContainer ?? name)).execNamed(name, ...args);

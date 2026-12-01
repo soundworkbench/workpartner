@@ -20,6 +20,7 @@ import { isNavigation, notReady, updatingText } from "./starting.mjs";
 import { guidHideGuardClient } from './guid-hide-guard-client.mjs';
 import { createOrcaGateway } from './orca.mjs';
 import { allowedUpgradeOrigin } from './ws-origin.mjs';
+import { createSleepActivity } from './sleep-activity.mjs';
 
 import { createSharedSkillStore, createSharedSkillsHandler } from './market-shared.mjs';
 import { createMarketModelReview } from './market-model-review.mjs';
@@ -42,13 +43,15 @@ if (migration.kind === 'docker' && Object.keys(organization.runtime.k8s?.userIma
   console.warn('runtime.k8s.userImages is only supported on Kubernetes; ignoring it for Docker');
 }
 const runtime = migration.guardRuntime(createRuntime(organization), users);
+const sleepActivity = createSleepActivity({ stateDir: organization.runtime.stateDirectory });
 const orca = createOrcaGateway({
   organization, runtime, userFor: req => userFor(req), uid: organization.runtime.uid,
   log: message => console.warn(`[orca] ${message}`),
 });
 const legacyRuntime = migration.kind === 'k8s' ? undefined : migration.guardRuntime(createLegacyRuntime(organization), users);
 const aionui = createAionui({
-  runtime, owns: migration.owns, kind: migration.kind, modelConfig: slug => nextModelConfig(organizationData(), {}, slug), image: organization.runtime.nextImage,
+  runtime, owns: migration.owns, kind: migration.kind, sleep: organization.features.sleep, sleepActivity,
+  modelConfig: slug => nextModelConfig(organizationData(), {}, slug), image: organization.runtime.nextImage,
   orca: organization.features.orca, oauthMcp: organization.oauthMcp, publicHost: PUBLIC_HOST,
   userImages: migration.kind === 'k8s' ? organization.runtime.k8s?.userImages : undefined,
   uid: organization.runtime.uid, reconcileExclude: organization.runtime.k8s?.reconcileExclude,
@@ -141,6 +144,7 @@ const { prepareNextFeishu, preview, feishu, feishuSettings, oauthMcpAuth } = ser
 services.listen(legacy);
 aionui.startKeepRunning(users, organization.runtime.k8s?.keepRunningIntervalMs);
 aionui.startReconcileImages(users, organization.runtime.k8s?.reconcileImagesIntervalMs);
+aionui.startSleepIdle(users, (organization.features.sleep?.scanIntervalMinutes ?? 15) * 60000);
 const marketTools = createMarketTools({ organization, authenticate: req => userFor(req).user, keyFor: modelKeyFor });
 const chatTitles = createChatTitles({ enabled: organization.features.autoTitle, baseUrl: MODEL.href, keyFor: modelKeyFor,
   timeoutMs: process.env.WP_TITLE_TIMEOUT_MS, models: process.env.WP_TITLE_MODELS });
@@ -187,8 +191,8 @@ function page(res, status, title, text, refresh) {
 }
 
 /** Workspace not ready: a self-refreshing page for page loads, 503 for requests made by the page. */
-function preparing(req, res, title, text) {
-  if (!isNavigation(req)) return notReady(res);
+function preparing(req, res, title, text, waking = false) {
+  if (!isNavigation(req)) return notReady(res, 3, waking ? { "x-wp-waking": "1" } : {});
   page(res, 200, title, text, true);
 }
 
@@ -200,7 +204,7 @@ async function resolve(req) {
     try { await prepareNextFeishu?.(user); }
     catch (error) { console.error(`[feishu] ${user.slug}: CLI configuration unavailable (${error.code || error.name}); routing to personal container continues`); }
     const up = await aionui.upstream(user);
-    if (!up) return { user, backend: "aionui", updating: aionui.updating(user.slug) };
+    if (!up) return { user, backend: "aionui", updating: aionui.updating(user.slug), waking: aionui.waking(user.slug) };
     const cookie = await aionui.session(user.slug, up);
     return { user, up, cookie, backend: "aionui", port: up.address.port, headers: aionuiHeaders, responseHeaders: aionuiResponseHeaders,
       etag: (req) => aionuiEtag(up.imageId, req),
@@ -228,6 +232,10 @@ function proxy(req, res, r, body, retried) {
       ur.resume();
       r.cookie = await r.relogin();
       return proxy(req, res, r, body, true);
+    }
+    if (ur.statusCode === 503 && String(ur.headers['x-wp-waking'] || '') === '1' && isNavigation(req)) {
+      ur.resume();
+      return preparing(req, res, "正在唤醒你的工作伙伴", "马上就好，页面会自动刷新。", true);
     }
     res.writeHead(ur.statusCode, r.responseHeaders(ur.headers, etag, ur.statusCode));
     if (titleCreate && ur.statusCode >= 200 && ur.statusCode < 300) {
@@ -347,6 +355,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (await desktopAuth(req, res, url)) return;
     const user = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
+    if (user) sleepActivity.touch(user.slug);
     const loginCallback = (url.pathname === '/_wp/callback' || url.pathname === organization.identity.callbackPath)
       && !String(url.searchParams.get('state') || '').startsWith('feishu-');
     const local = ['/_wp/login', '/_wp/logout', '/_wp/pilot'].includes(url.pathname)
@@ -418,6 +427,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname.startsWith("/_wp/")) { res.writeHead(404); return res.end(); }
     if (r.missing) return page(res, 503, "工作空间还没建好", "请联系管理员。");
+    if (r.waking) return preparing(req, res, "正在唤醒你的工作伙伴", "马上就好，页面会自动刷新。", true);
     if (!r.cookie) {
       if (r.updating) return preparing(req, res, ...updatingText(req));
       return preparing(req, res, "正在准备你的工作空间", "通常不超过半分钟，页面会自动刷新。");
@@ -468,6 +478,8 @@ server.on("upgrade", async (req, socket, head) => {
     if (req.headers.origin && preview?.isPreviewHost(new URL(req.headers.origin).host)) return socket.destroy();
     if (migration.forward(req, socket, userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users())), head)) return;
     if (legacy?.upgrade?.(req, socket, head)) return;
+    const wsUser = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
+    if (wsUser) sleepActivity.touch(wsUser.slug);
     const r = await resolve(req);
     if (!r.cookie) return socket.destroy();
     const up = net.connect(r.up.address.port, r.up.address.host, () => {
@@ -491,6 +503,7 @@ if (desktopRelay) {
     stopping = true;
     desktopRelay.close();
     aionui.close();
+    sleepActivity.close();
     server.close();
     void services.close().catch(() => {});
     setTimeout(() => process.exit(0), 1500).unref();

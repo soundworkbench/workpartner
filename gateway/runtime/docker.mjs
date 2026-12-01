@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { oauthMcpEnvValue } from "../organization/resolve.mjs";
+import { oauthMcpEnvValue, sleepEnabledFor } from "../organization/resolve.mjs";
 
 export const runtimeNames = (slug, prefix = "workpartner-next-") => ({ container: `${prefix}${slug}`, network: `${prefix}${slug}-net` });
 
@@ -111,9 +111,11 @@ export function createDockerRuntime(o = {}) {
       `WP_ORCA_ADDRESS=wss://${o.orca.publicHost}/_wp/orca/`,
     ] : [];
     const oauthMcpValue = oauthMcpEnvValue(o.oauthMcp, user);
+    const sleepEnabled = sleepEnabledFor(o.sleep, user);
+    const sleepEnv = sleepEnabled ? [`WP_SLEEP_ENABLED=1`, `WP_IDLE_REAP_MINUTES=${o.sleep.idleReapMinutes}`, `WP_WEB_SLEEP_MINUTES=${o.sleep.webSleepMinutes}`] : [];
     const r = await transport("POST", `/containers/create?name=${container}`, {
       Image: o.image, User: `${uid}:${uid}`, Hostname: container,
-      Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`, ...orcaEnv,
+      Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`, ...sleepEnv, ...orcaEnv,
         ...(oauthMcpValue ? [`WP_OAUTH_MCP_SERVERS=${oauthMcpValue}`] : []),
         ...(o.sharedSkills ? [`WORKPARTNER_SHARED_SKILLS=${o.sharedSkills.container}`, `WORKPARTNER_MARKET_PREINSTALLED=${JSON.stringify(o.sharedSkills.preinstalled)}`] : []),
         ...(modelConfig ? [`WORKPARTNER_MODEL_CONFIG=${modelConfig}`] : []),
@@ -130,10 +132,10 @@ export function createDockerRuntime(o = {}) {
 
   async function inspect(slug) {
     const info = await inspectJson(`/containers/${names(slug).container}/json`);
-    if (!info) return { exists: false, running: false, image: null, imageId: null, address: null };
+    if (!info) return { exists: false, running: false, image: null, imageId: null, address: null, sleeping: false };
     const host = info.NetworkSettings?.Networks?.[names(slug).network]?.IPAddress;
     return { exists: true, running: !!info.State?.Running, image: info.Config?.Image, imageId: info.Image,
-      env: info.Config?.Env || [], name: names(slug).container, address: host ? { host, port } : null };
+      env: info.Config?.Env || [], name: names(slug).container, address: host ? { host, port } : null, sleeping: false };
   }
 
   async function execNamed(container, cmd, { stdin, detached = false, env, user, timeout = 30000, createTimeout = 10000, maxOutputBytes, strictOutput = false } = {}) {
