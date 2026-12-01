@@ -68,6 +68,7 @@ export interface Organization {
     defaultCategory?: string; categories?: { zh: string; en: string }[];
     platform?: { id: string; name: { zh: string; en: string } };
     tools?: Record<string, { category?: string; platform?: { id: string; name: { zh: string; en: string } }; example?: { zh: string; en: string } }> };
+  oauthMcp: OAuthMcpEntry[];
   bridge: { template: string; upgradeKeys?: { key: string; from?: (string | number | boolean)[] }[] };
   tools?: { legacyRollout?: string };
   myKey: { allow: string[]; publicBaseUrl: string; revealSeconds: number };
@@ -104,3 +105,15 @@ export function nextModelConfig(organization: OrganizationData, environment?: No
 export type FeishuModel = { name: string; key: string };
 /** Validate model.catalog.feishu; with a slug, keep the entries open to that user and drop the person filter. */
 export function feishuCatalog(entries: unknown, slug?: string): FeishuModel[] | undefined;
+export interface OAuthMcpEntry {
+  id: string;
+  name: string;
+  url: string;
+  scope?: string;
+  clientId?: string;
+  autoRegister: boolean;
+  users?: string[];
+}
+export function oauthMcpConfig(entries: unknown): OAuthMcpEntry[];
+export function oauthMcpAllowed(entry: OAuthMcpEntry, user?: string | { slug?: string; unionId?: string }): boolean;
+export function oauthMcpEnvValue(entries: OAuthMcpEntry[] | undefined, user?: string | { slug?: string; unionId?: string }): string | null;

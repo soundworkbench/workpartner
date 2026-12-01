@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { oauthMcpEnvValue } from "../organization/resolve.mjs";
 
 export const runtimeNames = (slug, prefix = "workpartner-next-") => ({ container: `${prefix}${slug}`, network: `${prefix}${slug}-net` });
 
@@ -109,9 +110,11 @@ export function createDockerRuntime(o = {}) {
       'WP_ORCA=1', `WP_ORCA_PORT=${o.orca.port ?? 6768}`,
       `WP_ORCA_ADDRESS=wss://${o.orca.publicHost}/_wp/orca/`,
     ] : [];
+    const oauthMcpValue = oauthMcpEnvValue(o.oauthMcp, user);
     const r = await transport("POST", `/containers/create?name=${container}`, {
       Image: o.image, User: `${uid}:${uid}`, Hostname: container,
       Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`, ...orcaEnv,
+        ...(oauthMcpValue ? [`WP_OAUTH_MCP_SERVERS=${oauthMcpValue}`] : []),
         ...(o.sharedSkills ? [`WORKPARTNER_SHARED_SKILLS=${o.sharedSkills.container}`, `WORKPARTNER_MARKET_PREINSTALLED=${JSON.stringify(o.sharedSkills.preinstalled)}`] : []),
         ...(modelConfig ? [`WORKPARTNER_MODEL_CONFIG=${modelConfig}`] : []),
         ...(quickModel ? [`QUICK_LINE_MODEL=${quickModel}`] : [])],

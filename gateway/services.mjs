@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { createDesktopMcp } from './desktop-mcp.mjs';
+import { createOAuthMcpAuth } from './oauth-mcp-auth.mjs';
+import { createOAuthMcpProxy } from './oauth-mcp-proxy.mjs';
 import { createMigration } from './migration.mjs';
 import { createFeishu } from './feishu.mjs';
 import { issueToken, tokenUser, writeContainerToken } from './market-auth.mjs';
@@ -17,6 +19,18 @@ export async function createGatewayServices({ organization, runtime: personalRun
   const { features, runtime, server } = organization;
   const authenticate = req => tokenUser(req, SESSION_KEY, users());
   const desktopMcp = desktopRelay && createDesktopMcp({ authenticate, desktopRelay });
+  const oauthMcpServers = () => organizationData().oauthMcp || [];
+  const oauthMcpAuth = oauthMcpServers().length > 0 ? createOAuthMcpAuth({
+    stateDir: path.join(runtime.stateDirectory, 'oauth-mcp'),
+    servers: oauthMcpServers,
+    publicOrigin: server.publicOrigin,
+    sessionUser: req => userFor(req).user,
+    appearance: organization.appearance?.gateway,
+    productName: organization.productName,
+    owns: migration.owns,
+    assertOwned: migration.assertOwned,
+  }) : undefined;
+  const oauthMcpProxy = oauthMcpAuth && createOAuthMcpProxy({ authenticate, auth: oauthMcpAuth });
   const enabled = () => features.feishuAuthorization && process.env.FEISHU_USER_AUTH_ENABLED !== '0';
   const prepareNextFeishu = features.feishuAuthorization ? createNextFeishuPreparation({
     organization, runtime: personalRuntime, tokenFor: user => issueToken(SESSION_KEY, user),
@@ -54,7 +68,7 @@ export async function createGatewayServices({ organization, runtime: personalRun
   const marketPrepared = new Map();
   async function prepare(user, options) {
     if (!migration.owns(user)) return;
-    if ((features.marketSkills || organization.dataTools || organizationData().desktop?.enabled === true)
+    if ((features.marketSkills || organization.dataTools || organizationData().desktop?.enabled === true || oauthMcpServers().length > 0)
       && !features.feishuAuthorization && user.backend === 'aionui'
       && (options?.force || (marketPrepared.get(user.slug) || 0) < Date.now())) {
       await writeContainerToken(SESSION_KEY, user, personalRuntime, runtime.uid);
@@ -69,7 +83,7 @@ export async function createGatewayServices({ organization, runtime: personalRun
   }
   // Renew container credentials even when no browser request visits this gateway.
   let preparing = false;
-  const tokenTimer = desktopRelay && setInterval(async () => {
+  const tokenTimer = (desktopRelay || oauthMcpAuth) && setInterval(async () => {
     if (preparing) return;
     preparing = true;
     try { for (const user of users()) { try { await prepare(user); } catch { /* Retry on the next pass; never log credentials. */ } } }
@@ -78,14 +92,21 @@ export async function createGatewayServices({ organization, runtime: personalRun
   }, 60000);
   tokenTimer?.unref();
   let internal, timer;
-  if (feishu) {
+  if (feishu || oauthMcpAuth) {
     let maintaining = false;
     const maintain = async () => {
       if (maintaining) return;
       maintaining = true;
-      try { await feishu.maintain(); }
-      catch (error) { console.warn('飞书授权维护未完成，将在下次重试'); }
-      finally { maintaining = false; }
+      try {
+        if (feishu) {
+          try { await feishu.maintain(); }
+          catch { console.warn('飞书授权维护未完成，将在下次重试'); }
+        }
+        if (oauthMcpAuth) {
+          try { await oauthMcpAuth.maintain(); }
+          catch { console.warn('[oauth-mcp] token maintenance incomplete; will retry'); }
+        }
+      } finally { maintaining = false; }
     };
     timer = setInterval(maintain, 60000); timer.unref();
     void maintain();
@@ -107,9 +128,9 @@ export async function createGatewayServices({ organization, runtime: personalRun
       return finish(204);
     } catch { return finish(503); } // Never return credentials or upstream errors.
   }
-  return { prepareNextFeishu: prepare, preview, feishu, feishuSettings,
+  return { prepareNextFeishu: prepare, preview, feishu, feishuSettings, oauthMcpAuth,
     listen(extension) {
-      if (!feishu && !extension?.internal && !organization.dataTools && !desktopRelay && migration.kind !== 'k8s') return;
+      if (!feishu && !extension?.internal && !organization.dataTools && !desktopRelay && !oauthMcpProxy && migration.kind !== 'k8s') return;
       // This listener is internal-only; token services authenticate signed identities,
       // while adoption preparation requires a loopback peer and current ownership.
       internal = http.createServer(async (req, res) => {
@@ -125,6 +146,8 @@ export async function createGatewayServices({ organization, runtime: personalRun
         let route = 'desktopMcp';
         try {
           if (await desktopMcp?.(req, res, url)) return;
+          route = 'oauthMcpProxy';
+          if (await oauthMcpProxy?.(req, res, url)) return;
           route = 'prepareInternal';
           if (await prepareInternal(req, res)) return;
           if (req.url === '/token' && feishu) {

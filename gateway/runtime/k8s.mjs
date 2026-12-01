@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPublishedFiles } from './published-files.mjs';
-import { taskTier } from '../organization/resolve.mjs';
+import { oauthMcpEnvValue, taskTier } from '../organization/resolve.mjs';
 
 const partOf = { 'app.kubernetes.io/part-of': 'workpartner' };
 const dnsLabel = value => typeof value === 'string' && value.length <= 63 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(value);
@@ -262,6 +262,7 @@ export function createK8sRuntime(o = {}) {
       const oldwork = await c.get(`${core}/persistentvolumeclaims/${n.oldwork}`);
       const spec = podSpec(image, n, pvc, systemNamespace(c), oldwork);
       const orcaEnabled = o.orca?.enabled && (o.orca.users?.includes('*') || o.orca.users?.includes(slug));
+      const oauthMcpValue = oauthMcpEnvValue(o.oauthMcp, user);
       const overrides = o.userResources?.[slug] ?? {};
       for (const resource of ['memory', 'cpu']) for (const kind of ['limits', 'requests']) {
         const value = overrides[kind === 'limits' ? resource : `${resource}Request`];
@@ -277,6 +278,7 @@ export function createK8sRuntime(o = {}) {
           { name: 'WP_ORCA_PORT', value: String(o.orca.port ?? 6768) },
           { name: 'WP_ORCA_ADDRESS', value: `wss://${o.orca.publicHost}/_wp/orca/` },
         ] : []),
+        ...(oauthMcpValue ? [{ name: 'WP_OAUTH_MCP_SERVERS', value: oauthMcpValue }] : []),
         ...(o.sharedSkills ? [
           { name: 'WORKPARTNER_SHARED_SKILLS', value: o.sharedSkills.container },
           { name: 'WORKPARTNER_MARKET_PREINSTALLED', value: JSON.stringify(o.sharedSkills.preinstalled) },

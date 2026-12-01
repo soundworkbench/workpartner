@@ -474,6 +474,51 @@ def provision_desktop(bot):
         log('本机桌面 MCP 挂载失败，下次启动重试；机器人与飞书桥继续启动')
 
 
+def provision_oauth_mcp(bot):
+    """Best effort idempotent registration of configured external OAuth MCP proxies."""
+    try:
+        check = subprocess.run(['node', str(Path(__file__).with_name('wp-oauth-mcp-proxy.mjs')), '--check'],
+                               capture_output=True, text=True, timeout=5, check=False)
+        if check.returncode != 0:
+            return
+        entries = json.loads(check.stdout.strip())
+        if not isinstance(entries, list):
+            raise ProvisionError('invalid oauth mcp proxy list')
+        targets = [entry for entry in entries
+                   if isinstance(entry, dict) and entry.get('autoRegister', True) is not False]
+        if not targets:
+            return
+        checked_ports = set()
+        validated = []
+        for entry in targets:
+            server_id = entry.get('id')
+            url = entry.get('url')
+            if not isinstance(server_id, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', server_id):
+                raise ProvisionError('invalid oauth mcp id')
+            if not isinstance(url, str):
+                raise ProvisionError('invalid oauth mcp url')
+            parsed = urlsplit(url)
+            if parsed.scheme != 'http' or parsed.hostname != '127.0.0.1' or parsed.path != f'/mcp/{server_id}':
+                raise ProvisionError('invalid oauth mcp proxy URL')
+            if parsed.port not in checked_ports:
+                with socket.create_connection(('127.0.0.1', parsed.port), timeout=2):
+                    pass
+                checked_ports.add(parsed.port)
+            validated.append((server_id, url))
+        result = run_json([ORCA, 'bot', 'tools', '--bot', bot['name'], '--json'], timeout=5)
+        servers = result.get('own')
+        if not isinstance(servers, list):
+            raise ProvisionError('invalid bot tools response')
+        existing = {entry.get('name') for entry in servers if isinstance(entry, dict)}
+        for server_id, url in validated:
+            if server_id in existing:
+                continue
+            run_json([ORCA, 'bot', 'tools', 'add', url, '--name', server_id,
+                      '--bot', bot['name'], '--json'], timeout=10)
+    except Exception:
+        log('外部 OAuth MCP 挂载失败，下次启动重试；机器人与飞书桥继续启动')
+
+
 def refresh_bridge():
     helper = runpy.run_path(str(Path(__file__).with_name('wp-bridge-defaults.py')))
     base = Path(os.environ.get('WP_CC_CONNECT_DIR', '/data/.cc-connect'))
@@ -518,7 +563,9 @@ def main():
             except (OSError, ValueError):
                 saved = {}
             if isinstance(saved, dict) and any(bot.get('id') == saved.get('id') for bot in bots):
-                provision_desktop(next(bot for bot in bots if bot.get('id') == saved.get('id')))
+                existing_bot = next(bot for bot in bots if bot.get('id') == saved.get('id'))
+                provision_desktop(existing_bot)
+                provision_oauth_mcp(existing_bot)
                 refresh_bridge()
                 log('默认机器人已存在，跳过创建')
                 return 0
@@ -528,6 +575,7 @@ def main():
             atomic_json(STATE, {'id': bot['id'], 'name': bot['name'],
                                 'createdAt': int(time.time())})
             provision_desktop(bot)
+            provision_oauth_mcp(bot)
             refresh_bridge()
             log('默认机器人已就绪；临时设备已撤销')
             return 0

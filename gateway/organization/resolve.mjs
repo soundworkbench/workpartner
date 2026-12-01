@@ -56,6 +56,65 @@ export function feishuCatalog(entries, slug) {
   return entries.filter(entry => !entry.only || entry.only.includes(slug)).map(({ name, key }) => ({ name, key }));
 }
 
+/** Validate configured external OAuth MCP servers. */
+export function oauthMcpConfig(entries) {
+  if (entries === undefined) return [];
+  if (!Array.isArray(entries)) throw new Error('oauthMcp must be an array');
+  const seen = new Set();
+  return entries.map(entry => {
+    if (!entry || Object.getPrototypeOf(entry) !== Object.prototype) throw new Error('Invalid oauthMcp entry');
+    if (typeof entry.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(entry.id)) throw new Error('Invalid oauthMcp.id');
+    if (seen.has(entry.id)) throw new Error(`Duplicate oauthMcp.id: ${entry.id}`);
+    seen.add(entry.id);
+    if (typeof entry.name !== 'string' || !entry.name.trim() || /[\r\n]/.test(entry.name)) throw new Error(`Invalid oauthMcp.name for ${entry.id}`);
+    let parsed;
+    try { parsed = new URL(entry.url); } catch { throw new Error(`Invalid oauthMcp.url for ${entry.id}`); }
+    const loopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+    if ((parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) || parsed.username || parsed.password) {
+      throw new Error(`Invalid oauthMcp.url for ${entry.id}`);
+    }
+    if (entry.scope !== undefined && (typeof entry.scope !== 'string' || /[\r\n]/.test(entry.scope))) {
+      throw new Error(`Invalid oauthMcp.scope for ${entry.id}`);
+    }
+    if (entry.clientId !== undefined && (typeof entry.clientId !== 'string' || !entry.clientId.trim() || /[\r\n]/.test(entry.clientId))) {
+      throw new Error(`Invalid oauthMcp.clientId for ${entry.id}`);
+    }
+    if (entry.autoRegister !== undefined && typeof entry.autoRegister !== 'boolean') {
+      throw new Error(`Invalid oauthMcp.autoRegister for ${entry.id}`);
+    }
+    if (entry.users !== undefined && (!Array.isArray(entry.users) || entry.users.some(value => typeof value !== 'string' || !value.trim() || /[\r\n]/.test(value)))) {
+      throw new Error(`Invalid oauthMcp.users for ${entry.id}`);
+    }
+    return {
+      id: entry.id,
+      name: entry.name.trim(),
+      url: parsed.href,
+      ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
+      ...(entry.clientId !== undefined ? { clientId: entry.clientId.trim() } : {}),
+      autoRegister: entry.autoRegister ?? true,
+      ...(entry.users?.length ? { users: [...entry.users] } : {}),
+    };
+  });
+}
+
+/** Whether a user (slug string or { slug, unionId } object) is allowed to use an OAuth MCP entry. */
+export function oauthMcpAllowed(entry, user) {
+  if (!entry?.users?.length) return true;
+  if (!user) return false;
+  if (entry.users.includes('*')) return true;
+  if (typeof user === 'string') return entry.users.includes(user);
+  return (Boolean(user.slug) && entry.users.includes(user.slug))
+    || (Boolean(user.unionId) && entry.users.includes(user.unionId));
+}
+
+/** Serialized container env value for enabled OAuth MCP servers for a user, or null when none apply. */
+export function oauthMcpEnvValue(entries, user) {
+  if (!Array.isArray(entries) || !entries.length) return null;
+  const enabled = entries.filter(entry => oauthMcpAllowed(entry, user))
+    .map(({ id, name, autoRegister }) => ({ id, name, autoRegister: autoRegister !== false }));
+  return enabled.length ? JSON.stringify(enabled) : null;
+}
+
 /** Read non-secret release data without requiring deployment endpoints during a build. */
 export function organizationData(environment = process.env) {
   const directory = environment.WORKPARTNER_ORG_DIR ? resolve(environment.WORKPARTNER_ORG_DIR) : fileURLToPath(new URL('../../org/default/', import.meta.url));
@@ -136,6 +195,7 @@ export function organizationData(environment = process.env) {
   }
   if (market.preinstalled.some(name => !/^[a-z0-9][a-z0-9-]{0,63}$/.test(name))) throw new Error('Invalid market.preinstalled');
   hubConfig(data.mcpHub);
+  data.oauthMcp = oauthMcpConfig(data.oauthMcp);
   const result = { ...data, directory };
   if (environment.WORKPARTNER_ORG_DIR) Object.defineProperty(result, 'organizationFile', {
     value: resolve(directory, 'organization.json'), enumerable: false,

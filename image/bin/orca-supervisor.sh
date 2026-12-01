@@ -154,9 +154,45 @@ start_desktop_mcp_proxy() {
   desktop_mcp_proxy_supervisor_pid=$!
 }
 
+start_oauth_mcp_proxy() {
+  [ -z "${oauth_mcp_proxy_supervisor_pid:-}" ] || return 0
+  [ -n "${WP_OAUTH_MCP_SERVERS:-}" ] && [ -n "${PARTNER_INTERNAL_ORIGIN:-}" ] || return 0
+  local proxy="$(dirname "${BASH_SOURCE[0]}")/wp-oauth-mcp-proxy.mjs"
+  local log_dir=${ORCA_LOG_DIR:-/data/.orca-logs}
+  node "$proxy" --check >/dev/null 2>&1 || return 0
+  mkdir -p "$log_dir" || return 1
+  chmod 700 "$log_dir" 2>/dev/null || true
+  (
+    local child='' delay=2 began status
+    stop_oauth_proxy() {
+      if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+      fi
+      exit 0
+    }
+    trap stop_oauth_proxy TERM INT
+    while :; do
+      began=$SECONDS
+      node "$proxy" >> "$log_dir/oauth-mcp-proxy.log" 2>&1 &
+      child=$!
+      wait "$child"; status=$?
+      child=''
+      if [ $((SECONDS - began)) -ge 300 ]; then delay=2; fi
+      echo "OAuth MCP proxy exited (status $status), retrying in ${delay}s" >> "$log_dir/oauth-mcp-proxy.log"
+      sleep "$delay" & child=$!
+      wait "$child"
+      child=''
+      delay=$((delay * 2 > 30 ? 30 : delay * 2))
+    done
+  ) &
+  oauth_mcp_proxy_supervisor_pid=$!
+}
+
 start_orca_if_enabled() {
   if [ "${WP_ORCA:-}" = 1 ]; then
     start_desktop_mcp_proxy || echo "Desktop MCP proxy supervisor unavailable; startup continues." >&2
+    start_oauth_mcp_proxy || echo "OAuth MCP proxy supervisor unavailable; startup continues." >&2
     start_orca || echo "警告：Orca 未能启动监督器，继续启动其他服务" >&2
     # Provisioning is deliberately independent of the daemon supervisor: a
     # failed browser or pairing attempt must never take Orca down. Keep trying
