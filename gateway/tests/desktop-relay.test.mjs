@@ -140,7 +140,7 @@ async function respond(client, result = { content: 'hello' }) { const req = awai
 test('handshake accepts only valid desktop bearer; validates host, protocol, UUID and query', async t => {
   const f = await fixture(t);
   const client = await connect(f.wsUrl); assert.equal(client.ack.type, 'hello_ack');
-  assert.deepEqual([client.ack.heartbeatSec, client.ack.heartbeatTimeoutSec, client.ack.maxConcurrency, client.ack.maxFrameBytes], [25, 60, 4, 1048576]);
+  assert.deepEqual([client.ack.heartbeatSec, client.ack.heartbeatTimeoutSec, client.ack.maxConcurrency, client.ack.maxFrameBytes], [25, 60, 4, 4194304]);
   for (const bearer of ['', token(person, { exp: 1 }), token() + 'x', issueToken(key, person), 'wp_sid=fake']) {
     assert.equal((await rejected(f.wsUrl, bearer ? { authorization: `Bearer ${bearer}` } : {})).status, 401);
   }
@@ -446,28 +446,28 @@ test('routing uses explicit ID then preferred then latest activity; state change
   a.send({ type: 'state_update', allowedRoots: [] }); await delay(5); code(await f.call(), 'NO_ALLOWED_ROOTS');
 });
 
-test('concurrency limits are four per device and eight per user; 1 MiB frames fail closed', async t => {
+test('concurrency limits are four per device and eight per user; 4 MiB frames fail closed', async t => {
   const f = await fixture(t), a = await connect(f.wsUrl), b = await connect(f.wsUrl), c = await connect(f.wsUrl), outsider = await connect(f.wsUrl, { bearer: token(other) });
   const pending = [];
   for (const client of [a, b]) for (let i = 0; i < 4; i++) { pending.push(f.call({ path: '/documents/a', device_id: client.id })); await client.next(); }
   code(await f.call({ path: '/documents/a', device_id: a.id }), 'CONCURRENCY_LIMIT_EXCEEDED');
   code(await f.call({ path: '/documents/a', device_id: c.id }), 'CONCURRENCY_LIMIT_EXCEEDED');
   const independent = f.call(undefined, other); await respond(outsider); assert.equal((await independent).isError, false);
-  a.ws.send('x'.repeat(1048577)); assert.equal((await a.closed).code, 1009);
+  a.ws.send('x'.repeat(4194305)); assert.equal((await a.closed).code, 1009);
   b.ws.close(); await b.closed; for (const promise of pending) code(await promise, 'DEVICE_DISCONNECTED');
   const result = f.call(); await respond(c); assert.equal((await result).isError, false);
 });
 
 test('offline MCP handshake, notifications, schemas, auth isolation, errors, HTTP limits and Docker token fallback', async t => {
   const f = await fixture(t);
-  for (const [method, check] of [['initialize', r => assert.equal(r.protocolVersion, '2025-03-26')], ['ping', r => assert.deepEqual(r, {})], ['tools/list', r => { assert.equal(r.tools.length, 4); assert.equal(r.tools[2].inputSchema.properties.max_bytes.maximum, 262144); }]]) {
+  for (const [method, check] of [['initialize', r => assert.equal(r.protocolVersion, '2025-03-26')], ['ping', r => assert.deepEqual(r, {})], ['tools/list', r => { assert.equal(r.tools.length, 11); assert.equal(r.tools[2].inputSchema.properties.max_bytes.maximum, 262144); }]]) {
     const response = await f.mcp({ jsonrpc: '2.0', id: 1, method }); assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'no-store'); assert.equal(response.headers.get('x-content-type-options'), 'nosniff'); check((await response.json()).result);
   }
   for (const method of ['notifications/initialized', 'notifications/test']) { const response = await f.mcp({ jsonrpc: '2.0', method }); assert.equal(response.status, 202); assert.equal(await response.text(), ''); }
   for (const bearer of [token(), 'invalid']) { const response = await f.mcp({}, bearer); assert.equal(response.status, 401); assert.deepEqual(await response.json(), { error: 'unauthorized' }); }
   assert.equal((await fetch(`http://127.0.0.1:${f.internal.address().port}/desktop-mcp`)).status, 405);
   for (const [body, expected] of [['{bad', -32700], [{ method: 'ping' }, -32600], [{ jsonrpc: '2.0', method: 'absent', id: 1 }, -32601]]) assert.equal((await (await f.mcp(body)).json()).error.code, expected);
-  assert.equal((await f.mcp('x'.repeat(262145))).status, 413);
+  assert.equal((await f.mcp('x'.repeat(3145729))).status, 413);
   f.config.desktop.enabled = false;
   code((await (await f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_list_devices' } })).json()).result, 'DESKTOP_NOT_ADMITTED');
   assert.equal(f.published.length, 2);
@@ -479,7 +479,7 @@ test('path/parameter prechecks never forward sensitive or outside paths; remote 
   for (const target of ['/documents/.env', '/documents/.envrc/x', '/documents/.ENV.local', '/documents/.ssh/id', '/documents/key.pem', '/documents/.env/../visible', '/documents/.config/google-chrome/Default/Cookies', '/documents/.mozilla/firefox/profile']) code(await f.call({ path: target }), 'SENSITIVE_PATH_BLOCKED');
   for (const target of ['/documents-other/a', '/documents/../../missing', 'relative', '/documents/a\0b']) code(await f.call({ path: target }), 'PATH_NOT_ALLOWED');
   for (const args of [{}, { path: 1 }, { path: '/documents/a', max_bytes: 262145 }, { path: '/documents/a', start_line: 4, end_line: 3 }, { path: '/documents/a', extra: true }]) code(await f.call(args), 'INVALID_PARAMS');
-  code(await f.call({}, person, 'desktop_write_file'), 'TOOL_NOT_SUPPORTED');
+  code(await f.call({ path: '/documents/a', content: '' }, person, 'desktop_write_file'), 'TOOL_NOT_SUPPORTED');
   const promise = f.call(); const req = await c.next(); const secret = 'PRIVATE-CONTENT-NEVER-LOG';
   c.send({ type: 'rpc_res', reqId: req.reqId, ok: false, error: { code: 'PATH_NOT_ALLOWED', message: secret + token(), retryable: true, stack: 'stack' } });
   const failure = await promise; code(failure, 'PATH_NOT_ALLOWED'); assert.ok(!JSON.stringify(failure).includes(secret));
@@ -558,4 +558,214 @@ test('shutdown cancels outstanding jobs and closes 1001; unsupported remote erro
   assert.deepEqual(await c.next(), { type: 'rpc_cancel', reqId: req.reqId, reason: 'gateway_shutdown' });
   assert.deepEqual(await c.closed, { code: 1001, reason: 'server_shutdown' }); code(await result, 'DEVICE_DISCONNECTED');
   assert.equal(f.relay.registry.size, 0);
+});
+
+async function updateState(client, fields) {
+  client.send({ type: 'state_update', ...fields });
+  const pong = once(client.ws, 'pong'); client.ws.ping(); await pong;
+}
+const stage3 = { capabilities: ['fs.read', 'fs.write', 'desktop.control'], allowedRoots: ['/documents', '/readonly', '/other'], writableRoots: ['/documents', '/other'] };
+
+test('stage 2 compatibility and runtime capability/root updates take effect without reconnecting', async t => {
+  const f = await fixture(t), c = await connect(f.wsUrl);
+  const device = async () => data(await f.call({}, person, 'desktop_list_devices')).devices[0];
+  assert.deepEqual((await device()).writable_roots, []);
+  assert.equal((await device()).writable_roots_count, 0);
+  assert.equal((await device()).desktop_control_enabled, false);
+  const read = f.call(); await respond(c); assert.equal((await read).isError, false);
+  code(await f.call({ path: '/documents/a', content: '' }, person, 'desktop_write_file'), 'TOOL_NOT_SUPPORTED');
+  code(await f.call({}, person, 'desktop_list_windows'), 'DESKTOP_CONTROL_DISABLED');
+  await updateState(c, stage3);
+  assert.deepEqual((await device()).writable_roots, stage3.writableRoots);
+  assert.equal((await device()).writable_roots_count, 2);
+  assert.equal((await device()).desktop_control_enabled, true);
+  let result = f.call({ path: '/documents/a', content: 'updated' }, person, 'desktop_write_file'); await respond(c); assert.equal((await result).isError, false);
+  await updateState(c, { writableRoots: ['/other'] });
+  code(await f.call({ path: '/documents/a', content: '' }, person, 'desktop_write_file'), 'WRITE_ACCESS_DISABLED');
+  await updateState(c, { allowedRoots: ['/documents'] });
+  assert.deepEqual((await device()).writable_roots, []);
+  await updateState(c, { allowedRoots: ['/other'], writableRoots: ['/other'] });
+  result = f.call({ path: '/other/a' }, person, 'desktop_trash_file'); await respond(c); assert.equal((await result).isError, false);
+  await updateState(c, { capabilities: [] });
+  code(await f.call({ path: '/other/a' }), 'TOOL_NOT_SUPPORTED');
+  code(await f.call({ path: '/other/a' }, person, 'desktop_trash_file'), 'TOOL_NOT_SUPPORTED');
+  for (const [name, args] of [['desktop_list_windows', {}], ['desktop_capture_screen', {}], ['desktop_mouse_action', { action: 'click', x: 0, y: 0 }], ['desktop_keyboard_action', { action: 'type_text', text: 'hello' }]]) {
+    code(await f.call(args, person, name), 'DESKTOP_CONTROL_DISABLED');
+  }
+  // Computer use is independent of filesystem roots and fs.read.
+  await updateState(c, { allowedRoots: [], capabilities: ['desktop.control'] });
+  result = f.call({}, person, 'desktop_list_windows'); await respond(c, { windows: [] }); assert.equal((await result).isError, false);
+});
+
+test('hello and state_update reject invalid writable subsets and capability arrays with 4004', async t => {
+  const f = await fixture(t);
+  const invalid = [null, '/documents', [1], [''], ['x'.repeat(1025)], ['/documents\0'], Array(33).fill('/documents'), ['/outside'], ['/documents/subdir']];
+  const changes = [...invalid.map(writableRoots => ({ writableRoots })),
+    ...[null, 'fs.read', [1], ['x'.repeat(129)], Array(33).fill('fs.read')].map(capabilities => ({ capabilities })),
+    { allowedRoots: ['/other'], writableRoots: ['/documents'] }];
+  for (const fields of changes) {
+    const c = await connect(f.wsUrl, { skipHello: true });
+    c.send({ type: 'hello', protocolVersion: 1, deviceId: c.id, deviceName: 'Test', platform: 'linux', arch: 'x64', appVersion: '0.3.0',
+      capabilities: ['fs.read'], allowedRoots: ['/documents'], ...fields });
+    assert.deepEqual(await c.closed, { code: 4004, reason: 'invalid_hello' });
+    const live = await connect(f.wsUrl, { hello: { writableRoots: ['/documents'] } });
+    live.send({ type: 'state_update', ...fields });
+    assert.deepEqual(await live.closed, { code: 4004, reason: 'invalid_hello' });
+  }
+  const roots = Array.from({ length: 32 }, (_, i) => '/' + String(i).padEnd(1023, 'x'));
+  const c = await connect(f.wsUrl, { hello: { allowedRoots: roots, writableRoots: roots, capabilities: Array(32).fill('x'.repeat(128)) } });
+  assert.equal(c.ack.type, 'hello_ack');
+  await updateState(c, { allowedRoots: roots.slice(0, 1) });
+  assert.deepEqual(data(await f.call({}, person, 'desktop_list_devices')).devices[0].writable_roots, roots.slice(0, 1));
+});
+
+test('write tools precheck every allowed path before writable membership and never forward denials', async t => {
+  const f = await fixture(t), c = await connect(f.wsUrl, { hello: stage3 });
+  for (const name of ['desktop_write_file', 'desktop_trash_file']) {
+    for (const [target, expected] of [['/documents/.ssh/key', 'SENSITIVE_PATH_BLOCKED'], ['/readonly/.env', 'SENSITIVE_PATH_BLOCKED'],
+      ['/documents/../../outside', 'PATH_NOT_ALLOWED'], ['/documents-other/a', 'PATH_NOT_ALLOWED'], ['relative', 'PATH_NOT_ALLOWED'],
+      ['/documents/a\0b', 'PATH_NOT_ALLOWED'], ['/readonly/a', 'WRITE_ACCESS_DISABLED']]) {
+      code(await f.call({ path: target, ...(name === 'desktop_write_file' ? { content: 'hello' } : {}) }, person, name), expected);
+    }
+  }
+  for (const [source_path, destination_path, expected] of [
+    ['/documents/a', '/readonly/b', 'WRITE_ACCESS_DISABLED'], ['/readonly/a', '/documents/b', 'WRITE_ACCESS_DISABLED'],
+    ['/documents/a', '/outside/b', 'PATH_NOT_ALLOWED'], ['/outside/a', '/documents/b', 'PATH_NOT_ALLOWED'],
+    ['/documents/.env', '/documents/b', 'SENSITIVE_PATH_BLOCKED'], ['/documents/a', '/other/.env', 'SENSITIVE_PATH_BLOCKED'],
+    ['/readonly/a', '/other/.env', 'SENSITIVE_PATH_BLOCKED'], ['/readonly/a', '/outside/b', 'PATH_NOT_ALLOWED'],
+  ]) code(await f.call({ source_path, destination_path }, person, 'desktop_move_file'), expected);
+  const result = f.call({ source_path: '/documents/a', destination_path: '/other/b' }, person, 'desktop_move_file');
+  const req = await respond(c); assert.equal(req.params.name, 'desktop_move_file'); assert.equal(req.params.arguments.destination_path, '/other/b');
+  assert.equal((await result).isError, false);
+  await updateState(c, { writableRoots: [] });
+  code(await f.call({ path: '/documents/a' }, person, 'desktop_trash_file'), 'WRITE_ACCESS_DISABLED');
+  await updateState(c, { allowedRoots: [] });
+  code(await f.call({ path: '/documents/a' }, person, 'desktop_trash_file'), 'NO_ALLOWED_ROOTS');
+});
+
+test('Windows write roots match case-insensitively and preserve directory boundaries', async t => {
+  const f = await fixture(t), c = await connect(f.wsUrl, { hello: { platform: 'win32', capabilities: ['fs.write'], allowedRoots: ['C:\\Docs', 'D:\\ReadOnly'], writableRoots: ['C:\\Docs'] } });
+  const result = f.call({ source_path: 'c:\\docs\\a', destination_path: 'C:/Docs/b' }, person, 'desktop_move_file'); await respond(c); assert.equal((await result).isError, false);
+  for (const [target, expected] of [['D:\\ReadOnly\\b', 'WRITE_ACCESS_DISABLED'], ['C:\\DocsOther\\b', 'PATH_NOT_ALLOWED'], ['C:\\Docs\\..\\outside', 'PATH_NOT_ALLOWED'], ['C:\\Docs\\.env', 'SENSITIVE_PATH_BLOCKED']]) {
+    code(await f.call({ path: target, content: '' }, person, 'desktop_write_file'), expected);
+  }
+});
+
+test('Windows sensitive aliases are blocked for writes, both move endpoints and trash without forwarding', async t => {
+  const roots = ['C:\\Users\\demo'];
+  const f = await fixture(t), c = await connect(f.wsUrl, { hello: {
+    platform: 'win32', capabilities: ['fs.write'], allowedRoots: roots, writableRoots: roots,
+  } });
+  const forwarded = [];
+  c.ws.on('message', bytes => forwarded.push(JSON.parse(bytes)));
+  for (const alias of ['.npmrc.', '.npmrc ', 'secret.key.', 'secret.key ', 'secret.pem ', '.ssh.', '.ssh./id_rsa',
+    '.npmrc:stream', '.npmrc::$DATA', '.npmrc. :stream']) {
+    for (const target of [`C:\\Users\\demo\\${alias.replaceAll('/', '\\')}`, `c:/USERS/DEMO/${alias.toUpperCase()}`]) {
+      for (const [name, args] of [
+        ['desktop_write_file', { path: target, content: 'hello' }],
+        ['desktop_move_file', { source_path: target, destination_path: 'C:/Users/demo/safe.txt' }],
+        ['desktop_move_file', { source_path: 'C:/Users/demo/safe.txt', destination_path: target }],
+        ['desktop_trash_file', { path: target }],
+      ]) code(await f.call(args, person, name), 'SENSITIVE_PATH_BLOCKED');
+    }
+  }
+  const pong = once(c.ws, 'pong'); c.ws.ping(); await pong;
+  assert.deepEqual(forwarded, []);
+});
+
+test('all seven new tools traverse MCP with correct deadlines, unchanged arguments and sanitized audit', async t => {
+  const f = await fixture(t), c = await connect(f.wsUrl, { hello: stage3 });
+  const privateText = 'KEYBOARD-CONTENT-NEVER-LOG';
+  for (const [name, args, timeoutMs] of [
+    ['desktop_write_file', { path: '/documents/a', content: 'FILE-CONTENT-NEVER-LOG', mode: 'append', create_parents: true, reason: 'WRITE-REASON-NEVER-LOG' }, 120000],
+    ['desktop_move_file', { source_path: '/documents/a', destination_path: '/other/b', overwrite: true }, 120000],
+    ['desktop_trash_file', { path: '/other/b' }, 120000],
+    ['desktop_list_windows', { include_minimized: true }, 30000],
+    ['desktop_capture_screen', { max_dimension: 1440, quality: 75, display_id: 'primary' }, 30000],
+    ['desktop_mouse_action', { action: 'drag', x: 0, y: 1.5, to_x: 300, to_y: 400 }, 30000],
+    ['desktop_keyboard_action', { action: 'type_text', text: privateText }, 30000],
+  ]) {
+    const response = f.mcp({ jsonrpc: '2.0', id: name, method: 'tools/call', params: { name, arguments: { ...args, device_id: c.id } } });
+    const req = await c.next(); assert.equal(req.timeoutMs, timeoutMs); assert.deepEqual(req.params, { name, arguments: { ...args, device_id: c.id } });
+    c.send({ type: 'rpc_res', reqId: req.reqId, ok: true, data: { marker: name } });
+    const result = (await (await response).json()).result;
+    assert.equal(result.isError, false); assert.equal(data(result).device_id, c.id); assert.equal(data(result).marker, name);
+  }
+  for (const [name, args] of [['desktop_mouse_action', { action: 'drag', x: 1, y: 2 }], ['desktop_mouse_action', { action: 'scroll', delta_y: 0 }],
+    ['desktop_keyboard_action', { action: 'type_text' }], ['desktop_keyboard_action', { action: 'key_press', key: 'c', modifiers: ['invalid'] }]]) {
+    code((await (await f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).json()).result, 'INVALID_PARAMS');
+  }
+  const logs = JSON.stringify(f.audit);
+  for (const value of [privateText, 'FILE-CONTENT-NEVER-LOG', 'WRITE-REASON-NEVER-LOG', '/documents', '/other']) assert.ok(!logs.includes(value));
+  for (const record of f.audit.filter(record => record.event === 'call')) {
+    assert.deepEqual(Object.keys(record).sort(), ['at', 'event', 'unionId', 'deviceId', 'tool', 'reqId', 'durationMs', 'status', 'errorCode'].sort());
+  }
+});
+
+test('screen MCP results carry image then metadata, preserve routing, and never log base64', async t => {
+  const f = await fixture(t), c = await connect(f.wsUrl, { hello: stage3 });
+  for (const mime_type of ['image/jpeg', 'image/png', 'image/webp']) {
+    const response = f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_capture_screen' } });
+    const req = await c.next();
+    const metadata = { display_id: 'main', width: 1512, height: 982, image_width: 1440, image_height: 935, scale_factor: 2, mime_type };
+    const image_base64 = Buffer.from('SCREEN-CONTENT-NEVER-LOG').toString('base64');
+    c.send({ type: 'rpc_res', reqId: req.reqId, ok: true, data: { ...metadata, image_base64 } });
+    const result = (await (await response).json()).result;
+    assert.equal(result.isError, false); assert.equal(result.content.length, 2);
+    assert.deepEqual(result.content[0], { type: 'image', data: image_base64, mimeType: mime_type });
+    const returned = JSON.parse(result.content[1].text);
+    assert.deepEqual(returned, { ...metadata, device_id: c.id, device_name: 'Test computer', _meta: returned._meta });
+    assert.equal(returned._meta.device_id, c.id);
+    assert.ok(!result.content[1].text.includes(image_base64)); assert.ok(!Object.hasOwn(returned, 'image_base64'));
+    assert.ok(!JSON.stringify(f.audit).includes(image_base64));
+  }
+});
+
+test('large UTF-8 writes cross MCP; exactly 4 MiB incoming frames work and oversized outgoing frames fail safely', async t => {
+  const f = await fixture(t), c = await connect(f.wsUrl, { hello: stage3 });
+  const content = '文'.repeat(699050) + 'ab'; assert.equal(Buffer.byteLength(content), 2097152);
+  const response = f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_write_file', arguments: { path: '/documents/a', content } } });
+  const write = await c.next(); assert.equal(write.params.arguments.content, content);
+  c.send({ type: 'rpc_res', reqId: write.reqId, ok: true, data: { written_bytes: 2097152 } });
+  assert.equal(data((await (await response).json()).result).written_bytes, 2097152);
+  code((await (await f.mcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'desktop_write_file', arguments: { path: '/documents/a', content: content + 'x' } } })).json()).result, 'INVALID_PARAMS');
+  const screen = f.call({}, person, 'desktop_capture_screen'); const req = await c.next();
+  const frame = { type: 'rpc_res', reqId: req.reqId, ok: true, data: { mime_type: 'image/png', image_base64: '' } };
+  // Keep base64 length divisible by four; pad the JSON with insignificant whitespace.
+  frame.data.image_base64 = 'a'.repeat(Math.floor((4194304 - Buffer.byteLength(JSON.stringify(frame))) / 4) * 4);
+  const json = JSON.stringify(frame), wire = json + ' '.repeat(4194304 - Buffer.byteLength(json));
+  assert.equal(Buffer.byteLength(wire), 4194304); c.ws.send(wire);
+  const result = await screen;
+  assert.equal(result.content[0].data, frame.data.image_base64); assert.ok(result.content[1].text.length < 1000);
+  assert.ok(JSON.stringify(f.audit).length < 3000);
+  code(await f.call({ path: '/documents/a', content: '\n'.repeat(2097152) }, person, 'desktop_write_file'), 'PAYLOAD_TOO_LARGE');
+  assert.equal(f.relay.registry.get(person.unionId).get(c.id).inFlight.size, 0);
+});
+
+test('write/control deadline overrides cancel requests, ignore late replies and release slots', async t => {
+  const f = await fixture(t, { timing: { write: 60, control: 80 } }), c = await connect(f.wsUrl, { hello: stage3 });
+  for (const [name, args, timeoutMs] of [['desktop_write_file', { path: '/documents/a', content: '' }, 60], ['desktop_move_file', { source_path: '/documents/a', destination_path: '/other/b' }, 60],
+    ['desktop_trash_file', { path: '/documents/a' }, 60], ['desktop_capture_screen', {}, 80]]) {
+    const result = f.call(args, person, name), req = await c.next(); assert.equal(req.timeoutMs, timeoutMs);
+    assert.deepEqual(await c.next(), { type: 'rpc_cancel', reqId: req.reqId, reason: 'timeout' }); code(await result, 'TOOL_TIMEOUT');
+    c.send({ type: 'rpc_res', reqId: req.reqId, ok: true, data: { ignored: true } });
+    assert.equal(f.relay.registry.get(person.unionId).get(c.id).inFlight.size, 0);
+  }
+  const result = f.call({}, person, 'desktop_list_windows'); await respond(c); assert.equal((await result).isError, false);
+});
+
+test('all stage 3 remote error codes survive the WS-to-MCP boundary without private details', async t => {
+  const f = await fixture(t), c = await connect(f.wsUrl, { hello: stage3 });
+  for (const errorCode of ['WRITE_ACCESS_DISABLED', 'DESKTOP_CONTROL_DISABLED', 'USER_REJECTED', 'USER_STOPPED', 'PERMISSION_REQUIRED', 'FILE_EXISTS', 'UNSUPPORTED_PLATFORM']) {
+    const writing = ['WRITE_ACCESS_DISABLED', 'USER_REJECTED', 'FILE_EXISTS'].includes(errorCode);
+    const response = f.mcp({ jsonrpc: '2.0', id: errorCode, method: 'tools/call', params: {
+      name: writing ? 'desktop_write_file' : 'desktop_capture_screen', arguments: writing ? { path: '/documents/a', content: '' } : {},
+    } });
+    const req = await c.next();
+    c.send({ type: 'rpc_res', reqId: req.reqId, ok: false, error: { code: errorCode, message: 'PRIVATE-REMOTE-DETAIL', stack: 'PRIVATE-STACK' } });
+    const result = (await (await response).json()).result; code(result, errorCode);
+    assert.ok(!JSON.stringify(result).includes('PRIVATE-'));
+    assert.equal(f.audit.at(-1).errorCode, errorCode); assert.equal(f.audit.at(-1).status, 'error');
+  }
+  assert.ok(!JSON.stringify(f.audit).includes('PRIVATE-'));
 });

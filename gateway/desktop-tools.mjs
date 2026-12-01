@@ -26,23 +26,50 @@ export const errors = {
   TOOL_TIMEOUT: '等待本机响应超时（已自动取消），请缩小范围或稍后重试。',
   CONCURRENCY_LIMIT_EXCEEDED: '本机并发请求数已达上限，请等待当前操作完成后再试。',
   INTERNAL_ERROR: '执行过程中发生内部错误（不回传敏感详情）。',
+  WRITE_ACCESS_DISABLED: '该授权目录目前为只读模式，请在桌面端本机访问设置中将该目录切换为「可读写」后再试。',
+  DESKTOP_CONTROL_DISABLED: '桌面端尚未开启「本机桌面操控」总开关（默认关闭），请提醒用户在桌面端设置中手动开启并完成系统权限授权后再试。',
+  PERMISSION_REQUIRED: '桌面端缺少必要的系统权限（如 macOS 辅助功能或屏幕录制权限），请提醒用户在桌面端本机访问设置中完成授权后再试。',
+  USER_REJECTED: '用户拒绝了本次本机操作请求，请停止该操作并尊重用户决定，不要重复弹窗。',
+  USER_STOPPED: '用户已触发桌面操控一键急停，操控已立即中断，请停止后续桌面操作并告知用户。',
+  FILE_EXISTS: '目标文件已存在且当前调用禁止覆盖。',
+  UNSUPPORTED_PLATFORM: '当前桌面设备操作系统暂不支持此操作。',
 };
 export function failure(code, details) {
   if (!Object.hasOwn(errors, code)) code = 'INTERNAL_ERROR';
   return { isError: true, content: [{ type: 'text', text: `[${code}] ${errors[code]}` },
     ...(details ? [{ type: 'text', text: JSON.stringify(details) }] : [])] };
 }
-export const success = data => ({ isError: false, content: [{ type: 'text', text: JSON.stringify(data) }] });
+export function success(data, toolName) {
+  if (toolName === 'desktop_capture_screen' && typeof data.image_base64 === 'string' && data.image_base64.length
+    && ['image/jpeg', 'image/png', 'image/webp'].includes(data.mime_type)) {
+    const { image_base64, ...metadata } = data;
+    return { isError: false, content: [{ type: 'image', data: image_base64, mimeType: data.mime_type },
+      { type: 'text', text: JSON.stringify(metadata) }] };
+  }
+  return { isError: false, content: [{ type: 'text', text: JSON.stringify(data) }] };
+}
+function validValue(rule, value) {
+  if (rule.type === 'array') {
+    return Array.isArray(value) && value.length <= (rule.maxItems ?? Infinity) && value.every(item => validValue(rule.items, item));
+  }
+  if (rule.type === 'integer' ? !Number.isSafeInteger(value) : typeof value !== rule.type) return false;
+  if (rule.enum && !rule.enum.includes(value)) return false;
+  if (typeof value === 'string' && (value.length < (rule.minLength ?? 0) || value.length > (rule.maxLength ?? Infinity))) return false;
+  if (typeof value === 'number' && (!Number.isFinite(value) || value < (rule.minimum ?? -Infinity) || value > (rule.maximum ?? Infinity))) return false;
+  return true;
+}
 export function validArguments(schema, args) {
   if (!object(args) || (schema.required || []).some(key => !Object.hasOwn(args, key))) return false;
   for (const [key, value] of Object.entries(args)) {
-    const rule = schema.properties[key];
     if (!Object.hasOwn(schema.properties, key)) return false;
-    if (rule.type === 'integer' ? !Number.isSafeInteger(value) : typeof value !== rule.type) return false;
-    if (rule.enum && !rule.enum.includes(value)) return false;
-    if (typeof value === 'string' && (value.length < (rule.minLength || 0) || value.length > (rule.maxLength || Infinity))) return false;
-    if (typeof value === 'number' && (value < (rule.minimum ?? -Infinity) || value > (rule.maximum ?? Infinity))) return false;
+    if (!validValue(schema.properties[key], value)) return false;
   }
+  if (args.content !== undefined && Buffer.byteLength(args.content, 'utf8') > 2097152) return false;
+  if (['move', 'click', 'double_click', 'right_click', 'drag'].includes(args.action)
+    && !['x', 'y', ...(args.action === 'drag' ? ['to_x', 'to_y'] : [])].every(key => Number.isFinite(args[key]))) return false;
+  if (args.action === 'scroll' && (!(args.delta_x || args.delta_y) || (args.x === undefined) !== (args.y === undefined))) return false;
+  if (args.action === 'type_text' && args.text === undefined) return false;
+  if (args.action === 'key_press' && args.key === undefined) return false;
   return args.end_line === undefined || args.end_line >= (args.start_line ?? 1);
 }
 
@@ -52,8 +79,13 @@ export function precheck(target, roots, platform) {
   if (target === undefined) return null;
   const win = platform === 'win32', paths = win ? path.win32 : path.posix;
   if (target.includes('\0') || (win ? !/^[a-z]:[\\/]/i.test(target) : !paths.isAbsolute(target))) return 'PATH_NOT_ALLOWED';
-  const normalized = paths.normalize(target), slash = normalized.replaceAll('\\', '/').toLowerCase();
-  const segments = target.replaceAll('\\', '/').toLowerCase().split('/');
+  const normalized = paths.normalize(target);
+  // Windows aliases must match the same sensitive rules as their base names.
+  // Keep the drive colon, but strip ADS suffixes before trailing dots/spaces.
+  const sensitiveSegments = value => value.replaceAll('\\', '/').toLowerCase().split('/').map((part, index) =>
+    win && !(index === 0 && /^[a-z]:$/.test(part)) ? part.split(':', 1)[0].replace(/[. ]+$/, '') : part);
+  const slash = sensitiveSegments(normalized).join('/');
+  const segments = sensitiveSegments(target);
   if (segments.some(part => part.startsWith('.env') || ['.ssh', '.aws', '.gnupg', '.kube', '.git-credentials', '.npmrc', '.pypirc', '.netrc'].includes(part)
       || /\.(pem|key|p12|pfx|jks|kdbx)$/.test(part))
     || /(?:^|\/)\.docker\/config\.json(?:\/|$)/.test(slash)

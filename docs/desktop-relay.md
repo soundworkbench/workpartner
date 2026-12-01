@@ -781,3 +781,132 @@
 3. **容器侧接入**：阶段 2 仅接入 Claude Code（`headersHelper` 按需读取令牌文件，不导出到环境变量）；Codex 待确认动态 Header 支持后再补。
 4. **`.env` 黑名单**：阶段 2 拦截路径任一段以 `.env` 开头的文件或目录（含 `.env.*`、`.envrc` 等），不做豁免。
 5. **退出登录**：默认只退出当前设备（断开本机 WSS、清理本地凭据与 Cookie）；另提供「退出所有桌面设备」，调用 `POST /_wp/api/desktop/revoke-all`。
+
+---
+
+## 11. 阶段 3 增量契约：可写目录与桌面操控
+
+本节为阶段 3 三端对齐契约。与前文阶段 2 的工具范围、能力名称、大小和超时限制不一致时，以本节为准。协议版本仍为 `1`，认证、同人隔离、多设备路由、并发限制及取消帧结构沿用阶段 2。网关实现仅涉及 `gateway/`；容器接入与桌面执行由对应端独立实现。
+
+### 11.1 能力、可写目录与动态更新
+
+能力名称为 `fs.read`（原有只读工具）、`fs.write`（写入、移动、回收站）、`desktop.control`（窗口、截屏、鼠标、键盘），不使用阶段 2 展望中的 `screen.capture` 或 `app.script` 代替桌面操控能力。
+
+`hello` 保留全部原有必填字段，新增可选 `writableRoots: string[]`，省略等同于 `[]`。`allowedRoots` 与 `writableRoots` 均最多 32 项，每项长度 `1..1024`，不得含 NUL。桌面端上报规范化目录；`writableRoots` 必须是 `allowedRoots` 的**数组元素子集**（规范化字符串精确相等，不是任意嵌套子目录）。非法值或非子集关闭连接：`4004 invalid_hello`。
+
+```json
+{
+  "type": "hello",
+  "protocolVersion": 1,
+  "deviceId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+  "deviceName": "Demo computer",
+  "platform": "darwin",
+  "arch": "arm64",
+  "appVersion": "0.3.0",
+  "capabilities": ["fs.read", "fs.write", "desktop.control"],
+  "allowedRoots": ["/Users/demo/Documents", "/Users/demo/Downloads"],
+  "writableRoots": ["/Users/demo/Documents"]
+}
+```
+
+`state_update` 在原有 `deviceName`、`allowedRoots`、`preferred`、`active` 外，接受可选 `writableRoots` 和 `capabilities`：
+
+- `capabilities` 在 `hello` 与 `state_update` 中使用同一校验：字符串数组，最多 32 项，每项长度不超过 128。允许未知能力名，以支持未来扩展。
+- 同时更新两组目录时，按更新后的 `allowedRoots` 校验 `writableRoots`；仅更新 `writableRoots` 时，按当前 `allowedRoots` 校验。
+- 仅更新 `allowedRoots` 时，自动剔除当前 `writableRoots` 中不再存在的元素。省略 `capabilities` 保留当前能力，传 `[]` 清空能力。
+- 所有字段先校验再更新；非法更新同样以 `4004 invalid_hello` 关闭。成功更新立即影响后续请求，无需重连。
+- 已转发的操作仍由桌面端负责权限复核、取消和急停。网关不代替桌面端执行系统权限授权或人工二次确认。
+
+`desktop_list_devices` 每台设备新增：
+
+| 字段 | 类型与含义 |
+| --- | --- |
+| `writable_roots` | 当前 `writableRoots` 数组 |
+| `writable_roots_count` | 当前可写目录数 |
+| `desktop_control_enabled` | 当前是否声明 `desktop.control` |
+
+阶段 2 桌面端仅声明 `["fs.read"]`、不传 `writableRoots` 时仍可正常连接和使用所有原有只读工具；新增字段返回 `[]`、`0`、`false`。
+
+### 11.2 新增工具与参数
+
+`tools/list` 返回原有 4 个工具及以下 7 个工具。各工具均为 `additionalProperties: false`；可选 `device_id` 均为长度 `1..64` 的字符串。下表列出完整参数约束，机器可读定义见 [`gateway/desktop-tools.json`](../gateway/desktop-tools.json)。默认值声明在 schema 中，网关校验后原样转发参数，由桌面端应用省略参数的默认值。
+
+| 工具 | 必填参数 | 其他参数与默认值 |
+| --- | --- | --- |
+| `desktop_write_file` | `path`：字符串 `1..1024`；`content`：字符串，`maxLength: 2097152`，另按 UTF-8 校验不超过 2097152 字节，允许空文本 | `mode`：`overwrite`（默认）/`create_only`/`append`；`create_parents`：布尔，默认 `false`；`reason`：可选字符串 `1..200`；`device_id` |
+| `desktop_move_file` | `source_path`、`destination_path`：字符串 `1..1024` | `overwrite`：布尔，默认 `false`；`reason`：可选字符串 `1..200`；`device_id` |
+| `desktop_trash_file` | `path`：字符串 `1..1024` | `reason`：可选字符串 `1..200`；`device_id`。只移入回收站，绝不永久删除 |
+| `desktop_list_windows` | 无 | `include_minimized`：布尔，默认 `false`；`device_id` |
+| `desktop_capture_screen` | 无 | `display_id`：字符串 `1..64`，省略使用主屏；`max_dimension`：整数 `320..1920`，默认 `1440`；`quality`：整数 `30..95`，默认 `75`；`device_id` |
+| `desktop_mouse_action` | `action`：`move`/`click`/`double_click`/`right_click`/`drag`/`scroll` | `x`、`y`、`to_x`、`to_y`：有限数字 `0..32768`（逻辑坐标，允许小数）；`delta_x`、`delta_y`：整数 `-5000..5000`；`device_id` |
+| `desktop_keyboard_action` | `action`：`type_text`/`key_press` | `text`：字符串 `1..2000`；`key`：字符串 `1..64`；`modifiers`：最多 4 项的字符串数组，元素只能为 `command`/`control`/`alt`/`shift`，仅 `key_press` 生效；`device_id` |
+
+额外条件校验：
+
+- `move`、`click`、`double_click`、`right_click` 必须有 `x`、`y`；`drag` 必须有 `x`、`y`、`to_x`、`to_y`。
+- `scroll` 至少有一个非零 `delta_x` 或 `delta_y`；坐标可以省略，提供时 `x`、`y` 必须成对。
+- `type_text` 必须有 `text`；`key_press` 必须有 `key`（例如 `Return`、`Escape`、`Tab`、`Space`、`Backspace`、方向键名称、`c`、`v`）。
+- 拒绝非有限数字（包括 `NaN`、`Infinity`）、错误类型、越界值、未知参数和非法修饰键。参数错误返回 `INVALID_PARAMS`。
+
+### 11.3 网关门禁与桌面端授权边界
+
+| 工具类别 | 能力门禁 | 路径预检 |
+| --- | --- | --- |
+| 只读 | 缺少 `fs.read` 返回 `TOOL_NOT_SUPPORTED` | 沿用 `precheck(path, allowedRoots, platform)`；搜索省略路径时仍要求授权目录非空 |
+| 写入、移动、回收站 | **先检查** `fs.write`，缺失统一返回 `TOOL_NOT_SUPPORTED`，包括阶段 2 客户端 | 对所有相关路径先检查 `allowedRoots` 与敏感路径规则，再检查 `writableRoots`；允许读取但不可写返回 `WRITE_ACCESS_DISABLED` |
+| 桌面操控 | 缺少 `desktop.control` 返回 `DESKTOP_CONTROL_DISABLED` | 不做文件路径预检，不要求文件授权目录或 `fs.read` |
+
+移动操作的源、目标两端都须通过可读预检并位于可写目录；任何一端越界、命中敏感路径或只读都会拒绝。空授权目录返回 `NO_ALLOWED_ROOTS`，白名单外路径返回 `PATH_NOT_ALLOWED`，敏感路径返回 `SENSITIVE_PATH_BLOCKED`，均不发送 RPC。Windows 路径匹配沿用不区分大小写的词法检查与目录边界检查。
+
+网关只做词法预检。桌面端仍负责 `realpath`、符号链接、创建目标的父目录校验、最终权限检查与人工二次确认。三个写删工具必须在桌面端向用户确认，`reason` 可用于说明操作目的；拒绝后不得反复弹窗。桌面操控总开关默认关闭，需要用户手动开启并完成系统授权；急停应立即中断本机操作。
+
+### 11.4 传输上限、超时与取消
+
+- WebSocket 单帧上限改为 **4194304 字节（4 MiB）**；`hello_ack.maxFrameBytes` 返回 `4194304`。超限入站消息以 `1009` 关闭，超限出站 RPC 返回 `PAYLOAD_TOO_LARGE` 并释放请求槽位。
+- MCP HTTP 请求体上限改为 **3145728 字节（3 MiB）**，按接收字节累积，超限返回 HTTP `413` / `PAYLOAD_TOO_LARGE`。
+- 写入文本本身最多 **2097152 UTF-8 字节（2 MiB）**；JSON 转义后的完整请求仍受 HTTP/WS 上限约束。例如大量换行符会使 JSON 请求增大，不保证所有 2 MiB 文本均能装入 3 MiB 请求体。
+
+| 工具 | `rpc_req.timeoutMs` 默认值 | 测试用 `timing` 覆盖键 |
+| --- | --- | --- |
+| `desktop_list_dir`、`desktop_read_file` | `15000` | `call` |
+| `desktop_search_files` | `20000` | `search` |
+| `desktop_write_file`、`desktop_move_file`、`desktop_trash_file` | `120000`（含人工确认等待） | `write` |
+| 四个桌面操控工具 | `30000` | `control` |
+
+超时继续发送 `rpc_cancel`（`reason: "timeout"`）、返回 `TOOL_TIMEOUT` 并释放并发槽位；忽略迟到响应。调用方断开、设备断线、网关关闭的取消规则沿用阶段 2。网关不会自动重试操作。
+
+### 11.5 截屏多模态响应
+
+`desktop_capture_screen` 的桌面 `rpc_res.data` 约定包含 `display_id`、`width`、`height`、`image_width`、`image_height`、`scale_factor`、`mime_type`、`image_base64`。逻辑屏幕尺寸与输出图片尺寸分别保留，供后续坐标换算。
+
+当 `image_base64` 是非空字符串且 `mime_type` 为 `image/jpeg`、`image/png` 或 `image/webp` 时，MCP 成功结果为：
+
+```json
+{
+  "isError": false,
+  "content": [
+    { "type": "image", "data": "<base64>", "mimeType": "image/jpeg" },
+    { "type": "text", "text": "<JSON metadata without image_base64>" }
+  ]
+}
+```
+
+文本元数据保留屏幕字段、`mime_type` 及网关补充的 `device_id`、`device_name`、`_meta` 路由信息，**剥离 `image_base64`**，不重复传输图片。其他工具，以及缺少有效图片字段的截屏结果，仍返回原有单个 JSON 文本块格式。
+
+### 11.6 新增错误码与日志
+
+保留阶段 2 全部错误码，新增下列固定用户提示。桌面通过 `rpc_res.error.code` 返回这些错误时，网关原码转换为 MCP `isError: true`，不回传桌面提供的自定义消息、堆栈或其他私有详情。
+
+| 错误码 | 固定提示 |
+| --- | --- |
+| `WRITE_ACCESS_DISABLED` | 该授权目录目前为只读模式，请在桌面端本机访问设置中将该目录切换为「可读写」后再试。 |
+| `DESKTOP_CONTROL_DISABLED` | 桌面端尚未开启「本机桌面操控」总开关（默认关闭），请提醒用户在桌面端设置中手动开启并完成系统权限授权后再试。 |
+| `PERMISSION_REQUIRED` | 桌面端缺少必要的系统权限（如 macOS 辅助功能或屏幕录制权限），请提醒用户在桌面端本机访问设置中完成授权后再试。 |
+| `USER_REJECTED` | 用户拒绝了本次本机操作请求，请停止该操作并尊重用户决定，不要重复弹窗。 |
+| `USER_STOPPED` | 用户已触发桌面操控一键急停，操控已立即中断，请停止后续桌面操作并告知用户。 |
+| `FILE_EXISTS` | 目标文件已存在且当前调用禁止覆盖。 |
+| `UNSUPPORTED_PLATFORM` | 当前桌面设备操作系统暂不支持此操作。 |
+
+工具调用审计只记录 `tool`、`reqId`、`durationMs`、`status`、`errorCode`，沿用既有日志外层时间、事件和身份字段（`at`、`event`、`unionId`、`deviceId`）；连接日志保留 `closeCode`。严禁记录 `image_base64`、键盘输入 `text`、写入 `content`、`reason`、路径、目录白名单或原始请求/响应。新增能力不会扩大日志内容范围。
+
+阶段 3 网关验证命令：`node --test gateway/tests/*.test.mjs`。专项测试为 `desktop-tools.test.mjs`、`desktop-relay.test.mjs`、`desktop-mcp.test.mjs`，覆盖旧端兼容、动态权限、参数与路径门禁、传输边界、默认/覆盖超时、图片分离、日志内容保护和错误码端到端透传。
