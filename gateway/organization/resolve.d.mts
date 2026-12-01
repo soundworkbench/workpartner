@@ -72,7 +72,7 @@ export interface Organization {
   bridge: { template: string; upgradeKeys?: { key: string; from?: (string | number | boolean)[] }[] };
   tools?: { legacyRollout?: string };
   myKey: { allow: string[]; publicBaseUrl: string; revealSeconds: number };
-  features: { myKey: boolean; feishuAuthorization: boolean; feishuOnboarding: boolean; marketSkills: boolean; autoTitle: boolean; preview: boolean; orca: { enabled: boolean; users: string[]; port: number } };
+  features: { myKey: boolean; feishuAuthorization: boolean; feishuOnboarding: boolean; marketSkills: boolean; autoTitle: boolean; preview: boolean; orca: { enabled: boolean; users: string[]; port: number }; sleep: SleepConfig };
   extensions: { configFiles: string[]; gatewayModule: string };
   dataTools?: { catalog: string; blockedPrefixes?: string[]; legacyPassthrough?: string[]; usageAliases?: string[]; provider: {
     origin: string; tokenFile: string; orgIdEnvironment: string; orgSlugEnvironment: string;
@@ -117,3 +117,8 @@ export interface OAuthMcpEntry {
 export function oauthMcpConfig(entries: unknown): OAuthMcpEntry[];
 export function oauthMcpAllowed(entry: OAuthMcpEntry, user?: string | { slug?: string; unionId?: string }): boolean;
 export function oauthMcpEnvValue(entries: OAuthMcpEntry[] | undefined, user?: string | { slug?: string; unionId?: string }): string | null;
+export interface SleepConfig {
+  enabled: boolean; users: string[]; exclude: string[]; idleReapMinutes: number; webSleepMinutes: number;
+  deepSleepDays: number; noBridgeDeepSleepHours: number; scanIntervalMinutes: number;
+}
+export function sleepEnabledFor(config: SleepConfig | undefined, user?: string | { slug?: string }): boolean;

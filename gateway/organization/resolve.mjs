@@ -115,6 +115,14 @@ export function oauthMcpEnvValue(entries, user) {
   return enabled.length ? JSON.stringify(enabled) : null;
 }
 
+/** Whether organization sleep policy applies to this user. */
+export function sleepEnabledFor(sleepConfig, user) {
+  const slug = typeof user === 'string' ? user : user?.slug;
+  if (!sleepConfig?.enabled || !slug || !Array.isArray(sleepConfig.users)) return false;
+  return (sleepConfig.users.includes('*') || sleepConfig.users.includes(slug))
+    && !(Array.isArray(sleepConfig.exclude) && sleepConfig.exclude.includes(slug));
+}
+
 /** Read non-secret release data without requiring deployment endpoints during a build. */
 export function organizationData(environment = process.env) {
   const directory = environment.WORKPARTNER_ORG_DIR ? resolve(environment.WORKPARTNER_ORG_DIR) : fileURLToPath(new URL('../../org/default/', import.meta.url));
@@ -124,6 +132,7 @@ export function organizationData(environment = process.env) {
   // convention for the structured Orca feature while keeping one canonical
   // validated shape for consumers.
   if (data.features?.orca === false) data.features.orca = { enabled: false, users: [], port: 6768 };
+  if (data.features?.sleep === false) data.features.sleep = structuredClone(defaults.features.sleep);
   for (const resources of Object.values(data.runtime.k8s?.userResources ?? {})) {
     if (resources && ['tier', 'tasks', 'taskMemoryMiB'].some(key => Object.hasOwn(resources, key))) {
       Object.assign(resources, taskTier(resources));
@@ -147,6 +156,17 @@ export function organizationData(environment = process.env) {
     || orca.users.some(value => typeof value !== 'string' || (value !== '*' && !/^[a-zA-Z0-9_-]+$/.test(value)))
     || !Number.isInteger(orca.port) || orca.port < 1 || orca.port > 65535) {
     throw new Error('Invalid features.orca configuration');
+  }
+  const sleep = data.features?.sleep;
+  const positive = value => Number.isSafeInteger(value) && value > 0;
+  if (!sleep || typeof sleep !== 'object' || Array.isArray(sleep)
+    || typeof sleep.enabled !== 'boolean'
+    || !Array.isArray(sleep.users) || sleep.users.some(value => typeof value !== 'string' || !value.trim())
+    || !Array.isArray(sleep.exclude) || sleep.exclude.some(value => typeof value !== 'string' || !value.trim())
+    || !positive(sleep.idleReapMinutes) || !positive(sleep.webSleepMinutes)
+    || !positive(sleep.deepSleepDays) || !positive(sleep.noBridgeDeepSleepHours)
+    || !positive(sleep.scanIntervalMinutes)) {
+    throw new Error('Invalid features.sleep configuration');
   }
   const dnsNdots = data.runtime.k8s?.dnsNdots;
   if (dnsNdots !== undefined && (!Number.isInteger(dnsNdots) || dnsNdots < 1 || dnsNdots > 15)) {

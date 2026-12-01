@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { oauthMcpEnvValue } from "./organization/resolve.mjs";
+import { oauthMcpEnvValue, sleepEnabledFor } from "./organization/resolve.mjs";
 
 export const AIONUI_PORT = 25808;
 export const NEXT_PREFIX = "workpartner-next-";
@@ -108,7 +108,8 @@ const bridgeTurnScript = `(${bridgeTurnReader.toString()})()`;
  * @param o.now 当前毫秒数（测试用）
  */
 export function createAionui(o) {
-  const { runtime, sleep = sleepFor, log = console.log, now = Date.now } = o;
+  const { runtime, log = console.log, now = Date.now } = o;
+  const delay = typeof o.sleep === 'function' ? o.sleep : sleepFor;
   const owns = o.owns || (() => true);
   const maxJobs = o.maxJobs ?? 2;
   const resetBackoffMs = o.resetBackoffMs ?? 60000;
@@ -129,6 +130,13 @@ export function createAionui(o) {
   const lastBusyAt = new Map();   // slug -> 最近一次查到忙的时间；与这次间隔超过 newRoundGapMs 说明中间没人访问，算新一轮
   const updating = new Set();     // slug -> 进行中的任务在替换或重启已有容器（页面显示“正在更新”）
   const forcePending = new Map(); // slug -> 判定强制重建的时间：任务已满还没起任务；有空位时直接重建、不再重查；超过 newRoundGapMs 作废，回到正常判断
+  const wakingSlugs = new Set();
+  const lightWaking = new Map();
+  const localSleepActivity = new Map();
+  const activity = o.sleepActivity || { lastWebAt: slug => {
+    if (!localSleepActivity.has(slug)) localSleepActivity.set(slug, now());
+    return localSleepActivity.get(slug);
+  } };
 
   async function ensureNetwork(slug) {
     await runtime.ensureIsolation(slug);
@@ -145,7 +153,7 @@ export function createAionui(o) {
     for (let i = 0; i < 240; i++) {
       const status = await call(address, "GET", "/api/auth/status").then((r) => r.status, () => 0);
       if (status && status < 500) return true;
-      await sleep(250);
+      await delay(250);
     }
     return false;
   }
@@ -200,6 +208,14 @@ export function createAionui(o) {
         stale = true;
       }
     }
+    const sleepEnabled = sleepEnabledFor(o.sleep, typeof user === 'string' ? { slug: user } : user);
+    const expectedSleep = info.exists && sleepEnabled
+      ? [`WP_SLEEP_ENABLED=1`, `WP_IDLE_REAP_MINUTES=${o.sleep.idleReapMinutes}`, `WP_WEB_SLEEP_MINUTES=${o.sleep.webSleepMinutes}`]
+      : [];
+    if (info.exists && expectedSleep.some(value => !orcaEnv.includes(value))) stale = true;
+    if (info.exists && !sleepEnabled && orcaEnv.some(entry => entry.startsWith('WP_SLEEP_'))) stale = true;
+    if (info.exists && sleepEnabled && orcaEnv.some(entry => entry.startsWith('WP_SLEEP_')
+      && !expectedSleep.includes(entry))) stale = true;
     return stale;
   }
 
@@ -208,6 +224,7 @@ export function createAionui(o) {
   async function resolveUpstream(user, background = false) {
     const { slug } = user;
     const info = await runtime.inspect(slug);
+    if (!background && info.annotations?.['workpartner/sleeping']) wakingSlugs.add(slug);
     if (!owns(user) || jobs.has(slug)) return null;
     if (background && !info.running) return null;
     await runtime.ensureTier?.(slug);
@@ -257,7 +274,9 @@ export function createAionui(o) {
     };
     const began = mark;
     if (info.exists) updating.add(slug);
+    const wasSleeping = Boolean(info.annotations?.['workpartner/sleeping']);
     const job = (async () => {
+      if (wasSleeping) wakingSlugs.add(slug);
       await ensureNetwork(slug);
       if (stale) {
         if (info.running) await timed("停止", () => runtime.stop(slug));
@@ -276,7 +295,7 @@ export function createAionui(o) {
       if (!address || !await timed("网页就绪", () => waitReady(address))) throw new Error("AionUi 没有就绪");
       log(`新版工作伙伴已就绪 ${slug}：${phases.join("、")}，共 ${((Date.now() - began) / 1000).toFixed(1)}s`);
     })().catch((e) => { joined.delete(slug); log(`新版工作伙伴准备失败 ${slug}：${e.message}（${phases.join("、") || "未完成任何阶段"}）`); })
-      .finally(() => { jobs.delete(slug); updating.delete(slug); });
+      .finally(() => { jobs.delete(slug); updating.delete(slug); wakingSlugs.delete(slug); });
     jobs.set(slug, job);
     if (background) log(`后台巡检：${slug} 空闲，按新版工作伙伴镜像重建`);
     return null;
@@ -316,6 +335,67 @@ export function createAionui(o) {
     const web = await aionuiBusy(slug, address);
     const bridge = await bridgeBusy(slug);
     return [web && "有对话正在处理", bridge && "消息桥有任务在跑"].filter(Boolean).join("、");
+  }
+
+  async function sleepIdle(users) {
+    if (o.kind !== 'k8s' || o.sleep?.enabled !== true) return;
+    const policy = o.sleep;
+    const nowMs = now();
+    const shortestMs = Math.min(policy.noBridgeDeepSleepHours * 3600000, policy.deepSleepDays * 86400000);
+    const list = typeof users === 'function' ? users() : users;
+    for (const user of list || []) {
+      const { slug } = user;
+      if (user.backend !== 'aionui' || !owns(user) || !sleepEnabledFor(policy, user)
+        || jobs.has(slug) || resolving.has(slug)) continue;
+      const lastWebAt = activity.lastWebAt(slug, nowMs) ?? nowMs;
+      if (nowMs - lastWebAt < shortestMs) continue;
+      let info;
+      try { info = await runtime.inspect(slug); } catch (error) { log(`深度休眠巡检：${slug} 状态读取失败（${error.message}）`); continue; }
+      if (!info.exists || !info.running) continue;
+      let probe;
+      try {
+        const result = await runtime.exec(slug, ['python3', '-I', '/opt/workpartner/bin/wp-sleep-probe.py'], { timeout: 5000, maxOutputBytes: 65536 });
+        if (result.exitCode !== 0) throw new Error(`退出码 ${result.exitCode}`);
+        probe = JSON.parse(String(result.stdout || '').trim());
+        if (!probe || typeof probe !== 'object') throw new Error('输出无效');
+      } catch (error) {
+        log(`深度休眠巡检：${slug} 探针失败（${error.message}），跳过`);
+        continue;
+      }
+      if (probe.hasActiveCron === true) continue;
+      const probeAt = Number(probe.lastActivityTs);
+      const lastActivity = Math.max(lastWebAt, Number.isFinite(probeAt) && probeAt > 0 ? probeAt * 1000 : 0);
+      const thresholdMs = probe.hasFeishuBridge ? policy.deepSleepDays * 86400000 : policy.noBridgeDeepSleepHours * 3600000;
+      if (nowMs - lastActivity < thresholdMs) continue;
+      let busy;
+      try {
+        busy = probe.sleeping === true ? await bridgeBusy(slug) : await busyNow(slug, info.address);
+      } catch (error) {
+        log(`深度休眠巡检：${slug} 忙碌状态读取失败（${error.message}），跳过`);
+        continue;
+      }
+      if (busy) continue;
+      try {
+        await runtime.sleep(slug);
+        const days = ((nowMs - lastActivity) / 86400000).toFixed(1);
+        log(`深度休眠：${slug} 已空闲 ${days} 天（无定时任务），已缩容至 0 保留数据卷`);
+      } catch (error) { log(`深度休眠：${slug} 执行失败（${error.message}）`); }
+    }
+  }
+
+  let sleepIdleTimer, sleepingIdle;
+  function startSleepIdle(users, intervalMs = (o.sleep?.scanIntervalMinutes ?? 15) * 60000) {
+    clearInterval(sleepIdleTimer);
+    if (o.kind !== 'k8s' || o.sleep?.enabled !== true || intervalMs === 0) return;
+    if (!Number.isFinite(intervalMs) || intervalMs < 0) throw new Error('Invalid sleepIdleIntervalMs');
+    const tick = () => {
+      if (sleepingIdle) return sleepingIdle;
+      sleepingIdle = sleepIdle(users).catch(error => log(`深度休眠巡检出错：${error.message}`)).finally(() => { sleepingIdle = undefined; });
+      return sleepingIdle;
+    };
+    void tick();
+    sleepIdleTimer = setInterval(tick, intervalMs);
+    sleepIdleTimer.unref();
   }
 
   async function aionuiBusy(slug, address) {
@@ -379,25 +459,28 @@ export function createAionui(o) {
     });
   }
 
-  // 返回 {status, cookie}；网络错误或超时抛出。
+  // 返回 {status, cookie, waking}；网络错误或超时抛出。
   async function login(up, pass) {
     const r = await call(up.address, "POST", "/login", { username: "admin", password: pass });
     const cookie = (r.headers["set-cookie"] || []).map((c) => c.split(";")[0]).filter((c) => c.includes("=")).join("; ");
-    return { status: r.status, cookie: r.status === 200 && cookie ? cookie : null };
+    return { status: r.status, cookie: r.status === 200 && cookie ? cookie : null,
+      waking: r.status === 503 && String(r.headers["x-wp-waking"] || "") === "1" };
   }
 
   /** 本人的 AionUi 会话；force 时重新登录。只有 /login 明确返回 401/403（口令错了，如被人在容器里重置过）
    *  才作废口令文件，下一次 upstream 在后台重置口令；网络错误、超时、5xx、429、无 cookie 都只返回 null
    *  （页面显示“正在准备”并自动刷新），口令和容器不动，下次请求重试。 */
   async function session(slug, up, force = false) {
-    if (!force && sessions.has(slug)) return sessions.get(slug);
+    if (!force && sessions.has(slug)) { lightWaking.delete(slug); return sessions.get(slug); }
     sessions.delete(slug);
     let pass;
     try { pass = fs.readFileSync(passFile(slug), "utf8").trim(); } catch { return null; }
     let r;
     try { r = await login(up, pass); } catch (e) { log(`新版工作伙伴登录出错 ${slug}：${e.message}`); return null; }
+    if (r.waking) lightWaking.set(slug, now() + 30000);
     if (r.status === 401 || r.status === 403) { fs.rmSync(passFile(slug), { force: true }); return null; }
     if (!r.cookie) return null;
+    lightWaking.delete(slug);
     sessions.set(slug, r.cookie);
     return r.cookie;
   }
@@ -417,7 +500,8 @@ export function createAionui(o) {
           const info = await runtime.inspect(slug);
           // Only an explicit zero is stopped; older runtimes may omit these fields.
           if (!owns(user) || !info.exists || info.replicas !== 0 || info.running
-            || Object.hasOwn(info.annotations || {}, 'workpartner/paused')) return;
+            || Object.hasOwn(info.annotations || {}, 'workpartner/paused')
+            || Object.hasOwn(info.annotations || {}, 'workpartner/sleeping')) return;
           await runtime.start(slug);
           log(`Workspace kept running: ${slug}`);
         }).catch(error => log(`Workspace keep-running failed: ${slug} (${error.code || error.name})`))
@@ -486,9 +570,9 @@ export function createAionui(o) {
     reconcileTimer = setInterval(() => reconcileImages(users).catch(error => log(`后台巡检出错：${error.message}`)), intervalMs);
     reconcileTimer.unref();
   }
-  const close = () => { clearInterval(keepRunningTimer); clearInterval(reconcileTimer); };
+  const close = () => { clearInterval(keepRunningTimer); clearInterval(reconcileTimer); clearInterval(sleepIdleTimer); };
 
-  return { upstream, updating: (slug) => updating.has(slug), session, forget, keepRunning, startKeepRunning, reconcileImages, startReconcileImages, close, pending: (slug) => jobs.get(slug) };
+  return { upstream, waking: (slug) => wakingSlugs.has(slug) || (lightWaking.get(slug) ?? 0) > now(), updating: (slug) => updating.has(slug), session, forget, keepRunning, startKeepRunning, reconcileImages, startReconcileImages, sleepIdle, startSleepIdle, close, pending: (slug) => jobs.get(slug) };
 }
 /** Agent commands Orca can launch inside a managed runtime. */
 export const ORCA_AGENT_COMMANDS = Object.freeze([

@@ -172,7 +172,17 @@
     "marketSkills": true,
     "autoTitle": true,
     "preview": true,
-    "orca": { "enabled": false, "users": [], "port": 6768 }
+    "orca": { "enabled": false, "users": [], "port": 6768 },
+    "sleep": {
+      "enabled": false,
+      "users": [],
+      "exclude": [],
+      "idleReapMinutes": 30,
+      "webSleepMinutes": 120,
+      "deepSleepDays": 7,
+      "noBridgeDeepSleepHours": 24,
+      "scanIntervalMinutes": 15
+    }
   },
   "voice": {
     "allow": []

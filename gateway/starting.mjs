@@ -22,7 +22,7 @@ export function updatingText(req) {
 }
 
 /** 页面以外的请求：503，并建议几秒后重试。 */
-export function notReady(res, retryAfterSeconds = 3) {
-  res.writeHead(503, { "content-type": "application/json", "cache-control": "no-store", "retry-after": String(retryAfterSeconds) });
+export function notReady(res, retryAfterSeconds = 3, extra = {}) {
+  res.writeHead(503, { "content-type": "application/json", "cache-control": "no-store", "retry-after": String(retryAfterSeconds), ...extra });
   res.end(JSON.stringify({ error: "workspace_starting" }));
 }
