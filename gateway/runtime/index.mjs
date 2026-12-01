@@ -30,8 +30,9 @@ export function createRuntime(organization, overrides = {}) {
       : { host: `${r.hostData}${organization.market.sharedDirectory}` }),
     container: organization.market.containerDirectory, preinstalled: organization.market.preinstalled,
   } : undefined;
+  const oauthMcp = organization.oauthMcp?.length ? organization.oauthMcp : undefined;
   if (kind === 'k8s') return createK8sRuntime({
-    ...r.k8s, sharedSkills, orca, image: r.nextImage, containerPrefix: r.nextContainerPrefix, userLabel: r.nextUserLabel,
+    ...r.k8s, sharedSkills, orca, oauthMcp, image: r.nextImage, containerPrefix: r.nextContainerPrefix, userLabel: r.nextUserLabel,
     modelKeyFile: r.nextModelKeyFile, port: r.nextPort, uid: r.uid,
     secureDir: r.secureDirectory, keyPrefix: model.keyPrefix,
     organizationFile: organization.organizationFile,
@@ -41,7 +42,7 @@ export function createRuntime(organization, overrides = {}) {
   if (kind !== 'docker') throw new Error(`Unsupported runtime kind: ${kind}`);
   const { createDockerRuntime } = require('./docker.mjs');
   return createDockerRuntime({
-    sharedSkills, orca, self: os.hostname(), modelContainer: r.modelContainer, modelBaseUrl: model.baseUrl ? new URL(model.baseUrl).href : undefined, modelBaseEnvironment: model.baseEnvironment,
+    sharedSkills, orca, oauthMcp, self: os.hostname(), modelContainer: r.modelContainer, modelBaseUrl: model.baseUrl ? new URL(model.baseUrl).href : undefined, modelBaseEnvironment: model.baseEnvironment,
     image: r.nextImage, containerPrefix: r.nextContainerPrefix, userLabel: r.nextUserLabel,
     modelKeyFile: r.nextModelKeyFile, port: r.nextPort, uid: r.uid,
     dataDir: r.nextDirectory, hostData: `${r.hostData}${r.nextDirectory}`,

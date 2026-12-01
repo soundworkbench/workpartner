@@ -158,6 +158,7 @@
     "skills": []
   },
   "mcpHub": null,
+  "oauthMcp": [],
   "bridge": {
     "template": ""
   },

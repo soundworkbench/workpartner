@@ -49,7 +49,7 @@ const orca = createOrcaGateway({
 const legacyRuntime = migration.kind === 'k8s' ? undefined : migration.guardRuntime(createLegacyRuntime(organization), users);
 const aionui = createAionui({
   runtime, owns: migration.owns, kind: migration.kind, modelConfig: slug => nextModelConfig(organizationData(), {}, slug), image: organization.runtime.nextImage,
-  orca: organization.features.orca, publicHost: PUBLIC_HOST,
+  orca: organization.features.orca, oauthMcp: organization.oauthMcp, publicHost: PUBLIC_HOST,
   userImages: migration.kind === 'k8s' ? organization.runtime.k8s?.userImages : undefined,
   uid: organization.runtime.uid, reconcileExclude: organization.runtime.k8s?.reconcileExclude,
   secretDir: `${organization.runtime.secureDirectory}/aionui`,
@@ -137,7 +137,7 @@ let feedback, myKey, voice, feishuBot; // Preview callbacks run per request afte
 const services = await createGatewayServices({ extraClient: user => (user ? guidHideGuardClient() : '') + (feedback?.clientFor(user) || '') + (myKey?.clientFor(user) || '')
   + (voice?.clientFor(user) || '')
   + (feishuBot?.clientFor(user) || ''), dataTools, desktopRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
-const { prepareNextFeishu, preview, feishu, feishuSettings } = services;
+const { prepareNextFeishu, preview, feishu, feishuSettings, oauthMcpAuth } = services;
 services.listen(legacy);
 aionui.startKeepRunning(users, organization.runtime.k8s?.keepRunningIntervalMs);
 aionui.startReconcileImages(users, organization.runtime.k8s?.reconcileImagesIntervalMs);
@@ -323,6 +323,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `https://${PUBLIC_HOST}`);
     if (url.pathname === "/desktop-mcp") { res.writeHead(404); return res.end(); }
+    if (url.pathname === "/oauth-mcp" || url.pathname.startsWith("/oauth-mcp/")) { res.writeHead(404); return res.end(); }
     if (!desktopAuth.isDesktopRoute(url) && migration.forward(req, res, null)) return;
     const host = String(req.headers.host || "").toLowerCase();
     const oldHost = Boolean(legacy) && organization.server.legacyHosts.includes(host);
@@ -368,6 +369,7 @@ const server = http.createServer(async (req, res) => {
     if (await feishu?.handle(req, res, url)) return;
     if (url.pathname.startsWith("/_wp/feishu/") && !userFor(req).user) return redirect(res, "/_wp/login?next=%2F_wp%2Ffeishu%2F");
     if (await feishuSettings?.(req, res, url)) return;
+    if (await oauthMcpAuth?.handle(req, res, url)) return;
     if (url.pathname.startsWith("/_wp/ds-tools/")) { res.writeHead(404); return res.end(); } // Internal port only.
     if (await marketTools(req, res, url)) return;
     if (organization.features.marketSkills && await marketSkills(req, res, url)) return;

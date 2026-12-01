@@ -77,6 +77,7 @@ bridge_supervisor_pid=''
 orca_supervisor_pid=''
 orca_provision_pid=''
 desktop_mcp_proxy_supervisor_pid=''
+oauth_mcp_proxy_supervisor_pid=''
 . /opt/workpartner/bin/orca-supervisor.sh
 cleanup() {
   local -a pids
@@ -86,6 +87,7 @@ cleanup() {
   if [ -n "$orca_supervisor_pid" ]; then wait "$orca_supervisor_pid" 2>/dev/null || true; fi
   if [ -n "$orca_provision_pid" ]; then wait "$orca_provision_pid" 2>/dev/null || true; fi
   if [ -n "$desktop_mcp_proxy_supervisor_pid" ]; then wait "$desktop_mcp_proxy_supervisor_pid" 2>/dev/null || true; fi
+  if [ -n "$oauth_mcp_proxy_supervisor_pid" ]; then wait "$oauth_mcp_proxy_supervisor_pid" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
@@ -93,6 +95,7 @@ trap 'exit 0' TERM INT
 python3 -I /opt/workpartner/bin/wp-memory-watchdog.py &
 AIONUI_PORT=${AIONUI_PORT:-25808}
 
+start_oauth_mcp_proxy || echo "OAuth MCP proxy supervisor unavailable; startup continues." >&2
 start_orca_if_enabled
 # 上次被杀时还在回复的网页对话各加一行中断提示；飞书对话由消息桥自己续做或提示。
 python3 -I /opt/workpartner/bin/wp-interrupted.py /data/aionui-data/aionui-backend.db

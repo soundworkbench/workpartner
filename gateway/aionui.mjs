@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { oauthMcpEnvValue } from "./organization/resolve.mjs";
 
 export const AIONUI_PORT = 25808;
 export const NEXT_PREFIX = "workpartner-next-";
@@ -173,7 +174,7 @@ export function createAionui(o) {
     return resolving.get(slug);
   }
 
-  async function isStale(slug, info, modelConfig) {
+  async function isStale(slug, info, modelConfig, user = slug) {
     const targetImage = o.userImages?.[slug] ?? o.image;
     let stale = info.exists && info.image !== targetImage;   // 镜像升级：删旧容器按新镜像重建，数据目录不变
     if (info.exists && !stale) {
@@ -191,6 +192,14 @@ export function createAionui(o) {
     if (orcaEnabled !== orcaEnv.includes('WP_ORCA=1')) stale = true;
     if (orcaEnabled && (!orcaEnv.includes(`WP_ORCA_PORT=${o.orca.port ?? 6768}`)
       || !orcaEnv.includes(`WP_ORCA_ADDRESS=wss://${o.publicHost}/_wp/orca/`))) stale = true;
+    const expectedOauthMcp = oauthMcpEnvValue(o.oauthMcp, user);
+    if (info.exists) {
+      if (expectedOauthMcp) {
+        if (!orcaEnv.includes(`WP_OAUTH_MCP_SERVERS=${expectedOauthMcp}`)) stale = true;
+      } else if (orcaEnv.some(entry => entry.startsWith('WP_OAUTH_MCP_SERVERS='))) {
+        stale = true;
+      }
+    }
     return stale;
   }
 
@@ -204,7 +213,7 @@ export function createAionui(o) {
     await runtime.ensureTier?.(slug);
     const hasPass = fs.existsSync(passFile(slug));
     const modelConfig = o.modelConfig ? JSON.stringify(o.modelConfig(slug)) : null;
-    let stale = await isStale(slug, info, modelConfig);
+    let stale = await isStale(slug, info, modelConfig, user);
     if (!stale) { busySince.delete(slug); lastBusyAt.delete(slug); forcePending.delete(slug); }
     let forced = false;
     let current = null;   // 旧容器仍可用时的地址
