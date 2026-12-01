@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { applyBrandRepo, injectBrand, privateDirectory } from '../scripts/apply-brand-repo.mjs';
+import { applyBrandRepo, injectBrand, privateDirectory, quietRun } from '../scripts/apply-brand-repo.mjs';
 import { cleanup } from '../scripts/build-desktop.mjs';
 
 async function fixture(t) {
@@ -114,4 +114,39 @@ test('subprocess failure after key creation immediately removes the key and priv
   assert.equal(result.stdout, '');
   assert.equal(result.stderr, 'Brand injection failed; verify profile and brand secrets.\n');
   assert.equal(existsSync(privateDirectory(workspace, base)), false);
+});
+
+test('injection restricts the deploy key, shallow clones outside the workspace and cleans success and resolver failure', async t => {
+  const { base, repo, workspace, target } = await fixture(t);
+  const previous = [process.env.DESKTOP_BRAND_REPO, process.env.DESKTOP_BRAND_DEPLOY_KEY];
+  process.env.DESKTOP_BRAND_REPO = 'git@private.example.test:fixture/repo.git';
+  process.env.DESKTOP_BRAND_DEPLOY_KEY = 'PRIVATE_FIXTURE_KEY';
+  t.after(() => {
+    for (const [index, name] of ['DESKTOP_BRAND_REPO', 'DESKTOP_BRAND_DEPLOY_KEY'].entries()) {
+      if (previous[index] === undefined) delete process.env[name]; else process.env[name] = previous[index];
+    }
+  });
+  const temp = privateDirectory(workspace, base);
+  let clones = 0;
+  const run = (command, args, options) => {
+    if (command !== 'git') return quietRun(command, args, options);
+    clones++;
+    assert.deepEqual(args.slice(0, 8), ['clone', '--quiet', '--depth', '1', '--single-branch', '--no-tags', '--', process.env.DESKTOP_BRAND_REPO]);
+    assert.equal(args.at(-1), join(temp, 'repo'));
+    assert.equal(readFileSync(join(temp, 'deploy-key'), 'utf8'), 'PRIVATE_FIXTURE_KEY\n');
+    if (process.platform !== 'win32') assert.equal(statSync(join(temp, 'deploy-key')).mode & 0o777, 0o600);
+    for (const flag of ['StrictHostKeyChecking=accept-new', 'IdentitiesOnly=yes', 'BatchMode=yes', 'UserKnownHostsFile=']) {
+      assert.ok(options.env.GIT_SSH_COMMAND.includes(flag));
+    }
+    assert.equal(options.env.DESKTOP_BRAND_DEPLOY_KEY, undefined);
+    assert.equal(options.env.DESKTOP_BRAND_REPO, undefined);
+    cpSync(repo, args.at(-1), { recursive: true });
+  };
+  await injectBrand(workspace, 'stage', base, run);
+  assert.equal(existsSync(temp), false);
+  assert.equal(existsSync(join(target, 'resources/stage-badge')), true);
+  await writeFile(join(repo, 'desktop/resolve-brand.mjs'), `throw new Error('PRIVATE_FIXTURE_MARKER')`);
+  await assert.rejects(injectBrand(workspace, 'prod', base, run));
+  assert.equal(existsSync(temp), false);
+  assert.equal(clones, 2);
 });

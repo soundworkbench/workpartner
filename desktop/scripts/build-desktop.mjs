@@ -52,7 +52,8 @@ export async function buildInstaller(workspace, target) {
     const brand = JSON.parse(await readFile(join(desktop, 'brand/default/brand.json'), 'utf8'));
     const pkg = JSON.parse(await readFile(join(desktop, 'package.json'), 'utf8'));
     const name = safeComponent(brand.productName), version = safeComponent(pkg.version);
-    const intermediate = join(release, 'installer.cdr');
+    // makehybrid appends .iso unless its output already uses that extension.
+    const intermediate = join(release, 'installer.iso');
     try {
       quietRun('hdiutil', ['makehybrid', '-hfs', '-hfs-volume-name', name, '-o', intermediate, join(release, 'mac-arm64')]);
     } catch { throw new Error('DMG_HYBRID_FAILED'); }

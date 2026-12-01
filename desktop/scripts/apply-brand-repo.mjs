@@ -58,7 +58,7 @@ export function privateDirectory(workspace, runnerTemp) {
   return temp;
 }
 
-export async function injectBrand(workspace, profile, runnerTemp = process.env.RUNNER_TEMP) {
+export async function injectBrand(workspace, profile, runnerTemp = process.env.RUNNER_TEMP, run = quietRun) {
   if (profile === 'default') return;
   if (!['stage', 'prod'].includes(profile)) throw new Error('Invalid brand profile');
   const repo = process.env.DESKTOP_BRAND_REPO, key = process.env.DESKTOP_BRAND_DEPLOY_KEY;
@@ -73,14 +73,14 @@ export async function injectBrand(workspace, profile, runnerTemp = process.env.R
   try {
     await writeFile(keyFile, key.endsWith('\n') ? key : key + '\n', { mode: 0o600, flag: 'wx' });
     if (process.platform === 'win32') {
-      const user = quietRun('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      const user = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
         '[System.Security.Principal.WindowsIdentity]::GetCurrent().Name']).toString().trim();
-      quietRun('icacls.exe', [keyFile, '/inheritance:r', '/grant:r', `${user}:R`]);
+      run('icacls.exe', [keyFile, '/inheritance:r', '/grant:r', `${user}:R`]);
     } else { await chmod(keyFile, 0o600); }
     const quote = value => "'" + value.replaceAll('\\', '/').replaceAll("'", "'\\''") + "'";
     const ssh = `ssh -i ${quote(keyFile)} -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=${quote(join(temp, 'known-hosts'))}`;
     const checkout = join(temp, 'repo');
-    quietRun('git', ['clone', '--quiet', '--depth', '1', '--single-branch', '--no-tags', '--', repo, checkout],
+    run('git', ['clone', '--quiet', '--depth', '1', '--single-branch', '--no-tags', '--', repo, checkout],
       { env: { ...childEnvironment(), GIT_SSH_COMMAND: ssh, GIT_TERMINAL_PROMPT: '0' } });
     await rm(keyFile, { force: true });
     await applyBrandRepo(checkout, join(workspace, 'desktop'), profile);
