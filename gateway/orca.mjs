@@ -29,6 +29,15 @@ function safeUpstreamPath(raw, prefix) {
 }
 
 export function createOrcaGateway({ organization, runtime, userFor, sessionOf, uid = organization.runtime?.uid, stateFile, log = () => {} }) {
+  const productName = organization.productName?.zh || '工作伙伴';
+  const gw = organization.appearance?.gateway || {};
+  const mark = gw.mark || '';
+  const background = gw.background || '#f7f7f5';
+  const foreground = gw.foreground || '#1f2329';
+  const accent = gw.accent || '#333';
+  const shadow = gw.shadow || 'none';
+  const muted = gw.muted || '#646a73';
+  const focus = gw.focus || accent;
   const config = organization.features?.orca || {};
   const host = organization.server?.publicHost;
   const origin = organization.server?.publicOrigin || `https://${host}`;
@@ -127,12 +136,27 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
     }
     return result;
   }
-  function writePage(res, status, title, body) {
+  function writePage(res, status, title, body, { showSpinner = false, pageTitle = productName } = {}) {
     res.writeHead(status, { ...noStore, 'content-type': 'text/html; charset=utf-8' });
-    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><body style="font-family:-apple-system,'PingFang SC',sans-serif;display:grid;place-items:center;min-height:90vh;color:#333"><main style="max-width:520px;padding:32px;text-align:center"><h2>${escapeHtml(title)}</h2>${body}</main></body>`);
+    res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(pageTitle)}</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 0;background:${background};color:${foreground};font:16px/1.7 -apple-system,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+main{width:min(420px,calc(100vw - 48px));padding:40px 32px 36px;background:#fff;border-radius:20px;box-shadow:0 1px 0 ${shadow};text-align:center;overflow-wrap:anywhere}
+.mark{display:flex;justify-content:center}
+h1{margin:20px 0 6px;font-size:24px;font-weight:650;color:${accent}}
+p{margin:14px 0 0;color:${muted}}
+a{color:${accent}}
+button{margin-top:24px;padding:12px 28px;border:0;border-radius:12px;background:${accent};color:#fff;font:inherit;font-weight:600;cursor:pointer}
+button:focus-visible,a:focus-visible{outline:3px solid ${focus};outline-offset:2px}
+.spinner{width:28px;height:28px;margin:24px auto 0;border:3px solid transparent;border-top-color:currentColor;border-right-color:currentColor;border-radius:50%;color:${accent};opacity:.65;animation:spin 1.2s linear infinite}
+[hidden]{display:none!important}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
+</style></head><body><main>${mark ? `<div class="mark">${mark}</div>` : ''}<h1>${escapeHtml(title)}</h1>${showSpinner ? '<div class="spinner" aria-hidden="true"></div>' : ''}${body}</main></body></html>`);
     return true;
   }
-  function unavailable(res) { return writePage(res, 403, 'Orca 尚未开通', '<p>管理员尚未为你的工作伙伴开通 Orca。</p>'); }
+  function unavailable(res) { return writePage(res, 403, `尚未开通新版${productName}`, '<p>管理员尚未为你的账号开通此入口。</p>'); }
   function csrf(req) { return req.headers.origin === origin || req.headers.origin === `${origin}/`; }
   function proxy(req, res, user, path) {
     log(`orca http routed user=${user.slug}`);
@@ -147,7 +171,7 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
         }
         res.writeHead(response.statusCode || 502, out); response.pipe(res); response.on('end', () => resolve(true));
       });
-      request.on('error', () => { if (!res.headersSent) writePage(res, 503, 'Orca 正在准备', '<p>请稍后刷新。</p>'); resolve(true); });
+      request.on('error', () => { if (!res.headersSent) writePage(res, 503, `正在准备你的${productName}`, '<p>马上就好，请稍后刷新。</p>'); resolve(true); });
       req.pipe(request);
     }));
   }
@@ -173,16 +197,19 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
     }
     if (!enabledFor(config, user)) { unavailable(res); return true; }
     if (isOpen) {
-      return writePage(res, 200, '打开 Orca', `<p role="status">正在检查浏览器配对状态…</p><button type="button" hidden>重试</button><script>
+      return writePage(res, 200, `正在进入${productName}`, `<p role="status">正在检查登录状态…</p><button type="button" hidden>重试</button><script data-product-name="${escapeHtml(productName)}">
 (() => {
+  const productName = document.currentScript.dataset.productName;
   const k = 'wp.orca.pairedFor', r = 'orca.web.runtimeEnvironment.v1', user = ${JSON.stringify(user.slug)};
   const message = document.querySelector('p'), retry = document.querySelector('button');
+  const spinner = document.querySelector('.spinner');
   let running = false;
   async function open() {
     if (running) return;
     running = true;
     retry.hidden = true;
-    message.textContent = 'Orca 正在准备，请稍候…';
+    spinner.hidden = false;
+    message.textContent = '正在准备你的' + productName + '，请稍候…';
     try {
       if (localStorage.getItem(k) === user && localStorage.getItem(r)) {
         location.href = '${prefix}';
@@ -207,21 +234,22 @@ export function createOrcaGateway({ organization, runtime, userFor, sessionOf, u
         await new Promise(resolve => setTimeout(resolve, 2000));
       }
     } catch {
-      message.textContent = '暂时无法进入 Orca，请检查网络后点击“重试”；如仍失败，请联系管理员。';
+      message.textContent = '暂时无法进入' + productName + '，请检查网络后点击“重试”；如仍失败，请联系管理员。';
+      spinner.hidden = true;
       retry.hidden = false;
     } finally { running = false; }
   }
   retry.addEventListener('click', open);
   void open();
-})()</script>`);
+})()</script>`, { showSpinner: true });
     }
     if (path === '/_wp/orca/pair' && req.method === 'POST') {
       if (!csrf(req)) { res.writeHead(403, noStore); res.end(); return true; }
       try { const result = await pair(user, `wss://${host}${prefix}`); return json(res, 200, { webClientUrl: result.webClientUrl, pairingUrl: result.pairingUrl }); }
-      catch { return json(res, 503, { error: 'Orca 暂未就绪，请稍后重试' }); }
+      catch { return json(res, 503, { error: `${productName}暂未就绪，请稍后重试` }); }
     }
     if (path === '/_wp/orca/desktop' && req.method === 'GET') {
-      return writePage(res, 200, 'Orca Mac 接入', `<ol style="text-align:left"><li>从<a href="https://github.com/stablyai/orca/releases" rel="noreferrer">官方发布页</a>下载安装。</li><li>打开 Settings → Remote Orca Servers。</li><li>点击 Add server，粘贴生成的链接。</li></ol><p><button id="orca-generate">生成 Mac 接入链接</button> <button id="orca-revoke">作废并重新生成</button></p><p id="orca-result" aria-live="polite"></p><script>(()=>{const result=document.querySelector('#orca-result');const generate=document.querySelector('#orca-generate');const revoke=document.querySelector('#orca-revoke');const headers={'content-type':'application/json','x-requested-with':'fetch'};const showLink=value=>{const link=document.createElement('a');link.href=value.pairingUrl;link.textContent=value.pairingUrl;link.rel='noreferrer';result.replaceChildren(document.createTextNode('请复制链接：'),link)};const create=async()=>{const response=await fetch('${prefix}desktop/pair',{method:'POST',credentials:'same-origin',headers});const value=await response.json().catch(()=>null);if(!response.ok||!value?.pairingUrl)throw new Error('pair failed');showLink(value)};generate.onclick=async()=>{generate.disabled=true;result.textContent='正在生成…';try{await create()}catch{result.textContent='Orca 暂未就绪，请稍后重试。'}finally{generate.disabled=false}};revoke.onclick=async()=>{revoke.disabled=true;result.textContent='正在作废并重新生成…';try{const revoked=await fetch('${prefix}desktop/revoke',{method:'POST',credentials:'same-origin',headers});if(!revoked.ok){result.textContent='作废失败，请重试';return}try{await create()}catch{result.textContent='已作废，生成新链接失败，请重试'}}catch{result.textContent='作废失败，请重试'}finally{revoke.disabled=false}};})()</script>`);
+      return writePage(res, 200, 'Orca Mac 接入', `<ol style="text-align:left"><li>从<a href="https://github.com/stablyai/orca/releases" rel="noreferrer">官方发布页</a>下载安装。</li><li>打开 Settings → Remote Orca Servers。</li><li>点击 Add server，粘贴生成的链接。</li></ol><p><button id="orca-generate">生成 Mac 接入链接</button> <button id="orca-revoke">作废并重新生成</button></p><p id="orca-result" aria-live="polite"></p><script>(()=>{const result=document.querySelector('#orca-result');const generate=document.querySelector('#orca-generate');const revoke=document.querySelector('#orca-revoke');const headers={'content-type':'application/json','x-requested-with':'fetch'};const showLink=value=>{const link=document.createElement('a');link.href=value.pairingUrl;link.textContent=value.pairingUrl;link.rel='noreferrer';result.replaceChildren(document.createTextNode('请复制链接：'),link)};const create=async()=>{const response=await fetch('${prefix}desktop/pair',{method:'POST',credentials:'same-origin',headers});const value=await response.json().catch(()=>null);if(!response.ok||!value?.pairingUrl)throw new Error('pair failed');showLink(value)};generate.onclick=async()=>{generate.disabled=true;result.textContent='正在生成…';try{await create()}catch{result.textContent='Orca 暂未就绪，请稍后重试。'}finally{generate.disabled=false}};revoke.onclick=async()=>{revoke.disabled=true;result.textContent='正在作废并重新生成…';try{const revoked=await fetch('${prefix}desktop/revoke',{method:'POST',credentials:'same-origin',headers});if(!revoked.ok){result.textContent='作废失败，请重试';return}try{await create()}catch{result.textContent='已作废，生成新链接失败，请重试'}}catch{result.textContent='作废失败，请重试'}finally{revoke.disabled=false}};})()</script>`, { pageTitle: 'Orca Mac 接入' });
     }
     if (path === '/_wp/orca/desktop/pair' || path === '/_wp/orca/desktop/generate') {
       if (req.method !== 'POST') { res.writeHead(405, { ...noStore, allow: 'POST' }); res.end(); return true; }
