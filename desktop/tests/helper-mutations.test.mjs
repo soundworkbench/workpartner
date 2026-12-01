@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HelperSettings } from '../dist/main/helper-settings.js';
 import { createMainToolRunner } from '../dist/main/helper-main-runner.js';
@@ -226,4 +227,127 @@ test('moving or trashing an ancestor of client userData is blocked even within a
     await assert.rejects(run({ name, args }, new AbortController().signal), code('SENSITIVE_PATH_BLOCKED'));
   }
   assert.ok(fs.existsSync(path.join(store, 'helper-config.json')));
+});
+
+test('directory move and trash scan every descendant before confirmation', async t => {
+  for (const operation of ['move_file', 'trash_file']) {
+    for (const kind of ['.env', '.env.local', '.ssh', 'private.pem', 'private.key', 'escape', 'internal-link', 'hardlink']) {
+      await t.test(`${operation}: ${kind}`, async t => {
+        const f = fixture(t);
+        await f.settings.addDirectory(); f.settings.setDirectoryAccess(f.root, 'readwrite');
+        const project = path.join(f.root, 'project'), nested = path.join(project, 'nested');
+        fs.mkdirSync(nested, { recursive: true });
+        const target = path.join(nested, kind), destination = path.join(f.root, 'moved');
+        if (kind === '.ssh') fs.mkdirSync(target);
+        else if (kind === 'escape' || kind === 'internal-link') {
+          fs.symlinkSync(kind === 'escape' ? f.outside : f.root, target, process.platform === 'win32' ? 'junction' : 'dir');
+        } else if (kind === 'hardlink') {
+          const original = path.join(f.outside, 'original'); fs.writeFileSync(original, 'private'); fs.linkSync(original, target);
+        } else fs.writeFileSync(target, 'private');
+        await assert.rejects(f.run(operation, operation === 'move_file' ? { source_path: project, destination_path: destination } : { path: project }),
+          code(['escape', 'internal-link', 'hardlink'].includes(kind) ? 'PATH_NOT_ALLOWED' : 'SENSITIVE_PATH_BLOCKED'));
+        assert.equal(f.prompts.length, 0);
+        assert.deepEqual(f.trashed, []);
+        assert.ok(fs.existsSync(project));
+        assert.equal(fs.existsSync(destination), false);
+      });
+    }
+  }
+});
+
+test('clean directory trees can be moved and trashed', async t => {
+  const f = fixture(t);
+  await f.settings.addDirectory(); f.settings.setDirectoryAccess(f.root, 'readwrite');
+  const source = path.join(f.root, 'project'), destination = path.join(f.root, 'moved');
+  fs.mkdirSync(path.join(source, 'nested', 'empty'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'nested', 'notes'), 'data');
+  await f.run('move_file', { source_path: source, destination_path: destination });
+  assert.equal(fs.readFileSync(path.join(destination, 'nested', 'notes'), 'utf8'), 'data');
+  await f.run('trash_file', { path: destination });
+  assert.deepEqual(f.trashed, [destination]);
+  assert.equal(fs.readFileSync(path.join(f.outside, 'moved', 'nested', 'notes'), 'utf8'), 'data');
+  assert.equal(f.prompts.length, 2);
+});
+
+test('directory trees are revalidated after confirmation, including descendant identities', async t => {
+  for (const operation of ['move_file', 'trash_file']) for (const change of ['sensitive', 'symlink', 'file', 'directory', 'hardlink']) {
+    await t.test(`${operation}: ${change}`, async t => {
+      let answer, ready;
+      const opened = new Promise(resolve => { ready = resolve; });
+      const f = fixture(t, () => { ready(); return new Promise(resolve => { answer = resolve; }); });
+      await f.settings.addDirectory(); f.settings.setDirectoryAccess(f.root, 'readwrite');
+      const project = path.join(f.root, 'project'), nested = path.join(project, 'nested');
+      fs.mkdirSync(path.join(nested, 'empty'), { recursive: true });
+      const file = path.join(nested, 'notes'); fs.writeFileSync(file, 'data');
+      const destination = path.join(f.root, 'moved');
+      const rejected = assert.rejects(f.run(operation, operation === 'move_file' ? { source_path: project, destination_path: destination } : { path: project }),
+        code(change === 'sensitive' ? 'SENSITIVE_PATH_BLOCKED' : 'PATH_NOT_ALLOWED'));
+      await opened;
+      if (change === 'sensitive') fs.writeFileSync(path.join(nested, '.env'), 'secret');
+      if (change === 'symlink') fs.symlinkSync(f.outside, path.join(nested, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+      if (change === 'file') fs.writeFileSync(file, 'changed while confirming');
+      if (change === 'directory') { fs.renameSync(path.join(nested, 'empty'), path.join(f.outside, 'old-directory')); fs.mkdirSync(path.join(nested, 'empty')); }
+      if (change === 'hardlink') fs.linkSync(file, path.join(f.outside, 'alias'));
+      answer(true); await rejected;
+      assert.deepEqual(f.trashed, []);
+      assert.ok(fs.existsSync(project));
+      assert.equal(fs.existsSync(destination), false);
+    });
+  }
+});
+
+test('directory traversal fails closed at depth and entry limits before prompting', async t => {
+  for (const kind of ['depth', 'entries']) await t.test(kind, async t => {
+    const f = fixture(t);
+    await f.settings.addDirectory(); f.settings.setDirectoryAccess(f.root, 'readwrite');
+    const project = path.join(f.root, 'project'); fs.mkdirSync(project);
+    if (kind === 'depth') fs.mkdirSync(path.join(project, ...Array(65).fill('d')), { recursive: true });
+    else for (let i = 0; i < 10000; i++) fs.writeFileSync(path.join(project, `file-${i}`), '');
+    for (const operation of ['move_file', 'trash_file']) {
+      await assert.rejects(f.run(operation, operation === 'move_file' ? { source_path: project, destination_path: path.join(f.root, 'moved') } : { path: project }), code('PATH_NOT_ALLOWED'));
+    }
+    assert.equal(f.prompts.length, 0);
+    assert.deepEqual(f.trashed, []);
+  });
+});
+
+test('reason matches the gateway 1..200 boundary for every mutation', async t => {
+  const f = fixture(t);
+  await f.settings.addDirectory(); f.settings.setDirectoryAccess(f.root, 'readwrite');
+  const file = path.join(f.root, 'notes'); fs.writeFileSync(file, 'data');
+  for (const [operation, args] of [['write_file', { path: file, content: 'new' }],
+    ['move_file', { source_path: file, destination_path: file + '-moved' }], ['trash_file', { path: file }]]) {
+    for (const reason of ['', 'x'.repeat(201)]) {
+      await assert.rejects(f.run(operation, { ...args, reason }), code('INVALID_PARAMS'));
+    }
+  }
+  assert.equal(f.prompts.length, 0);
+  assert.deepEqual(f.trashed, []);
+  for (const reason of ['x', '中'.repeat(200)]) await f.run('write_file', { path: file, content: 'ok', reason });
+  assert.equal(f.prompts.length, 2);
+});
+
+test('special files within a directory are blocked without opening or confirming them', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  await f.settings.addDirectory(); f.settings.setDirectoryAccess(f.root, 'readwrite');
+  const project = path.join(f.root, 'project'); fs.mkdirSync(project);
+  execFileSync('mkfifo', [path.join(project, 'pipe')]);
+  await assert.rejects(f.run('trash_file', { path: project }), code('PATH_NOT_ALLOWED'));
+  await assert.rejects(f.run('move_file', { source_path: project, destination_path: path.join(f.root, 'moved') }), code('PATH_NOT_ALLOWED'));
+  assert.equal(f.prompts.length, 0);
+  assert.deepEqual(f.trashed, []);
+});
+
+test('directory moves validate overwritten and relocated descendant paths', async t => {
+  const f = fixture(t);
+  await f.settings.addDirectory(); f.settings.setDirectoryAccess(f.root, 'readwrite');
+  const source = path.join(f.root, 'project'), destination = path.join(f.root, 'target');
+  fs.mkdirSync(source); fs.mkdirSync(destination);
+  fs.writeFileSync(path.join(destination, '.env'), 'secret');
+  await assert.rejects(f.run('move_file', { source_path: source, destination_path: destination, overwrite: true }), code('SENSITIVE_PATH_BLOCKED'));
+  fs.writeFileSync(path.join(source, 'config.json'), 'credentials');
+  await assert.rejects(f.run('move_file', { source_path: source, destination_path: path.join(f.root, '.docker') }), code('SENSITIVE_PATH_BLOCKED'));
+  assert.equal(f.prompts.length, 0);
+  assert.ok(fs.existsSync(source));
+  assert.equal(fs.readFileSync(path.join(destination, '.env'), 'utf8'), 'secret');
 });

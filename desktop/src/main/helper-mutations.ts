@@ -1,6 +1,6 @@
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, renameSync, unlinkSync, writeSync, type BigIntStats } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { basename, dirname, join } from 'node:path';
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, renameSync, statSync, unlinkSync, writeSync, type BigIntStats } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { basename, dirname, join, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import { PathPolicy, contains, type CheckedPath } from './helper-paths.js';
 import type { HelperSettings } from './helper-settings.js';
@@ -16,7 +16,7 @@ function stat(name: string) {
   try { return lstatSync(name, { bigint: true }); }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
 }
-function identity(st?: BigIntStats) { return st ? [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(':') : ''; }
+function identity(st?: BigIntStats) { return st ? [st.dev, st.ino, st.mode, st.nlink, st.size, st.mtimeNs, st.ctimeNs].join(':') : ''; }
 
 // Atomic no-replace rename, including directories. Loaded only for an actual
 // move; no native library is loaded when importing this module on another OS.
@@ -47,7 +47,7 @@ export async function executeMutation(name: string, args: Args, settings: Helper
   if (index < 0) fail('TOOL_NOT_SUPPORTED');
   if (!args || Object.keys(args).some(k => k !== 'device_id' && !fields[index].includes(k)) ||
       (args.device_id !== undefined && (typeof args.device_id !== 'string' || !args.device_id || args.device_id.length > 64)) ||
-      (args.reason !== undefined && (typeof args.reason !== 'string' || args.reason.length > 2000 || /[\u0000-\u001f]/.test(args.reason)))) fail('INVALID_PARAMS');
+      (args.reason !== undefined && (typeof args.reason !== 'string' || !args.reason.length || args.reason.length > 200 || /[\u0000-\u001f]/.test(args.reason)))) fail('INVALID_PARAMS');
   for (const field of ['overwrite', 'create_parents']) if (args[field] !== undefined && typeof args[field] !== 'boolean') fail('INVALID_PARAMS');
   const mode = args.mode ?? 'overwrite';
   if (index === 0 && (typeof args.content !== 'string' || args.content.includes('\0') || Buffer.from(args.content).toString('utf8') !== args.content ||
@@ -73,7 +73,7 @@ export async function executeMutation(name: string, args: Args, settings: Helper
     const p = policy();
     const st = stat(target);
     if (st) return p.withResolved(target, false, resolved => {
-      if (!resolved.stat.isFile() && !resolved.stat.isDirectory()) fail('NOT_A_REGULAR_FILE');
+      if (!resolved.stat.isFile() && !resolved.stat.isDirectory()) fail('PATH_NOT_ALLOWED');
       if (resolved.stat.isFile() && resolved.stat.nlink !== 1n) fail('PATH_NOT_ALLOWED');
       return resolved.stat;
     });
@@ -83,6 +83,43 @@ export async function executeMutation(name: string, args: Args, settings: Helper
     while (!stat(ancestor)) { if (!parents) fail('PATH_NOT_FOUND'); ancestor = dirname(ancestor); }
     p.withResolved(ancestor, false, dir => { if (!dir.stat.isDirectory()) fail('NOT_A_DIRECTORY'); });
     return undefined;
+  }
+  function subtree(target: string, relocated?: string): string {
+    const p = policy(), records: string[] = [];
+    const deadline = performance.now() + 2000;
+    let count = 0;
+    function budget(depth: number) {
+      check();
+      if (depth > 64 || count >= 10000 || performance.now() > deadline) fail('PATH_NOT_ALLOWED');
+    }
+    function visit(current: string, depth: number, parent?: CheckedPath) {
+      budget(depth); count++;
+      path(current);
+      // Moving a safe basename into a protected context (e.g. .docker/config.json)
+      // must also satisfy the policy at its future location.
+      if (relocated) path(join(relocated, relative(target, current)));
+      p.withResolved(current, false, held => {
+        const st = held.stat;
+        if ((!st.isFile() && !st.isDirectory()) || (st.isFile() && st.nlink !== 1n)) fail('PATH_NOT_ALLOWED');
+        records.push(JSON.stringify([relative(target, current), identity(st)]));
+        if (st.isDirectory()) {
+          // Stream entries so an oversized directory cannot allocate an
+          // unbounded readdir array before the traversal limit is checked.
+          const dir = opendirSync(held.name);
+          try {
+            let entry;
+            while ((entry = dir.readSync()) !== null) {
+              budget(depth + 1);
+              visit(join(current, entry.name), depth + 1, held);
+            }
+          } finally { dir.closeSync(); }
+        }
+        held.verify();
+        if (identity(statSync(held.name, { bigint: true })) !== identity(st)) fail('PATH_NOT_ALLOWED');
+      }, parent);
+    }
+    visit(target, 0);
+    return createHash('sha256').update(records.sort().join('\n')).digest('hex');
   }
   function parent<T>(target: string, create: boolean, visit: (name: string, dir: CheckedPath) => T): T {
     path(target);
@@ -101,12 +138,16 @@ export async function executeMutation(name: string, args: Args, settings: Helper
   if (index === 0 && before && !before.isFile()) fail('NOT_A_REGULAR_FILE');
   const destBefore = index === 1 ? inspect(destination, false) : before;
   if ((index === 0 && mode === 'create_only' && before) || (index === 1 && !args.overwrite && destBefore)) fail('FILE_EXISTS');
+  const sourceTree = index !== 0 && before?.isDirectory() ? subtree(source, index === 1 ? destination : undefined) : undefined;
+  const destinationTree = index === 1 && destBefore?.isDirectory() ? subtree(destination) : undefined;
   const content = index === 0 ? Buffer.from(args.content as string, 'utf8') : Buffer.alloc(0);
   await confirm({ operation: index === 0 ? (mode === 'append' ? '追加文件' : before ? '覆盖写入文件' : '创建文件') : index === 1 ? '移动 / 重命名' : '移入回收站',
     paths: index === 1 ? ['源路径：' + source, '目标路径：' + destination] : [source], reason: args.reason as string | undefined,
     summary: index === 0 ? `${content.length} 字节 / ${(args.content as string).split('\n').length} 行；${before ? '已有文件' : '新文件'}；模式：${mode}` :
       index === 1 ? (destBefore ? '将覆盖已有目标' : '不会覆盖已有目标') : '可在系统废纸篓/回收站还原。绝不永久删除。' }, signal);
   check();
+  if ((sourceTree !== undefined && subtree(source, index === 1 ? destination : undefined) !== sourceTree) ||
+      (destinationTree !== undefined && subtree(destination) !== destinationTree)) fail('PATH_NOT_ALLOWED');
   if (identity(inspect(source, index === 0 && args.create_parents === true)) !== identity(before) ||
       (index === 1 && identity(inspect(destination, false)) !== identity(destBefore))) fail('PATH_NOT_ALLOWED');
   if (index === 2) {

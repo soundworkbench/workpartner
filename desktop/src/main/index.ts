@@ -184,7 +184,9 @@ function start() {
     if (event.senderFrame === win.webContents.mainFrame) relay.wake();
   });
   powerMonitor.on('unlock-screen', () => relay.wake());
-  app.on('before-quit', () => { control.dispose(); banner.destroy(); void relay.stop('app_quit'); });
+  // Release native input synchronously before any other quit handlers run.
+  app.prependListener('before-quit', () => { control.dispose(); });
+  app.on('before-quit', () => { banner.destroy(); void relay.stop('app_quit'); });
   store.cookies.on('changed', (_event, cookie, cause, removed) => {
     void handleCookieChange(cookie, cause, removed).catch(() => { /* The next session check retries. */ });
   });

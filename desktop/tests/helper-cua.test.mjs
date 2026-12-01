@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createMainToolRunner } from '../dist/main/helper-main-runner.js';
 import { DesktopControl } from '../dist/main/helper-cua.js';
 import { createMacBackend, macBackend } from '../dist/main/helper-cua-mac.js';
 import { HelperSettings } from '../dist/main/helper-settings.js';
@@ -88,12 +89,12 @@ test('pause and account switch invalidate running control', async t => {
     await rejected;
   });
 });
-function nativeFixture() {
+function nativeFixture(onPost = () => {}) {
   const posted = [], released = [], unicode = [], flags = [];
   const native = {
     mouse: (_source, type, at, button) => ({ type, at, button }), keyboard: (_source, key, down) => ({ key, down }),
     scroll: (...args) => ({ scroll: args }), integer: (e, field, value) => { e[field] = value; },
-    post: (_tap, e) => posted.push(e), release: e => released.push(e),
+    post: (_tap, e) => { posted.push(e); onPost(e); }, release: e => released.push(e),
     unicode: (e, count, bytes) => { unicode.push(bytes.toString('utf16le')); assert.equal(count * 2, bytes.length); },
     flags: (e, value) => flags.push(value)
   };
@@ -248,4 +249,120 @@ test('a failed activity banner prevents input and does not leave a stale control
   await assert.rejects(f.run(), /banner unavailable/);
   assert.equal(entered, 0);
   assert.equal(f.control.controlling, false);
+});
+
+test('stop, abort and quit cleanup synchronously release held mouse buttons exactly once', async t => {
+  for (const action of ['drag', 'click', 'right_click']) for (const stop of ['emergency', 'signal', 'dispose']) {
+    await t.test(`${action}: ${stop}`, async t => {
+      let down, backendWork;
+      const pressed = new Promise(resolve => { down = resolve; });
+      const n = nativeFixture(e => { if (e.type === 1 || e.type === 3) down(); });
+      const f = fixture(t, { backend: async () => ({ execute: (...args) => (backendWork = n.backend.execute(...args)) }) });
+      f.control.setEnabled(true);
+      const controller = new AbortController();
+      const rejected = assert.rejects(f.run('desktop_mouse_action', {
+        action, x: 10, y: 20, ...(action === 'drag' ? { to_x: 100, to_y: 200 } : {})
+      }, controller.signal), code('USER_STOPPED'));
+      await pressed;
+      const backendRejected = assert.rejects(backendWork, code('USER_STOPPED'));
+      const save = f.settings.setDesktopControlEnabled.bind(f.settings);
+      f.settings.setDesktopControlEnabled = enabled => {
+        assert.equal(n.posted.at(-1).type, action === 'right_click' ? 4 : 2);
+        save(enabled);
+      };
+      if (stop === 'emergency') f.control.emergencyStop();
+      if (stop === 'signal') controller.abort(new ToolError('USER_STOPPED'));
+      if (stop === 'dispose') f.control.dispose();
+      // No await or timer between stop and this assertion.
+      assert.deepEqual(n.posted.map(e => e.type), action === 'right_click' ? [3, 4] : [1, 2]);
+      assert.deepEqual(n.posted.at(-1).at, { x: 10, y: 20 });
+      await Promise.all([rejected, backendRejected]);
+      assert.equal(n.posted.length, 2);
+      assert.equal(n.released.length, 2);
+    });
+  }
+});
+
+test('a key held during synchronous stop is released exactly once', async t => {
+  let f;
+  const n = nativeFixture(e => { if (e.down === true) f.control.emergencyStop(); });
+  f = fixture(t, { backend: async () => n.backend });
+  f.control.setEnabled(true);
+  await assert.rejects(f.run('desktop_keyboard_action', { action: 'key_press', key: 'a' }), code('USER_STOPPED'));
+  assert.deepEqual(n.posted.map(e => e.down), [true, false]);
+});
+
+test('file confirmation synchronously stops input and blocks all desktop tools until the dialog closes', async t => {
+  let down, answer, prompted;
+  const pressed = new Promise(resolve => { down = resolve; });
+  const opened = new Promise(resolve => { prompted = resolve; });
+  const n = nativeFixture(e => { if (e.type === 1) down(); });
+  const f = fixture(t, { backend: async () => n.backend });
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wp-confirm-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'store'));
+  const writable = new HelperSettings(path.join(root, 'store'), async () => root, () => {});
+  writable.bindAccount('writer'); await writable.addDirectory(); writable.setDirectoryAccess(root, 'readwrite');
+  const runner = createMainToolRunner(writable, { control: f.control, confirm: () => {
+    assert.deepEqual(n.posted.map(e => e.type), [1, 2]);
+    prompted(); return new Promise(resolve => { answer = resolve; });
+  } });
+  f.control.setEnabled(true);
+  const stopped = assert.rejects(f.run('desktop_mouse_action', { action: 'drag', x: 0, y: 0, to_x: 100, to_y: 100 }), code('USER_STOPPED'));
+  await pressed;
+  const queued = assert.rejects(f.run('desktop_keyboard_action', { action: 'type_text', text: 'x' }), code('USER_STOPPED'));
+  const controller = new AbortController();
+  const mutation = runner({ name: 'desktop_write_file', args: { path: path.join(root, 'notes'), content: 'data' } }, controller.signal);
+  const cancelled = assert.rejects(mutation, code('USER_STOPPED'));
+  assert.deepEqual(n.posted.map(e => e.type), [1, 2]);
+  const blocked = async () => {
+    for (const name of ['desktop_list_windows', 'desktop_capture_screen', 'desktop_mouse_action', 'desktop_keyboard_action']) {
+      await assert.rejects(runner({ name, args: {} }, new AbortController().signal), code('CONCURRENCY_LIMIT_EXCEEDED'));
+    }
+    assert.equal(n.posted.length, 2);
+    assert.equal(n.requests.length, 0);
+  };
+  await blocked(); // Also blocked while preparing the dialog / draining old work.
+  await opened; await Promise.all([stopped, queued]);
+  await blocked();
+  controller.abort(new ToolError('USER_STOPPED'));
+  await cancelled;
+  await blocked(); // An aborted caller must not unlock a still-open native dialog.
+  answer(true);
+  await delay(0);
+  assert.equal(fs.existsSync(path.join(root, 'notes')), false);
+  await f.run('desktop_mouse_action', { action: 'move', x: 5, y: 5 });
+  assert.equal(n.posted.at(-1).type, 5);
+});
+
+test('type_text enforces the gateway 1..2000 character boundary before posting input', async () => {
+  const n = nativeFixture();
+  for (const text of ['', 'x'.repeat(2001), '中'.repeat(2001)]) {
+    await assert.rejects(n.backend.execute('desktop_keyboard_action', { action: 'type_text', text }, () => {}), code('INVALID_PARAMS'));
+  }
+  assert.equal(n.posted.length, 0);
+  for (const text of ['x', '中'.repeat(2000)]) {
+    await n.backend.execute('desktop_keyboard_action', { action: 'type_text', text }, () => {});
+  }
+  assert.equal(n.posted.length, 4002);
+});
+
+test('confirmation waits for an already started capture to finish before showing the dialog', async t => {
+  let captured, finish;
+  const started = new Promise(resolve => { captured = resolve; });
+  const f = fixture(t, { backend: async () => ({ execute: async (_name, _args, check) => {
+    captured(); await new Promise(resolve => { finish = resolve; }); check(); return {};
+  } }) });
+  f.control.setEnabled(true);
+  const rejected = assert.rejects(f.run('desktop_capture_screen'), code('USER_STOPPED'));
+  await started;
+  const { createConfirmationQueue } = await import('../dist/main/helper-confirm.js');
+  let dialogs = 0;
+  const queue = createConfirmationQueue(async () => { dialogs++; return true; }, () => f.control.holdForConfirmation());
+  const confirmation = queue({ operation: 'write', paths: [], summary: '' }, new AbortController().signal);
+  await rejected;
+  assert.equal(dialogs, 0);
+  await assert.rejects(f.run('desktop_capture_screen'), code('CONCURRENCY_LIMIT_EXCEEDED'));
+  finish(); await confirmation;
+  assert.equal(dialogs, 1);
 });

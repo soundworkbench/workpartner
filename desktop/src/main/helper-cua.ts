@@ -5,7 +5,7 @@ import type { ToolData } from './helper-tools.js';
 
 export const desktopTools = ['desktop_list_windows', 'desktop_capture_screen', 'desktop_mouse_action', 'desktop_keyboard_action'];
 export type Permissions = { supported: boolean; accessibility: boolean; screen: boolean };
-export type DesktopBackend = { execute(name: string, args: Record<string, unknown>, check: () => void): Promise<ToolData> };
+export type DesktopBackend = { execute(name: string, args: Record<string, unknown>, check: () => void, signal?: AbortSignal): Promise<ToolData> };
 export type DesktopOptions = {
   settings: HelperSettings; platform?: string; permissions(): Permissions;
   backend(): Promise<DesktopBackend>; active(value: boolean): void;
@@ -16,6 +16,7 @@ export class DesktopControl {
   private tail: Promise<unknown> = Promise.resolve();
   private idle?: NodeJS.Timeout;
   private registered = false;
+  private confirmations = 0;
   controlling = false;
   constructor(private opts: DesktopOptions) {}
   permissions(): Permissions {
@@ -62,6 +63,18 @@ export class DesktopControl {
     for (const controller of this.jobs) controller.abort(new ToolError('USER_STOPPED'));
     this.active(false);
   }
+  holdForConfirmation() {
+    this.confirmations++;
+    try { this.cancel(); }
+    catch (error) { this.confirmations--; throw error; }
+    // Drain native work (including an already started capture) before showing
+    // any dialog. Aborting callers alone does not mean their backend has exited.
+    const ready = this.tail;
+    let released = false;
+    return { ready, release: () => {
+      if (!released) { released = true; this.confirmations--; }
+    } };
+  }
   emergencyStop() {
     this.cancel();
     // Cancel input before touching disk; a persistence failure cannot leave a
@@ -75,6 +88,7 @@ export class DesktopControl {
     this.registered = false;
   }
   async execute(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolData> {
+    if (this.confirmations) fail('CONCURRENCY_LIMIT_EXCEEDED');
     this.supported();
     if (!desktopTools.includes(name)) fail('TOOL_NOT_SUPPORTED');
     const epoch = this.opts.settings.epoch;
@@ -82,6 +96,7 @@ export class DesktopControl {
     const combined = AbortSignal.any([signal, controller.signal]);
     const check = () => {
       checkSignal(combined);
+      if (this.confirmations) fail('CONCURRENCY_LIMIT_EXCEEDED');
       if (this.opts.settings.epoch !== epoch) fail('USER_STOPPED');
       const state = this.opts.settings.snapshot();
       if (!state.desktopControlEnabled || state.paused) fail('DESKTOP_CONTROL_DISABLED');
@@ -93,7 +108,7 @@ export class DesktopControl {
       check(); this.active(true);
       const backend = await this.opts.backend();
       check();
-      const result = await backend.execute(name, args, check);
+      const result = await backend.execute(name, args, check, combined);
       check();
       return result;
     });

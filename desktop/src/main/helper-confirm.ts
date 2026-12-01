@@ -16,14 +16,22 @@ export function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> 
 
 // Keep the queue locked until the native dialog actually closes, even when a
 // cancelled caller has already returned. A late affirmative answer is inert.
-export function createConfirmationQueue(hook: ConfirmHook = nativeConfirm) {
+export function createConfirmationQueue(hook: ConfirmHook = nativeConfirm,
+  hold?: () => { ready: Promise<unknown>; release(): void }) {
   let tail: Promise<unknown> = Promise.resolve();
   return (request: Confirmation, signal: AbortSignal) => {
+    checkSignal(signal);
+    // Lock synchronously, before even scheduling dialog preparation. The lock
+    // belongs to the actual dialog lifetime, not the abortable caller promise.
+    const guard = hold?.();
     const work = tail.then(async () => {
-      checkSignal(signal);
-      const allowed = await hook(request, signal);
-      checkSignal(signal);
-      if (!allowed) fail('USER_REJECTED');
+      try {
+        await guard?.ready;
+        checkSignal(signal);
+        const allowed = await hook(request, signal);
+        checkSignal(signal);
+        if (!allowed) fail('USER_REJECTED');
+      } finally { guard?.release(); }
     });
     tail = work.catch(() => {});
     return abortable(work, signal);

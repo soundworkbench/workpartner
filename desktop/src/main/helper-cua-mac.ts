@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
+import { checkSignal } from './helper-confirm.js';
 import { fail } from './helper-errors.js';
 import type { DesktopBackend } from './helper-cua.js';
 
@@ -100,7 +101,19 @@ export function createMacBackend({ platform = process.platform, host = () => imp
   platform?: string; host?: () => Promise<Pick<typeof import('electron'), 'screen' | 'desktopCapturer'>>;
   getNative?: () => ReturnType<typeof loadNative>
 } = {}): DesktopBackend { return {
-  async execute(name, args, check) {
+  async execute(name, args, checkState, signal) {
+    const check = () => { if (signal) checkSignal(signal); checkState(); };
+    const held = new Set<() => void>();
+    const releaseAll = () => { for (const release of held) release(); };
+    // Abort listeners run synchronously inside AbortController.abort(). Each
+    // release removes itself first, so normal finally cleanup is idempotent.
+    function track(release: () => void) {
+      const once = () => { if (held.delete(once)) release(); };
+      held.add(once);
+      return once;
+    }
+    signal?.addEventListener('abort', releaseAll, { once: true });
+    try {
     if (platform !== 'darwin') fail('UNSUPPORTED_PLATFORM');
     check();
     if (name === 'desktop_list_windows') {
@@ -168,14 +181,18 @@ export function createMacBackend({ platform = process.platform, host = () => imp
         const steps = Math.ceil(duration / 16);
         const points = Array.from({ length: steps }, (_, i) => point(pos.x + (end.x - pos.x) * (i + 1) / steps, pos.y + (end.y - pos.y) * (i + 1) / steps));
         let current = pos;
-        mouse(1, pos);
-        try { for (const next of points) { await delay(duration / steps); check(); current = next; mouse(6, current); } }
-        finally { mouse(2, current); } // always release a held button on stop
+        const release = track(() => mouse(2, current));
+        try {
+          mouse(1, pos);
+          for (const next of points) { await delay(duration / steps); check(); current = next; mouse(6, current); }
+        } finally { release(); }
       } else {
         const right = action === 'right_click';
         for (let i = 1; i <= (action === 'double_click' ? 2 : 1); i++) {
-          check(); mouse(right ? 3 : 1, pos, right ? 1 : 0, i);
-          try { await delay(20); } finally { mouse(right ? 4 : 2, pos, right ? 1 : 0, i); }
+          check();
+          const release = track(() => mouse(right ? 4 : 2, pos, right ? 1 : 0, i));
+          try { mouse(right ? 3 : 1, pos, right ? 1 : 0, i); await delay(20); }
+          finally { release(); }
           check();
         }
       }
@@ -188,22 +205,26 @@ export function createMacBackend({ platform = process.platform, host = () => imp
       const modifiers = args.modifiers ?? [];
       if (!Array.isArray(modifiers) || modifiers.length > 4 || modifiers.some(v => typeof v !== 'string' || !Object.hasOwn(modifierBits, v))) fail('INVALID_PARAMS');
       const flags = modifiers.reduce((bits, key) => bits | modifierBits[key], 0);
-      if (action === 'type_text' && (typeof args.text !== 'string' || !args.text.length || Buffer.from(args.text).toString('utf8') !== args.text || args.text.includes('\0') || Buffer.byteLength(args.text) > 65536)) fail('INVALID_PARAMS');
+      if (action === 'type_text' && (typeof args.text !== 'string' || !args.text.length || Buffer.from(args.text).toString('utf8') !== args.text || args.text.includes('\0') || args.text.length > 2000)) fail('INVALID_PARAMS');
       const key = typeof args.key === 'string' && args.key.length === 1 ? args.key.toLowerCase() : args.key;
       if (action === 'key_press' && (typeof key !== 'string' || !Object.hasOwn(keys, key))) fail('INVALID_PARAMS');
       const n = getNative();
       const press = (code: number, text?: string) => {
         const configure = (e: unknown) => { n.flags(e, flags); if (text !== undefined) n.unicode(e, text.length, Buffer.from(text, 'utf16le')); };
         check();
-        event(n, n.keyboard(null, code, true), configure);
-        // Release before yielding so cancellation cannot leave a key held.
-        event(n, n.keyboard(null, code, false), configure);
+        const release = track(() => event(n, n.keyboard(null, code, false), configure));
+        try { event(n, n.keyboard(null, code, true), configure); }
+        finally { release(); }
+        check();
       };
       if (action === 'type_text') for (const char of args.text as string) { check(); press(0, char); await delay(1); }
       else press(keys[key as string]);
       return { action, ok: true };
     }
     fail('TOOL_NOT_SUPPORTED');
+    } finally {
+      try { releaseAll(); } finally { signal?.removeEventListener('abort', releaseAll); }
+    }
   }
 };
 }
