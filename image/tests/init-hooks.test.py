@@ -1,5 +1,6 @@
 """Exercise startup hooks, projected files and service supervision offline."""
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -353,6 +354,7 @@ exec ''' + shlex.quote(timeout) + ' --foreground --kill-after=0.2s 1s "$@"\n')
 ( sleep 0.2; touch "$STATE/auxiliary-exited"; exit 19 ) &
 '''
             self.write(app / 'bin/wp-init-hooks.sh', helper)
+            self.write(app / 'bin/orca-supervisor.sh', (ROOT / 'bin/orca-supervisor.sh').read_text())
             self.write(data / '.zp-init.d/00-order.sh', '''
 [ -f "$STATE/baseline" ] || exit 91
 [ -d "$HOME/srv" ] && [ ! -L "$HOME/srv" ] || exit 93
@@ -393,8 +395,11 @@ esac
             self.executable('python3', f'if [[ "$*" == *wp-feishu-bot.py* ]]; then exec {sys.executable} "$@"; fi\nexit 0\n')
             self.executable('curl', 'exit 0\n')
             source = (ROOT / 'bin/start.sh').read_text()
-            source = source.replace('/opt/workpartner', str(app)).replace('/opt/aionui', str(ui))
-            source = source.replace('/tmp/aionui', str(root / 'uploads')).replace('/data', str(data))
+            # Replace once: TMPDIR itself may live under /data, so sequential
+            # replacements would rewrite the already expanded fixture paths.
+            paths = {'/opt/workpartner': str(app), '/opt/aionui': str(ui),
+                     '/tmp/aionui': str(root / 'uploads'), '/data': str(data)}
+            source = re.sub('|'.join(map(re.escape, paths)), lambda match: paths[match.group()], source)
             script = self.write(root / 'start.sh', source)
             env = dict(self.env, STATE=str(state), FIXTURE_DATA=str(data), RELAY=str(relay),
                        MCP_STATUS=str(mcp_status),
@@ -411,7 +416,10 @@ esac
                 process = subprocess.Popen(['bash', str(script)], env=env, stdout=output,
                                            stderr=subprocess.STDOUT, start_new_session=True)
                 try:
-                    self.wait_for(lambda: all((state / (name + '-ready')).exists() for name in services), process)
+                    try:
+                        self.wait_for(lambda: all((state / (name + '-ready')).exists() for name in services), process)
+                    except AssertionError:
+                        self.fail(log.read_text())
                     self.assertTrue((state / 'mcp-after-hooks').exists(), log.read_text())
                     self.assertFalse((state / 'unexpected-node-call').exists(), log.read_text())
                     if mcp_status:

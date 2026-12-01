@@ -8,6 +8,7 @@ import fcntl
 import runpy
 import signal
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -394,6 +395,85 @@ def provision(name):
     raise ProvisionError('created bot was not listed')
 
 
+DESKTOP_BEGIN = '<!-- BEGIN WORKPARTNER DESKTOP -->'
+DESKTOP_END = '<!-- END WORKPARTNER DESKTOP -->'
+DESKTOP_SOUL = '''### 本机桌面与文件夹能力规范
+- 调用本机文件或桌面操控前，先检查在线设备与权限。
+- 涉及写入、移动、移入回收站时，先在对话里简要说明要改动什么，并告知用户本机将弹出确认框；若用户拒绝（USER_REJECTED），立即停止且不重复弹窗。
+- 本机桌面操控默认关闭，仅在用户明确要求操控桌面时调用；若提示未开启或缺少系统权限，引导用户在桌面端「本机访问设置」中开启。
+- 若用户触发一键急停（USER_STOPPED），立刻停止全部后续操控并回报当前状态。
+'''
+
+
+def update_desktop_soul(bot):
+    # `bot list` is a roster without folder names. Orca writes each home's
+    # stable id into bot.json; names/slugs can change or have numeric suffixes.
+    homes = []
+    for record in (DATA / 'bots').glob('*/bot.json'):
+        try:
+            if json.loads(record.read_bytes()).get('id') == bot['id']:
+                homes.append(record.parent)
+        except (OSError, ValueError, AttributeError):
+            continue
+    if len(homes) != 1:
+        raise ProvisionError('bot home unavailable or ambiguous')
+    path = homes[0] / 'SOUL.md'
+    before = path.read_bytes().decode('utf-8')
+    block = DESKTOP_BEGIN + '\n' + DESKTOP_SOUL + DESKTOP_END
+    pattern = re.compile(re.escape(DESKTOP_BEGIN) + r'.*?' + re.escape(DESKTOP_END), re.S)
+    if DESKTOP_BEGIN in before or DESKTOP_END in before:
+        if before.count(DESKTOP_BEGIN) != 1 or before.count(DESKTOP_END) != 1 or not pattern.search(before):
+            raise ProvisionError('incomplete desktop persona markers')
+        after = pattern.sub(lambda _: block, before)
+    else:
+        after = before + ('\n\n' if before else '') + block + '\n'
+    if after == before:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.desktop-soul-', delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(after.encode('utf-8'))
+            stream.flush()
+            os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def provision_desktop(bot):
+    """Best effort on both creation and restart; never delay the bridge for a failed tool."""
+    try:
+        check = subprocess.run(['node', str(Path(__file__).with_name('wp-desktop-mcp-proxy.mjs')), '--check'],
+                               capture_output=True, text=True, timeout=5, check=False)
+        if check.returncode != 0:
+            return
+        url = check.stdout.strip()
+        # Use only the validated loopback URL, never arbitrary environment URLs.
+        parsed = urlsplit(url)
+        if parsed.scheme != 'http' or parsed.hostname != '127.0.0.1' or parsed.path != '/mcp':
+            raise ProvisionError('invalid desktop proxy URL')
+        try:
+            update_desktop_soul(bot)
+        except Exception:
+            log('本机能力规范更新失败，下次启动重试')
+        # Listener readiness does not read a token or invoke a desktop operation.
+        with socket.create_connection(('127.0.0.1', parsed.port), timeout=2):
+            pass
+        result = run_json([ORCA, 'bot', 'tools', '--bot', bot['name'], '--json'], timeout=5)
+        # Orca 1.4.281 lists bot-owned tools in `own`; inherited host tools
+        # do not replace the bot's persistent registration.
+        servers = result.get('own')
+        if not isinstance(servers, list):
+            raise ProvisionError('invalid bot tools response')
+        if any(isinstance(entry, dict) and entry.get('name') == 'workpartner-desktop' for entry in servers):
+            return
+        run_json([ORCA, 'bot', 'tools', 'add', url, '--name', 'workpartner-desktop',
+                  '--bot', bot['name'], '--json'], timeout=10)
+    except Exception:
+        # CLI output can include tool responses. Never log it or exception details.
+        log('本机桌面 MCP 挂载失败，下次启动重试；机器人与飞书桥继续启动')
+
+
 def refresh_bridge():
     helper = runpy.run_path(str(Path(__file__).with_name('wp-bridge-defaults.py')))
     base = Path(os.environ.get('WP_CC_CONNECT_DIR', '/data/.cc-connect'))
@@ -438,6 +518,7 @@ def main():
             except (OSError, ValueError):
                 saved = {}
             if isinstance(saved, dict) and any(bot.get('id') == saved.get('id') for bot in bots):
+                provision_desktop(next(bot for bot in bots if bot.get('id') == saved.get('id')))
                 refresh_bridge()
                 log('默认机器人已存在，跳过创建')
                 return 0
@@ -446,6 +527,7 @@ def main():
                 raise ProvisionError('default bot must use Claude Code')
             atomic_json(STATE, {'id': bot['id'], 'name': bot['name'],
                                 'createdAt': int(time.time())})
+            provision_desktop(bot)
             refresh_bridge()
             log('默认机器人已就绪；临时设备已撤销')
             return 0

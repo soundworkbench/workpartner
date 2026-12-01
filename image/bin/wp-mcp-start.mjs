@@ -1,6 +1,7 @@
 import { organizationData } from '../organization/resolve.mjs';
 import { hubConfig, listHubTools } from '../organization/mcp-hub.mjs';
 import { spawnSync } from 'node:child_process';
+import { desktopProxySettings } from './wp-desktop-mcp-settings.mjs';
 
 let config, enabled = false;
 try {
@@ -12,7 +13,9 @@ try {
   if (organizationData().desktop?.enabled === true) {
     const origin = new URL(process.env.PARTNER_INTERNAL_ORIGIN);
     if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password || origin.search || origin.hash) throw new Error('Invalid origin');
-    configs.push({ name: 'workpartner-desktop', url: new URL('/desktop-mcp', origin).href, headerScript: 'wp-desktop-mcp-headers.py' });
+    configs.push(process.env.WP_ORCA === '1'
+      ? { name: 'workpartner-desktop', url: desktopProxySettings().url }
+      : { name: 'workpartner-desktop', url: new URL('/desktop-mcp', origin).href, headerScript: 'wp-desktop-mcp-headers.py' });
   }
 } catch { console.warn('Desktop MCP configuration unavailable; managed desktop tools disabled for this start.'); }
 const result = spawnSync('python3', ['-I', new URL('./wp-mcp-config.py', import.meta.url).pathname], {

@@ -84,6 +84,10 @@ def update_claude(text, configs):
         if name not in names:
             server_text = property_value(server_text, name, None)
     for config in configs:
+        if 'keyEnvironment' not in config and 'headerScript' not in config:
+            entry = {'type': 'http', 'url': config['url'], 'alwaysLoad': True}
+            server_text = property_value(server_text, config['name'], json.dumps(entry, ensure_ascii=False))
+            continue
         script = config.get('headerScript', 'wp-mcp-headers.py')
         if script not in ('wp-mcp-headers.py', 'wp-desktop-mcp-headers.py'):
             raise ValueError('Unsupported header helper')
@@ -110,11 +114,15 @@ def update_codex(text, configs):
     personal = tomllib.loads(clean)
     blocks = []
     for config in configs:
+        if config.get('headerScript') and 'keyEnvironment' not in config:
+            continue  # Codex cannot execute dynamic header helpers.
         name = config['name']
         if name in personal.get('mcp_servers', {}):
             raise ValueError('Personal MCP name collision')
-        blocks.append(f'[mcp_servers.{name}]\nurl = {json.dumps(config["url"])}\n'
-                      f'bearer_token_env_var = {json.dumps(config["keyEnvironment"])}\n')
+        block = f'[mcp_servers.{name}]\nurl = {json.dumps(config["url"])}\n'
+        if 'keyEnvironment' in config:
+            block += f'bearer_token_env_var = {json.dumps(config["keyEnvironment"])}\n'
+        blocks.append(block)
     if blocks:
         clean += f'\n{BEGIN}\n' + ''.join(blocks) + f'{END}\n'
     tomllib.loads(clean)
@@ -140,8 +148,6 @@ def main():
     configs = options.get('configs')
     if configs is None:
         configs = [options['config']] if options.get('enabled') else []
-    # Desktop uses dynamic file headers, unsupported by Codex at this stage.
-    codex_configs = [config for config in configs if config.get('headerScript') != 'wp-desktop-mcp-headers.py']
     updates = []
     for path, default in [(codex, ''), (claude, '{}\n')]:
         if path.exists():
@@ -149,7 +155,7 @@ def main():
                 before = stream.read()
         else:
             before = default
-        after = update_claude(before, configs) if path == claude else update_codex(before, codex_configs)
+        after = update_claude(before, configs) if path == claude else update_codex(before, configs)
         if after != before:
             updates.append((path, after))
     # Parse and detect collisions in both engines before changing either file.
