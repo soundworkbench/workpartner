@@ -1,0 +1,109 @@
+name: Desktop build
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Build target platform
+        type: choice
+        default: mac
+        options: [mac, win, both]
+      brand_profile:
+        description: Brand profile (default uses open-source defaults; stage/prod require brand secrets)
+        type: choice
+        default: default
+        options: [default, stage, prod]
+      encrypt_artifact:
+        description: Encrypt uploaded installer artifact (always enforced for stage/prod)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  build-mac:
+    if: inputs.target == 'mac' || inputs.target == 'both'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      BUILD_TARGET: mac
+      BRAND_PROFILE: ${{ inputs.brand_profile }}
+      ENCRYPT_ARTIFACT: ${{ inputs.encrypt_artifact }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate inputs and required secrets
+        run: node desktop/scripts/build-desktop.mjs preflight
+        env:
+          DESKTOP_BRAND_REPO: ${{ secrets.DESKTOP_BRAND_REPO }}
+          DESKTOP_BRAND_DEPLOY_KEY: ${{ secrets.DESKTOP_BRAND_DEPLOY_KEY }}
+          DESKTOP_ARTIFACT_PASSPHRASE: ${{ secrets.DESKTOP_ARTIFACT_PASSPHRASE }}
+      - name: Install desktop dependencies
+        run: node desktop/scripts/build-desktop.mjs install
+      - name: Apply private brand
+        if: inputs.brand_profile != 'default'
+        run: node desktop/scripts/apply-brand-repo.mjs
+        env:
+          DESKTOP_BRAND_REPO: ${{ secrets.DESKTOP_BRAND_REPO }}
+          DESKTOP_BRAND_DEPLOY_KEY: ${{ secrets.DESKTOP_BRAND_DEPLOY_KEY }}
+      - name: Build installer
+        run: node desktop/scripts/build-desktop.mjs build
+      - name: Prepare artifact (private brands always encrypted)
+        run: node desktop/scripts/build-desktop.mjs artifact
+        env:
+          DESKTOP_ARTIFACT_PASSPHRASE: ${{ secrets.DESKTOP_ARTIFACT_PASSPHRASE }}
+      - name: Remove private checkout, SSH key and build files
+        if: always()
+        run: node desktop/scripts/build-desktop.mjs cleanup
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workpartner-desktop-mac-arm64
+          path: upload/
+          if-no-files-found: error
+          retention-days: 3
+  build-win:
+    if: inputs.target == 'win' || inputs.target == 'both'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BUILD_TARGET: win
+      BRAND_PROFILE: ${{ inputs.brand_profile }}
+      ENCRYPT_ARTIFACT: ${{ inputs.encrypt_artifact }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate inputs and required secrets
+        run: node desktop/scripts/build-desktop.mjs preflight
+        env:
+          DESKTOP_BRAND_REPO: ${{ secrets.DESKTOP_BRAND_REPO }}
+          DESKTOP_BRAND_DEPLOY_KEY: ${{ secrets.DESKTOP_BRAND_DEPLOY_KEY }}
+          DESKTOP_ARTIFACT_PASSPHRASE: ${{ secrets.DESKTOP_ARTIFACT_PASSPHRASE }}
+      - name: Install desktop dependencies
+        run: node desktop/scripts/build-desktop.mjs install
+      - name: Apply private brand
+        if: inputs.brand_profile != 'default'
+        run: node desktop/scripts/apply-brand-repo.mjs
+        env:
+          DESKTOP_BRAND_REPO: ${{ secrets.DESKTOP_BRAND_REPO }}
+          DESKTOP_BRAND_DEPLOY_KEY: ${{ secrets.DESKTOP_BRAND_DEPLOY_KEY }}
+      - name: Build installer
+        run: node desktop/scripts/build-desktop.mjs build
+      - name: Prepare artifact (private brands always encrypted)
+        run: node desktop/scripts/build-desktop.mjs artifact
+        env:
+          DESKTOP_ARTIFACT_PASSPHRASE: ${{ secrets.DESKTOP_ARTIFACT_PASSPHRASE }}
+      - name: Remove private checkout, SSH key and build files
+        if: always()
+        run: node desktop/scripts/build-desktop.mjs cleanup
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workpartner-desktop-win-x64
+          path: upload/
+          if-no-files-found: error
+          retention-days: 3
