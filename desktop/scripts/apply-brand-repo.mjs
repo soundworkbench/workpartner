@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { chmod, cp, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export function childEnvironment() {
@@ -41,6 +41,35 @@ async function rejectLinks(path) {
   } else if (!info.isFile()) throw new Error('Unsupported brand file');
 }
 
+function windowsUser(run) {
+  return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '[System.Security.Principal.WindowsIdentity]::GetCurrent().Name']).toString().trim();
+}
+
+export async function removeTree(targetPath, run = quietRun) {
+  async function makeWritable(path) {
+    try {
+      const info = await lstat(path);
+      // Never chmod or traverse links: their targets may be outside this tree.
+      if (info.isSymbolicLink()) return;
+      if (info.isDirectory()) {
+        await chmod(path, 0o700);
+        for (const name of await readdir(path)) await makeWritable(join(path, name));
+      } else if (info.isFile()) {
+        if (process.platform === 'win32' && basename(path) === 'deploy-key') {
+          // The SSH key may retain the read-only ACL from an interrupted injection.
+          run('icacls.exe', [path, '/grant:r', `${windowsUser(run)}:F`]);
+        }
+        await chmod(path, 0o600);
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  await makeWritable(targetPath);
+  await rm(targetPath, { recursive: true, force: true, maxRetries: 3 });
+}
+
 export async function applyBrandRepo(brandRepo, desktopDir, profile) {
   if (!['stage', 'prod'].includes(profile)) throw new Error('Invalid brand profile');
   const source = join(brandRepo, 'desktop');
@@ -73,34 +102,50 @@ export function privateDirectory(workspace, runnerTemp) {
 
 export async function injectBrand(workspace, profile, runnerTemp = process.env.RUNNER_TEMP, run = quietRun) {
   if (profile === 'default') return;
-  if (!['stage', 'prod'].includes(profile)) throw new Error('Invalid brand profile');
-  const repo = process.env.DESKTOP_BRAND_REPO, key = process.env.DESKTOP_BRAND_DEPLOY_KEY;
-  if (!repo || !key) throw new Error('Brand secrets are required');
-  // Only SSH URLs are accepted; do not allow local paths or credential-bearing HTTPS URLs.
-  if (!/^(?:[\w.-]+@[\w.-]+:[\w./-]+|ssh:\/\/[\w.-]+@[\w.-]+(?::\d+)?\/[\w./-]+)$/.test(repo)) {
-    throw new Error('An SSH repository URL is required');
-  }
-  const temp = privateDirectory(workspace, runnerTemp);
-  await mkdir(temp, { mode: 0o700 });
-  const keyFile = join(temp, 'deploy-key');
+  let phase = 'PREFLIGHT_FAILED', temp;
   try {
+    if (!['stage', 'prod'].includes(profile)) throw new Error('Invalid brand profile');
+    const repo = process.env.DESKTOP_BRAND_REPO, key = process.env.DESKTOP_BRAND_DEPLOY_KEY;
+    if (!repo || !key) throw new Error('Brand secrets are required');
+    // Only SSH URLs are accepted; do not allow local paths or credential-bearing HTTPS URLs.
+    if (!/^(?:[\w.-]+@[\w.-]+:[\w./-]+|ssh:\/\/[\w.-]+@[\w.-]+(?::\d+)?\/[\w./-]+)$/.test(repo)) {
+      throw new Error('An SSH repository URL is required');
+    }
+    const privatePath = privateDirectory(workspace, runnerTemp);
+    await mkdir(privatePath, { mode: 0o700 });
+    temp = privatePath;
+    const keyFile = join(temp, 'deploy-key');
+    phase = 'KEY_ACL_FAILED';
     await writeFile(keyFile, key.endsWith('\n') ? key : key + '\n', { mode: 0o600, flag: 'wx' });
     if (process.platform === 'win32') {
-      const user = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        '[System.Security.Principal.WindowsIdentity]::GetCurrent().Name']).toString().trim();
+      const user = windowsUser(run);
       run('icacls.exe', [keyFile, '/inheritance:r', '/grant:r', `${user}:R`]);
     } else { await chmod(keyFile, 0o600); }
     const quote = value => "'" + value.replaceAll('\\', '/').replaceAll("'", "'\\''") + "'";
     const ssh = `ssh -i ${quote(keyFile)} -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=${quote(join(temp, 'known-hosts'))}`;
     const checkout = join(temp, 'repo');
+    phase = 'CLONE_FAILED';
     run('git', ['clone', '--quiet', '--depth', '1', '--single-branch', '--no-tags', '--', repo, checkout],
       { env: { ...childEnvironment(), GIT_SSH_COMMAND: ssh, GIT_TERMINAL_PROMPT: '0' } });
-    await rm(keyFile, { force: true });
+    phase = 'CLEANUP_FAILED';
+    await removeTree(keyFile, run);
+    phase = 'APPLY_FAILED';
     await applyBrandRepo(checkout, join(workspace, 'desktop'), profile);
-  } finally { await rm(temp, { recursive: true, force: true }); }
+  } catch { throw new Error(phase); }
+  finally {
+    if (temp) {
+      try { await removeTree(temp, run); }
+      catch { throw new Error('CLEANUP_FAILED'); }
+    }
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try { await injectBrand(process.cwd(), process.env.BRAND_PROFILE); }
-  catch { console.error('Brand injection failed; verify profile and brand secrets.'); process.exitCode = 1; }
+  catch (error) {
+    const phase = ['PREFLIGHT_FAILED', 'KEY_ACL_FAILED', 'CLONE_FAILED', 'APPLY_FAILED', 'CLEANUP_FAILED']
+      .includes(error.message) ? error.message : 'FAILED';
+    console.error(phase);
+    process.exitCode = 1;
+  }
 }

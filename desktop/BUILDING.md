@@ -1,6 +1,7 @@
 # Desktop builds
 
-Run the **Desktop build** workflow manually. Choose `mac`, `win`, or `both`.
+Run the **Desktop build** workflow manually. The default target is `both`, which
+builds Mac and Windows. Choose `mac` or `win` to build just one platform.
 It uses Node 22 and the public `macos-15` / `windows-latest` runners to package
 unsigned Mac arm64 DMGs and Windows x64 NSIS installers. No release is published.
 Artifacts expire after three days.
