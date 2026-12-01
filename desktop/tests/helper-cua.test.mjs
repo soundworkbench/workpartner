@@ -189,11 +189,21 @@ test('Unicode input, key names and modifiers work and text stops between charact
   const f = nativeFixture(), run = (args, check = () => {}) => f.backend.execute('desktop_keyboard_action', args, check);
   await run({ action: 'type_text', text: '中A🙂' });
   assert.deepEqual(f.unicode, ['中', '中', 'A', 'A', '🙂', '🙂']);
+  await run({ action: 'key_press', key: 'space', modifiers: ['command'] });
+  assert.equal(f.posted.at(-1).key, 49);
+  assert.equal(f.flags.at(-1), 1 << 20);
+  for (const [key, code] of [['return', 36], ['enter', 36], ['esc', 53], ['arrowup', 126], ['f5', 96], ['.', 47], [' ', 49]]) {
+    await run({ action: 'key_press', key });
+    assert.equal(f.posted.at(-1).key, code);
+  }
+  await run({ action: 'key_press', key: 'return', modifiers: ['COMMAND', 'SHIFT'] });
+  assert.equal(f.flags.at(-1), (1 << 20) | (1 << 17));
   await run({ action: 'key_press', key: 'Enter', modifiers: ['command', 'shift'] });
   assert.equal(f.posted.at(-1).key, 36);
   assert.equal(f.flags.at(-1), (1 << 20) | (1 << 17));
   for (const key of ['F12', 'Up', 'Home', 'a', 'A', '0', 'Escape', 'Delete']) await run({ action: 'key_press', key });
-  for (const args of [{ action: 'key_press', key: 'unknown' }, { action: 'key_press', key: '__proto__' },
+  for (const args of [{ action: 'key_press', key: 'invalid_key' }, { action: 'key_press', key: '' },
+    { action: 'key_press', key: 'unknown' }, { action: 'key_press', key: '__proto__' },
     { action: 'key_press', key: 'a', modifiers: ['__proto__'] }, { action: 'type_text', text: '' },
     { action: 'type_text', text: '\ud800' }, { action: 'type_text', text: '\0' }]) {
     await assert.rejects(run(args), code('INVALID_PARAMS'));

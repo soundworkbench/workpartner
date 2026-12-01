@@ -10,9 +10,14 @@ const keys: Record<string, number> = {
   a:0,s:1,d:2,f:3,h:4,g:5,z:6,x:7,c:8,v:9,b:11,q:12,w:13,e:14,r:15,y:16,t:17,
   '1':18,'2':19,'3':20,'4':21,'6':22,'5':23,'9':25,'7':26,'8':28,'0':29,
   o:31,u:32,i:34,p:35,l:37,j:38,k:40,n:45,m:46,
-  Return:36,Enter:36,Escape:53,Tab:48,Space:49,Backspace:51,Delete:117,
-  Up:126,Down:125,Left:123,Right:124,Home:115,End:119,PageUp:116,PageDown:121,
-  F1:122,F2:120,F3:99,F4:118,F5:96,F6:97,F7:98,F8:100,F9:101,F10:109,F11:103,F12:111
+  '-':27,minus:27,'=':24,equal:24,equals:24,'[':33,bracketleft:33,']':30,bracketright:30,
+  '\\':42,backslash:42,';':41,semicolon:41,"'":39,quote:39,',':43,comma:43,'.':47,period:47,
+  '/':44,slash:44,'`':50,backquote:50,
+  return:36,enter:36,escape:53,esc:53,tab:48,space:49,' ':49,backspace:51,back_space:51,
+  delete:117,del:117,forwarddelete:117,
+  up:126,arrowup:126,down:125,arrowdown:125,left:123,arrowleft:123,right:124,arrowright:124,
+  home:115,end:119,pageup:116,page_up:116,pagedown:121,page_down:121,
+  f1:122,f2:120,f3:99,f4:118,f5:96,f6:97,f7:98,f8:100,f9:101,f10:109,f11:103,f12:111
 };
 const modifierBits: Record<string, number> = { command: 1 << 20, control: 1 << 18, alt: 1 << 19, shift: 1 << 17 };
 function number(value: unknown, fallback: number, min: number, max: number, integer = false) {
@@ -203,10 +208,11 @@ export function createMacBackend({ platform = process.platform, host = () => imp
       const action = args.action;
       if (!['type_text', 'key_press'].includes(action as string)) fail('INVALID_PARAMS');
       const modifiers = args.modifiers ?? [];
-      if (!Array.isArray(modifiers) || modifiers.length > 4 || modifiers.some(v => typeof v !== 'string' || !Object.hasOwn(modifierBits, v))) fail('INVALID_PARAMS');
-      const flags = modifiers.reduce((bits, key) => bits | modifierBits[key], 0);
+      const normalizedModifiers = Array.isArray(modifiers) ? modifiers.map(v => typeof v === 'string' ? v.toLowerCase() : v) : [];
+      if (!Array.isArray(modifiers) || modifiers.length > 4 || normalizedModifiers.some(v => typeof v !== 'string' || !Object.hasOwn(modifierBits, v))) fail('INVALID_PARAMS');
+      const flags = normalizedModifiers.reduce((bits, key) => bits | modifierBits[key as string], 0);
       if (action === 'type_text' && (typeof args.text !== 'string' || !args.text.length || Buffer.from(args.text).toString('utf8') !== args.text || args.text.includes('\0') || args.text.length > 2000)) fail('INVALID_PARAMS');
-      const key = typeof args.key === 'string' && args.key.length === 1 ? args.key.toLowerCase() : args.key;
+      const key = typeof args.key === 'string' ? (args.key === ' ' ? ' ' : args.key.trim().toLowerCase()) : args.key;
       if (action === 'key_press' && (typeof key !== 'string' || !Object.hasOwn(keys, key))) fail('INVALID_PARAMS');
       const n = getNative();
       const press = (code: number, text?: string) => {
