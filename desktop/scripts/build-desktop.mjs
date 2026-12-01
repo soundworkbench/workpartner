@@ -52,11 +52,14 @@ export async function buildInstaller(workspace, target) {
     const brand = JSON.parse(await readFile(join(desktop, 'brand/default/brand.json'), 'utf8'));
     const pkg = JSON.parse(await readFile(join(desktop, 'package.json'), 'utf8'));
     const name = safeComponent(brand.productName), version = safeComponent(pkg.version);
-    // makehybrid appends .iso unless its output already uses that extension.
-    const intermediate = join(release, 'installer.iso');
+    const hybridPrefix = 'installer-hybrid';
     try {
-      quietRun('hdiutil', ['makehybrid', '-hfs', '-hfs-volume-name', name, '-o', intermediate, join(release, 'mac-arm64')]);
+      quietRun('hdiutil', ['makehybrid', '-hfs', '-hfs-volume-name', name, '-o', join(release, hybridPrefix), join(release, 'mac-arm64')]);
     } catch { throw new Error('DMG_HYBRID_FAILED'); }
+    // hdiutil may append an image extension. Use the file it actually created.
+    const hybrids = (await readdir(release)).filter(file => file === hybridPrefix || file.startsWith(hybridPrefix + '.'));
+    if (hybrids.length !== 1 || !(await lstat(join(release, hybrids[0]))).isFile()) throw new Error('DMG_HYBRID_FAILED');
+    const intermediate = join(release, hybrids[0]);
     try {
       quietRun('hdiutil', ['convert', intermediate, '-format', 'UDZO', '-o', join(release, `${name}-${version}-arm64.dmg`)]);
     } catch (error) { throw new Error(`DMG_CONVERT_FAILED:${error.reason}`); }
