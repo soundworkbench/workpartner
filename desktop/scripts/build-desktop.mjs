@@ -45,14 +45,20 @@ export async function buildInstaller(workspace, target) {
     env: { ...childEnvironment(), CSC_IDENTITY_AUTO_DISCOVERY: 'false', WP_DESKTOP_OUTPUT: 'release' },
   });
   await rm(release, { recursive: true, force: true });
-  npmRun(['run', 'package', '--', ...(target === 'mac' ? ['--mac', 'dir', '--arm64'] : ['--win', 'nsis', '--x64']), '--publish', 'never']);
+  try {
+    npmRun(['run', 'package', '--', ...(target === 'mac' ? ['--mac', 'dir', '--arm64'] : ['--win', 'nsis', '--x64']), '--publish', 'never']);
+  } catch { throw new Error('PACKAGE_FAILED'); }
   if (target === 'mac') {
     const brand = JSON.parse(await readFile(join(desktop, 'brand/default/brand.json'), 'utf8'));
     const pkg = JSON.parse(await readFile(join(desktop, 'package.json'), 'utf8'));
     const name = safeComponent(brand.productName), version = safeComponent(pkg.version);
     const intermediate = join(release, 'installer.cdr');
-    quietRun('hdiutil', ['makehybrid', '-hfs', '-hfs-volume-name', name, '-o', intermediate, join(release, 'mac-arm64')]);
-    quietRun('hdiutil', ['convert', intermediate, '-format', 'UDZO', '-o', join(release, `${name}-${version}-arm64.dmg`)]);
+    try {
+      quietRun('hdiutil', ['makehybrid', '-hfs', '-hfs-volume-name', name, '-o', intermediate, join(release, 'mac-arm64')]);
+    } catch { throw new Error('DMG_HYBRID_FAILED'); }
+    try {
+      quietRun('hdiutil', ['convert', intermediate, '-format', 'UDZO', '-o', join(release, `${name}-${version}-arm64.dmg`)]);
+    } catch { throw new Error('DMG_CONVERT_FAILED'); }
     await rm(intermediate, { force: true });
   }
 }
@@ -110,8 +116,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (mode === 'artifact') await prepareArtifact(workspace, target, process.env.BRAND_PROFILE, process.env.ENCRYPT_ARTIFACT);
     else if (mode === 'cleanup') await cleanup(workspace);
     else throw new Error('Invalid operation');
-  } catch {
-    console.error('Desktop operation failed; verify inputs, secrets and build prerequisites.');
+  } catch (error) {
+    const phase = ['PACKAGE_FAILED', 'DMG_HYBRID_FAILED', 'DMG_CONVERT_FAILED'].includes(error.message) ? error.message : 'FAILED';
+    console.error(`Desktop operation ${phase}; verify inputs, secrets and build prerequisites.`);
     process.exitCode = 1;
   }
 }
