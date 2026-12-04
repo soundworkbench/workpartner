@@ -17,14 +17,14 @@ export function aiScoreCard(data, { publicOrigin = '' } = {}) {
     ['历史对比', numeric(history.score ?? latest.historyScore), 20],
   ];
   const tips = Array.isArray(latest.tips) ? latest.tips.slice(0, 3) : [];
-  const url = `${String(publicOrigin).replace(/\/$/, '')}/_wp/ai-score`;
+  const url = `${String(publicOrigin || '').replace(/\/$/, '')}/_wp/ai-score`;
   return {
     config: { wide_screen_mode: true },
-    header: { title: { tag: 'plain_text', content: `昨日 AI 得分 · ${titleDate}${latest.backfilled ? '（补算）' : ''}` }, template: LEVEL_COLOR[level] || 'blue' },
+    header: { title: { tag: 'plain_text', content: `昨日 AI 得分 · ${titleDate}${latest.backfilled ? '（补算）' : ''}` }, template: Object.hasOwn(LEVEL_COLOR, level) ? LEVEL_COLOR[level] : 'blue' },
     elements: [
-      { tag: 'div', text: { tag: 'lark_md', content: `**${safe(score)} 分**　${safe(level)}\\n${safe(comparison)}` } },
-      { tag: 'column_set', flex_mode: 'none', columns: cols.map(([name, value, max]) => ({ tag: 'column', width: 'weighted', elements: [{ tag: 'div', text: { tag: 'plain_text', content: `${name}\\n${value}/${max}` } }] })) },
-      ...(tips.length ? [{ tag: 'div', text: { tag: 'lark_md', content: `**改进提示**\\n${tips.map(t => `• ${safe(t)}`).join('\\n')}` } }] : []),
+      { tag: 'div', text: { tag: 'lark_md', content: `**${safe(score)} 分**　${safe(level)}\n${safe(comparison)}` } },
+      { tag: 'column_set', flex_mode: 'none', columns: cols.map(([name, value, max]) => ({ tag: 'column', width: 'weighted', weight: 1, elements: [{ tag: 'div', text: { tag: 'plain_text', content: `${name}\n${value}/${max}` } }] })) },
+      ...(tips.length ? [{ tag: 'div', text: { tag: 'lark_md', content: `**改进提示**\n${tips.map(t => `• ${safe(t)}`).join('\n')}` } }] : []),
       { tag: 'action', actions: [{ tag: 'button', type: 'primary', text: { tag: 'plain_text', content: '查看近 10 日走势与明细' }, url }] },
       { tag: 'note', elements: [{ tag: 'plain_text', content: '只统计时间、次数、成败等元数据，不读取对话内容' }] },
     ],
@@ -43,6 +43,6 @@ export function createAiScoreFeishu(organization, { fetcher = fetch, log = conso
     if (!auth.tenant_access_token) throw new Error('飞书鉴权失败');
     token = auth.tenant_access_token; tokenExpires = now() + Number(auth.expire ?? 7200) * 1000; return token;
   }
-  return { card: aiScoreCard, async sendCard(unionId, data) { const access = await accessToken(); return request('/im/v1/messages?receive_id_type=union_id', { receive_id: unionId, msg_type: 'interactive', content: JSON.stringify(aiScoreCard(data, { publicOrigin: organization.server.publicOrigin })) }, access); }, clearToken() { token = undefined; tokenExpires = 0; }, log };
+  return { card: aiScoreCard, async sendCard(unionId, data) { const access = await accessToken(); const publicOrigin = organization.server.publicOrigin || `https://${organization.server.publicHost}`; return request('/im/v1/messages?receive_id_type=union_id', { receive_id: unionId, msg_type: 'interactive', content: JSON.stringify(aiScoreCard(data, { publicOrigin })) }, access); }, clearToken() { token = undefined; tokenExpires = 0; }, log };
 }
 export const createFeishuAiScore = createAiScoreFeishu;

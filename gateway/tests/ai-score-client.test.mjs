@@ -20,3 +20,12 @@ test('client option serializes only the daily flag', () => {
   assert.doesNotMatch(script, /injected/);
   assert.doesNotMatch(script, /<script>/);
 });
+test('client handles delayed DOM, menu cleanup, manual popup races and iframe refresh', () => {
+  const script = aiScoreClient({ autoPopupDaily: true });
+  assert.match(script, /readyState === 'loading'/);
+  assert.match(script, /\.wp-pick-menu/);
+  assert.match(script, /aria-expanded/);
+  assert.match(script, /manuallyOpened/);
+  assert.match(script, /Date\.now\(\)/);
+  assert.match(script, /localStorage\.setItem\('wp-ai-score-seen'/);
+});

@@ -130,7 +130,7 @@ async function fetchGatewayUsage(user, date) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    const response = await fetch(`${base}/magpie/usage/requests?period=${encodeURIComponent(`${date}..${date}`)}&limit=1&offset=0`, { headers: { authorization: `Bearer ${key}` }, signal: controller.signal });
+    const response = await fetch(`${base}/magpie/usage/requests?period=${encodeURIComponent(`${date}..${date}`)}&limit=1&offset=0`, { headers: { authorization: `Bearer ${key}` }, signal: controller.signal, redirect: 'error' });
     if (!response.ok) return null;
     const data = await response.json();
     return Number.isFinite(Number(data?.calls)) ? { calls: Number(data.calls) } : null;
@@ -385,8 +385,6 @@ const server = http.createServer(async (req, res) => {
     if (await desktopAuth(req, res, url)) return;
     const user = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
     if (user) sleepActivity?.touch(user.slug);
-    // Token reports must be handled before the workspace cookie interception and proxying.
-    if (aiScore && url.pathname === '/_wp/api/ai-score/report') return await aiScore(req, res, url);
     const loginCallback = (url.pathname === '/_wp/callback' || url.pathname === organization.identity.callbackPath)
       && !String(url.searchParams.get('state') || '').startsWith('feishu-');
     const local = ['/_wp/login', '/_wp/logout', '/_wp/pilot'].includes(url.pathname)
@@ -394,6 +392,8 @@ const server = http.createServer(async (req, res) => {
       || (url.pathname === '/_wp/preparing' && !user)
       || url.pathname.startsWith('/_wp/preview/');
     if (!local && migration.forward(req, res, user)) return;
+    // Token reports are handled after migration forwarding and before workspace resolution.
+    if (aiScore && url.pathname === '/_wp/api/ai-score/report') return await aiScore(req, res, url);
     if (sharedSkills && await sharedSkills(req, res, url)) return;
     if (await dataTools(req, res, url)) return;
     if ((!user || migration.owns(user)) && await legacy?.handle(req, res, url)) return;
@@ -528,21 +528,19 @@ server.on("upgrade", async (req, socket, head) => {
 });
 
 // Give connected assistants a bounded shutdown notification before the process exits.
-if (desktopRelay) {
-  let stopping = false;
-  const shutdown = () => {
-    if (stopping) return;
-    stopping = true;
-    desktopRelay.close();
-    aionui.close();
-    sleepActivity?.close();
-    aiScore?.close();
-    server.close();
-    void services.close().catch(() => {});
-    setTimeout(() => process.exit(0), 1500).unref();
-  };
-  process.once('SIGTERM', shutdown);
-  process.once('SIGINT', shutdown);
-}
+let stopping = false;
+const shutdown = () => {
+  if (stopping) return;
+  stopping = true;
+  desktopRelay?.close();
+  aionui.close();
+  sleepActivity?.close();
+  aiScore?.close();
+  server.close();
+  void services.close().catch(() => {});
+  setTimeout(() => process.exit(0), 1500).unref();
+};
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);
 
 server.listen(PORT, "0.0.0.0", () => console.log(`工作伙伴网关 :${PORT}`));

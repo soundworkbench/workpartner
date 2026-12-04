@@ -133,7 +133,7 @@ export function aiScoreEnabledFor(config, user) {
   const users = Array.isArray(value.users) ? value.users : [];
   const exclude = Array.isArray(value.exclude) ? value.exclude : [];
   if (exclude.includes('*') || (slug && exclude.includes(slug)) || (unionId && exclude.includes(unionId))) return false;
-  return users.includes('*') || (slug && users.includes(slug)) || (unionId && users.includes(unionId));
+  return Boolean(users.includes('*') || (slug && users.includes(slug)) || (unionId && users.includes(unionId)));
 }
 
 /** Read non-secret release data without requiring deployment endpoints during a build. */
@@ -183,7 +183,12 @@ export function organizationData(environment = process.env) {
     throw new Error('Invalid features.sleep configuration');
   }
   const aiScore = data.features?.aiScore;
-  const dateList = value => Array.isArray(value) && value.every(item => typeof item === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item));
+  const validDate = item => {
+    if (typeof item !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(item)) return false;
+    const d = new Date(`${item}T00:00:00Z`);
+    return d.toISOString().slice(0, 10) === item;
+  };
+  const dateList = value => Array.isArray(value) && value.every(validDate);
   if (!aiScore || typeof aiScore !== 'object' || Array.isArray(aiScore)
     || typeof aiScore.enabled !== 'boolean'
     || !Array.isArray(aiScore.users) || aiScore.users.some(value => typeof value !== 'string' || !value.trim())
