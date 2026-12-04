@@ -79,6 +79,8 @@ orca_provision_pid=''
 desktop_mcp_proxy_supervisor_pid=''
 oauth_mcp_proxy_supervisor_pid=''
 sleep_manager_pid=''
+ai_score_run_pid=''
+ai_score_daemon_pid=''
 . /opt/workpartner/bin/orca-supervisor.sh
 cleanup() {
   local -a pids
@@ -90,6 +92,8 @@ cleanup() {
   if [ -n "$desktop_mcp_proxy_supervisor_pid" ]; then wait "$desktop_mcp_proxy_supervisor_pid" 2>/dev/null || true; fi
   if [ -n "$oauth_mcp_proxy_supervisor_pid" ]; then wait "$oauth_mcp_proxy_supervisor_pid" 2>/dev/null || true; fi
   if [ -n "$sleep_manager_pid" ]; then wait "$sleep_manager_pid" 2>/dev/null || true; fi
+  if [ -n "$ai_score_run_pid" ]; then wait "$ai_score_run_pid" 2>/dev/null || true; fi
+  if [ -n "$ai_score_daemon_pid" ]; then wait "$ai_score_daemon_pid" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
@@ -114,6 +118,12 @@ fi
 python3 -I /opt/workpartner/bin/wp-agent sync || echo "警告：未同步助手说明，继续启动" >&2
 python3 -I /opt/workpartner/bin/wp-sync-instructions.py \
   /opt/workpartner/home/CLAUDE.md /data/work "${PARTNER_USER_NAME:-同事}" --watch &
+# Daily score collection is deliberately detached from service startup.  It only
+# reads metadata and never participates in the web-process sleep/wake lifecycle.
+python3 -I /opt/workpartner/bin/wp-ai-score.py run --backfill-days 10 >/dev/null 2>&1 &
+ai_score_run_pid=$!
+python3 -I /opt/workpartner/bin/wp-ai-score.py daemon >/dev/null 2>&1 &
+ai_score_daemon_pid=$!
 # 守护进程等待扫码配置落盘；消息桥退出只触发局部重启。
 # 守护进程自己退出时按 5 秒起、最长 60 秒退避重新拉起；连续运行满 5 分钟后退避复位。
 supervise_bridge() {
