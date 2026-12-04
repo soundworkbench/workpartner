@@ -297,8 +297,18 @@ def script_hash():
 def upload(reports, strict=False):
     if not reports: return True
     origin=os.environ.get("PARTNER_GATEWAY_ORIGIN","").rstrip("/")
-    parsed=urlparse(origin)
-    allowed = parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"})
+    try:
+        parsed=urlparse(origin)
+        hostname=parsed.hostname
+    except ValueError:
+        return False
+    if not hostname or "@" in parsed.netloc: return False
+    private_http = (
+        hostname in {"127.0.0.1", "localhost", "::1"}
+        or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", hostname) is not None
+        or any(hostname.endswith(suffix) for suffix in (".svc", ".svc.cluster.local", ".internal", ".local"))
+    )
+    allowed = parsed.scheme == "https" or (parsed.scheme == "http" and private_http)
     if not allowed: return False
     token_path=Path(os.environ.get("WP_AI_SCORE_TOKEN", str(DATA_ROOT / ".zp-market-token")))
     if not origin or not token_path.is_file():
