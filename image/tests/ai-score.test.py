@@ -410,9 +410,18 @@ class AIScoreTest(unittest.TestCase):
         token = self.root / "token"
         token.write_text("token")
         os.environ["WP_AI_SCORE_TOKEN"] = str(token)
-        os.environ["PARTNER_GATEWAY_ORIGIN"] = "http://untrusted.example"
-        with patch.object(score, "urlopen", side_effect=AssertionError("untrusted origin")):
-            self.assertFalse(score.upload([{"date": DAY.isoformat()}]))
+        for origin in (
+            "http://partner-gateway:3090",
+            "http://partner-gateway.workpartner.svc.cluster.local:3090",
+        ):
+            with self.subTest(origin=origin), patch.dict(os.environ, {"PARTNER_GATEWAY_ORIGIN": origin}), \
+                    patch.object(score, "urlopen", return_value=_Response()):
+                self.assertTrue(score.upload([{"date": DAY.isoformat()}]))
+
+        for origin in ("", "http://example.com"):
+            with self.subTest(rejected_origin=origin), patch.dict(os.environ, {"PARTNER_GATEWAY_ORIGIN": origin}), \
+                    patch.object(score, "urlopen", side_effect=AssertionError("untrusted origin")):
+                self.assertFalse(score.upload([{"date": DAY.isoformat()}]))
 
     def test_holiday_and_makeup_workday_overrides(self):
         with patch.dict(os.environ, {
