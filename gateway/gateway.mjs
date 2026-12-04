@@ -21,6 +21,8 @@ import { guidHideGuardClient } from './guid-hide-guard-client.mjs';
 import { createOrcaGateway } from './orca.mjs';
 import { allowedUpgradeOrigin } from './ws-origin.mjs';
 import { createSleepActivity } from './sleep-activity.mjs';
+import { createAiScore } from './ai-score.mjs';
+import { createAiScoreFeishu } from './ai-score-feishu.mjs';
 
 import { createSharedSkillStore, createSharedSkillsHandler } from './market-shared.mjs';
 import { createMarketModelReview } from './market-model-review.mjs';
@@ -120,6 +122,20 @@ const legacy = loadExtension ? await gatewayExtension(organization, {
 }) : null;
 const modelKeyFile = user => `${organization.runtime.secureDirectory}/${MODEL_KEY_PREFIX}${user.slug}.key`;
 const modelKeyFor = user => fs.readFileSync(modelKeyFile(user), 'utf8').trim();
+async function fetchGatewayUsage(user, date) {
+  let key;
+  try { key = modelKeyFor(user); } catch { return null; }
+  if (!key || !/^\d{4}-\d{2}-\d{2}$/.test(String(date))) return null;
+  const base = MODEL.href.replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(`${base}/magpie/usage/requests?period=${encodeURIComponent(`${date}..${date}`)}&limit=1&offset=0`, { headers: { authorization: `Bearer ${key}` }, signal: controller.signal });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return Number.isFinite(Number(data?.calls)) ? { calls: Number(data.calls) } : null;
+  } catch { return null; } finally { clearTimeout(timer); }
+}
 const sharedStore = organization.features.marketSkills ? createSharedSkillStore({
   stateDir: `${organization.runtime.stateDirectory}/skill-market`, sharedDir: organization.market.sharedDirectory,
   ...organization.market, ...marketNotifications(organization), createReviewToken, verifyReviewToken,
@@ -137,10 +153,10 @@ const desktopAuth = createDesktopAuth({ organization, organizationData, users, s
   keyFor: modelKeyFor, keyFile: modelKeyFile, sessionKey: SESSION_KEY, onRevoke: unionId => desktopRelay?.revoke(unionId) });
 const desktopRelay = organizationData().desktop?.enabled === true
   ? createDesktopRelay({ desktopAuth, migration, allowedHost: allowedGatewayHost }) : undefined;
-let feedback, myKey, voice, feishuBot; // Preview callbacks run per request after feature initialization.
+let feedback, myKey, voice, feishuBot, aiScore; // Preview callbacks run per request after feature initialization.
 const services = await createGatewayServices({ extraClient: user => (user ? guidHideGuardClient() : '') + (feedback?.clientFor(user) || '') + (myKey?.clientFor(user) || '')
   + (voice?.clientFor(user) || '')
-  + (feishuBot?.clientFor(user) || ''), dataTools, desktopRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
+  + (feishuBot?.clientFor(user) || '') + (aiScore?.clientFor(user) || ''), dataTools, desktopRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
 const { prepareNextFeishu, preview, feishu, feishuSettings, oauthMcpAuth } = services;
 services.listen(legacy);
 aionui.startKeepRunning(users, organization.runtime.k8s?.keepRunningIntervalMs);
@@ -169,6 +185,17 @@ myKey = organization.features.myKey === true ? createMyKey({ organization, organ
 feishuBot = createFeishuBot({ organization, organizationData,
   authenticate: req => userFor(req).user, runtime,
 });
+
+const aiScoreFeishu = organization.features.aiScore?.enabled ? createAiScoreFeishu(organization) : null;
+aiScore = organization.features.aiScore?.enabled ? createAiScore({ organization, organizationData,
+  authenticate: req => userFor(req).user,
+  sessionAuthenticate: sessionOf,
+  tokenAuthenticate: req => tokenUser(req, SESSION_KEY, users()),
+  users,
+  sendCard: (unionId, data) => aiScoreFeishu?.sendCard(unionId, data),
+  fetchGatewayUsage,
+}) : undefined;
+aiScore?.startScheduler();
 
 const feishuModel = createFeishuModel({ organization, organizationData,
   authenticate: req => userFor(req).user, keyFor: modelKeyFor, runtime,
@@ -358,6 +385,8 @@ const server = http.createServer(async (req, res) => {
     if (await desktopAuth(req, res, url)) return;
     const user = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
     if (user) sleepActivity?.touch(user.slug);
+    // Token reports must be handled before the workspace cookie interception and proxying.
+    if (aiScore && url.pathname === '/_wp/api/ai-score/report') return await aiScore(req, res, url);
     const loginCallback = (url.pathname === '/_wp/callback' || url.pathname === organization.identity.callbackPath)
       && !String(url.searchParams.get('state') || '').startsWith('feishu-');
     const local = ['/_wp/login', '/_wp/logout', '/_wp/pilot'].includes(url.pathname)
@@ -373,7 +402,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" });
       return res.end("// Workspace preview is disabled." + (userFor(req).user ? guidHideGuardClient() : '') + (feedback?.clientFor(userFor(req).user) || "") + (myKey?.clientFor(userFor(req).user) || "")
         + (voice?.clientFor(userFor(req).user) || "")
-        + (feishuBot?.clientFor(userFor(req).user) || ""));
+        + (feishuBot?.clientFor(userFor(req).user) || "") + (aiScore?.clientFor(userFor(req).user) || ""));
     }
     if (organization.features.feishuOnboarding && await feishuOnboarding(req, res, url)) return;
     if (url.pathname === "/_wp/feishu") return redirect(res, "/_wp/feishu/");
@@ -389,6 +418,7 @@ const server = http.createServer(async (req, res) => {
     if (await voice(req, res, url)) return;
     if (await feishuBot(req, res, url)) return;
     if (await feishuModel(req, res, url)) return;
+    if (aiScore && await aiScore(req, res, url)) return;
     if (url.pathname === "/_wp/logout") {
       res.setHeader("set-cookie", [...new Set(["wp_sid", ...(legacy?.sessionCookieNames || [])])].map(name => `${name}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`));
       return welcome(res, { title: "已退出登录", lines: ["此浏览器已退出工作伙伴。"], action: { href: "/_wp/login", text: "重新登录" } });
@@ -506,6 +536,7 @@ if (desktopRelay) {
     desktopRelay.close();
     aionui.close();
     sleepActivity?.close();
+    aiScore?.close();
     server.close();
     void services.close().catch(() => {});
     setTimeout(() => process.exit(0), 1500).unref();
