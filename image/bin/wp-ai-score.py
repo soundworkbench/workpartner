@@ -3,6 +3,7 @@
 import argparse, datetime as dt, hashlib, json, os, re, shutil, sqlite3, sys, time
 from pathlib import Path
 from statistics import median
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from zoneinfo import ZoneInfo
@@ -31,7 +32,10 @@ def parse_ts(value):
         parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
         return parsed.replace(tzinfo=dt.timezone.utc) if parsed.tzinfo is None else parsed
     except Exception:
-        try: return dt.datetime.fromtimestamp(float(s), dt.timezone.utc)
+        try:
+            number=float(s)
+            if abs(number)>10_000_000_000: number /= 1000
+            return dt.datetime.fromtimestamp(number, dt.timezone.utc)
         except Exception: return None
 
 def local_date(value):
@@ -46,7 +50,7 @@ def load_json(path, default):
 
 def save_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     with tmp.open("w", encoding="utf-8") as f: json.dump(value, f, ensure_ascii=False, indent=2, sort_keys=True)
     tmp.replace(path)
 
@@ -71,31 +75,42 @@ def cron_info(target):
     result = {"cronSuccesses":0,"cron7dTotal":0,"cron7dSuccess":0,"cron7dRate":1.0,"cronTimes":[]}
     if not CRON_DB.exists(): return result
     ok_states={"success","succeeded","completed","ok"}
+    con = None
     try:
-        uri = "file:" + str(CRON_DB) + "?mode=ro"
+        uri = "file:" + quote(str(CRON_DB), safe="/") + "?mode=ro"
         con=sqlite3.connect(uri, uri=True); con.row_factory=sqlite3.Row
         tables = con.execute("select name from sqlite_master where type='table' and name='cron_job_runs'").fetchone()
-        if not tables: con.close(); return result
+        if not tables: return result
         cols={r[1] for r in con.execute("pragma table_info(cron_job_runs)")}
+        started_col = "started_at" if "started_at" in cols else None
+        scheduled_col = "scheduled_at" if "scheduled_at" in cols else None
         tscol=next((c for c in ("started_at","scheduled_at","created_at","timestamp") if c in cols), None)
         stcol=next((c for c in ("status","state","result") if c in cols), None)
-        if not tscol: con.close(); return result
-        fields=f'"{tscol}"' + (f', "{stcol}"' if stcol else '')
+        if not tscol: return result
+        time_fields = [c for c in (started_col, scheduled_col) if c]
+        fields=", ".join(f'"{c}"' for c in time_fields)
+        if not time_fields: fields=f'"{tscol}"'
+        if stcol: fields += f', "{stcol}"'
         rows=con.execute(f"select {fields} from cron_job_runs").fetchall()
         start=target-dt.timedelta(days=6)
         for row in rows:
-            d=local_date(row[0])
+            values = [row[c] for c in time_fields] if time_fields else [row[0]]
+            effective = next((value for value in values if value), None)
+            d=local_date(effective)
             if not d or d<start or d>target: continue
-            status=str(row[1] if stcol else "").lower()
+            status=str(row[stcol] if stcol else "").lower()
             success=status in ok_states
             if d==target:
                 if success: result["cronSuccesses"]+=1
-                result["cronTimes"].append(row[0])
+                result["cronTimes"].extend(value for value in values if value)
             result["cron7dTotal"]+=1
             if success: result["cron7dSuccess"]+=1
         result["cron7dRate"] = result["cron7dSuccess"]/result["cron7dTotal"] if result["cron7dTotal"] else 1.0
-        con.close()
     except Exception: pass
+    finally:
+        if con is not None:
+            try: con.close()
+            except Exception: pass
     return result
 
 def parse_sessions(target, cron_times):
@@ -112,6 +127,7 @@ def parse_sessions(target, cron_times):
             for line in f:
                 try: obj=json.loads(line)
                 except Exception: continue
+                if not isinstance(obj, dict): continue
                 stamp=obj.get("timestamp")
                 if local_date(stamp)!=target: continue
                 side=obj.get("isSidechain") is True
@@ -137,10 +153,10 @@ def parse_sessions(target, cron_times):
                         if not isinstance(b,dict) or b.get("type")!="tool_use": continue
                         name=b.get("name")
                         if name=="Skill":
-                            inp=b.get("input") if isinstance(b.get("input"),dict) else {}
-                            skill=inp.get("skill") or inp.get("name") or ""
-                            key=str(skill).split("/")[-1] or str(skill)
-                            if key not in seen_skills: seen_skills.add(key); out["skillCalls"]+=1
+                            # Every Skill invocation is an asset call.  In
+                            # particular, an empty skill name must not make a
+                            # later invocation disappear through set dedupe.
+                            out["skillCalls"]+=1
                         elif name in ("Read","read_file"):
                             inp=b.get("input") if isinstance(b.get("input"),dict) else {}
                             p=str(inp.get("file_path") or inp.get("path") or "")
@@ -165,19 +181,31 @@ def env_snapshot(day=None):
     # the score contract, so a transient cgroup layout cannot deduct points.
     memory_below = True if not max_valid else peak/maxv<0.70
     try:
-        vals={}; vals.update(dict(line.split()[:2] for line in Path("/sys/fs/cgroup/memory.events").read_text().splitlines() if len(line.split())>=2)); no_oom=int(vals.get("oom",1))==0 and int(vals.get("oom_kill",1))==0
+        vals={}; vals.update(dict(line.split()[:2] for line in Path("/sys/fs/cgroup/memory.events").read_text().splitlines() if len(line.split())>=2)); no_oom=int(vals.get("oom",0))==0 and int(vals.get("oom_kill",0))==0
     except Exception: no_oom=True
     lark=any(os.path.isfile(p) and os.access(p, os.X_OK) for p in (shutil.which("lark-cli") or "", "/usr/local/bin/lark-cli"))
-    return {"memoryBelow70":memory_below,"noOom":no_oom,"feishuCliOk":lark,"date":day.isoformat()}
+    # `day` is the report key; this field records when the live sample was
+    # actually taken, which matters when a historical report is computed now.
+    return {"memoryBelow70":memory_below,"noOom":no_oom,"feishuCliOk":lark,"date":now().date().isoformat()}
 
 def snapshot(day=None):
+    if os.environ.get("WP_AI_SCORE_ENABLED") == "0": return None
     day=day or now().date(); data=load_json(SNAPSHOTS,{})
     if isinstance(data,list): data={x.get("date"):x for x in data if isinstance(x,dict) and x.get("date")}
-    # A daily snapshot is the evidence for that date.  Keep it stable once
-    # captured so a later run cannot replace the target day's environment with
-    # a different live sample.
-    if day.isoformat() not in data:
-        data[day.isoformat()] = env_snapshot(day)
+    if not isinstance(data, dict): data={}
+    key=day.isoformat()
+    current=env_snapshot(day)
+    previous=data.get(key) if isinstance(data.get(key),dict) else None
+    if previous:
+        # Memory and OOM evidence is retained at the worst value seen during
+        # the day.  The Feishu check follows the same conservative rule.
+        merged=dict(previous)
+        for field in ("memoryBelow70", "noOom", "feishuCliOk"):
+            merged[field]=bool(previous.get(field, True)) and bool(current.get(field, True))
+        merged["date"]=current.get("date", now().date().isoformat())
+        data[key]=merged
+    else:
+        data[key]=current
     cutoff=day-dt.timedelta(days=34); data={k:v for k,v in data.items() if k>=cutoff.isoformat()}
     save_json(SNAPSHOTS,data); return data[day.isoformat()]
 
@@ -185,37 +213,65 @@ def linear(x,lo,hi): return 0.0 if x<=lo else 1.0 if x>=hi else (x-lo)/(hi-lo)
 def level(total):
     return next((x[1:] for x in ((96,"excellent","极佳"),(81,"good","良好"),(61,"normal","正常"),(41,"low","偏低"),(1,"very_low","很低"),(0,"unused","未使用")) if total>=x[0]),("unused","未使用"))
 
-def compute(day, backfilled=False):
+def compute(day, backfilled=False, history=None, persist_snapshot=True):
     c=cron_info(day); metrics=parse_sessions(day,c["cronTimes"]); snaps=load_json(SNAPSHOTS,{})
     snap=snaps.get(day.isoformat()) if isinstance(snaps,dict) else None
-    if not snap: snap=snapshot(day)
+    if not snap:
+        if persist_snapshot and os.environ.get("WP_AI_SCORE_ENABLED") != "0":
+            snap=snapshot(day)
+        else:
+            snap=env_snapshot(day)
+    snap=snap if isinstance(snap,dict) else {}
     active=metrics["activePrompts"]
-    history=load_json(HISTORY,{}); records=history if isinstance(history,dict) else {}
+    if history is None:
+        history=load_json(HISTORY,{})
+    records=history if isinstance(history,dict) else {}
+    longrate=metrics["longContextTurns"]/metrics["totalTurns"] if metrics["totalTurns"] else 0.0
+    common_smooth={"toolTotal":metrics["toolTotal"],"toolSuccess":metrics["toolSuccess"],"toolSuccessRate":metrics["toolSuccessRate"],"cron7dTotal":c["cron7dTotal"],"cron7dSuccess":c["cron7dSuccess"],"cron7dRate":c["cron7dRate"],"longContextTurns":metrics["longContextTurns"],"totalTurns":metrics["totalTurns"],"longContextRate":longrate,"envScore":0,"memoryBelow70":snap.get("memoryBelow70",True),"noOom":snap.get("noOom",True),"feishuCliOk":snap.get("feishuCliOk",False),"envSnapshotDate":snap.get("date",day.isoformat())}
     if active==0:
         usage={"score":0.0,"activePrompts":0,"assetCalls":0,"skillCalls":metrics["skillCalls"],"subagentCalls":metrics["subagentCalls"],"cronSuccesses":c["cronSuccesses"]}
-        longrate=metrics["longContextTurns"]/metrics["totalTurns"] if metrics["totalTurns"] else 0.0
-        smooth={"score":0.0,"toolTotal":metrics["toolTotal"],"toolSuccess":metrics["toolSuccess"],"toolSuccessRate":metrics["toolSuccessRate"],"cron7dTotal":c["cron7dTotal"],"cron7dSuccess":c["cron7dSuccess"],"cron7dRate":c["cron7dRate"],"longContextTurns":metrics["longContextTurns"],"totalTurns":metrics["totalTurns"],"longContextRate":longrate,"envScore":0,"memoryBelow70":snap.get("memoryBelow70",True),"noOom":snap.get("noOom",True),"feishuCliOk":snap.get("feishuCliOk",False),"envSnapshotDate":snap.get("date",day.isoformat())}
+        smooth=dict(common_smooth, score=0.0)
         hist={"score":0.0,"usageMedian10d":None,"usageRatio":1.0,"activeDays10d":0,"workdaysCounted":1,"prev7Avg":None}
         total=0
     else:
         assets=min(metrics["skillCalls"],6)+min(metrics["subagentCalls"],5)+c["cronSuccesses"]
         usage_score=round(25*linear(active,0,15)+25*linear(assets,0,8),1)
         usage={"score":usage_score,"activePrompts":active,"assetCalls":assets,"skillCalls":metrics["skillCalls"],"subagentCalls":metrics["subagentCalls"],"cronSuccesses":c["cronSuccesses"]}
-        longrate=metrics["longContextTurns"]/metrics["totalTurns"] if metrics["totalTurns"] else 0.0
         envscore=(3 if snap.get("memoryBelow70") else 0)+(2 if snap.get("noOom") else 0)+(3 if snap.get("feishuCliOk") else 0)
         smooth_score=round(10*linear(metrics["toolSuccessRate"],.85,.98)+6*linear(c["cron7dRate"],.8,1)+6*(1-linear(longrate,.1,.5))+envscore,1)
-        smooth={"score":smooth_score,"toolTotal":metrics["toolTotal"],"toolSuccess":metrics["toolSuccess"],"toolSuccessRate":metrics["toolSuccessRate"],"cron7dTotal":c["cron7dTotal"],"cron7dSuccess":c["cron7dSuccess"],"cron7dRate":c["cron7dRate"],"longContextTurns":metrics["longContextTurns"],"totalTurns":metrics["totalTurns"],"longContextRate":longrate,"envScore":envscore,**snap,"envSnapshotDate":snap.get("date",day.isoformat())}
-        prev=[records[d]["usage"]["score"] for d in sorted(records) if d<day.isoformat() and is_workday(dt.date.fromisoformat(d))][-10:]
-        med=median(prev) if prev else 0; ratio=usage_score/med if med>0 else 1.0
-        win=workdays_before(day,10,True); existing=[records[d.isoformat()] for d in win if d.isoformat() in records]
-        # The report being computed belongs to the target workday too.  Add it
-        # to the rolling active-day denominator without persisting message data.
-        if is_workday(day) and day.isoformat() not in records:
+        smooth=dict(common_smooth, score=smooth_score, envScore=envscore)
+        day_key=day.isoformat()
+        prev=[]
+        for key in sorted(records):
+            if key >= day_key: continue
+            try: prior_day=dt.date.fromisoformat(key)
+            except ValueError: continue
+            if is_workday(prior_day):
+                try: prev.append(float(records[key].get("usage",{}).get("score",0)))
+                except (TypeError, ValueError): pass
+        prev=prev[-10:]
+        med=median(prev) if prev else 0
+        ratio=usage_score/med if med>0 else 1.0
+        win=workdays_before(day,10,True)
+        existing=[]
+        for candidate in win:
+            key=candidate.isoformat()
+            if key == day_key: continue  # exclude a stale record on re-compute
+            record=records.get(key)
+            if isinstance(record,dict): existing.append(record)
+        if is_workday(day):
             existing.append({"usage":{"activePrompts":active}})
-        active_days=sum(1 for r in existing if r.get("usage",{}).get("activePrompts",0)>=3); counted=max(1,len(existing))
-        prev7=[records[d.isoformat()].get("total",0) for d in workdays_before(day,7,False) if d.isoformat() in records]
+        active_days=sum(1 for r in existing if r.get("usage",{}).get("activePrompts",0)>=3)
+        counted=max(1,len(existing))
+        prev7=[]
+        for candidate in workdays_before(day,7,False):
+            record=records.get(candidate.isoformat())
+            if isinstance(record,dict):
+                try: prev7.append(float(record.get("total",0)))
+                except (TypeError, ValueError): pass
         hist={"score":round(10*linear(ratio,.5,1)+10*linear(active_days/counted,.5,.9),1),"usageMedian10d":med or None,"usageRatio":ratio,"activeDays10d":active_days,"workdaysCounted":counted,"prev7Avg":round(sum(prev7)/len(prev7),1) if prev7 else None}
-        total=max(0,min(100,int(usage["score"]+smooth["score"]+hist["score"]+0.5)))
+        rounded_sum=round(usage["score"]+smooth["score"]+hist["score"],1)
+        total=max(0,min(100,int(rounded_sum+0.5)))
     lev,lab=level(total); tips=[]
     if active==0: tips.append("昨日未发起主动提问，今天提问满 3 次即可保持有效使用日记录。")
     if not snap.get("feishuCliOk",True): tips.append("飞书工具连接异常，助手状态扣 3 分。可能影响定时任务发飞书消息，建议联系 IT 排查。")
@@ -233,6 +289,9 @@ def script_hash():
 def upload(reports, strict=False):
     if not reports: return True
     origin=os.environ.get("PARTNER_GATEWAY_ORIGIN","").rstrip("/")
+    parsed=urlparse(origin)
+    allowed = parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"})
+    if not allowed: return False
     token_path=Path(os.environ.get("WP_AI_SCORE_TOKEN", str(DATA_ROOT / ".zp-market-token")))
     if not origin or not token_path.is_file():
         return False
@@ -242,49 +301,85 @@ def upload(reports, strict=False):
     req=Request(origin+"/_wp/api/ai-score/report",data=body,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},method="POST")
     try:
         with urlopen(req,timeout=10) as r: return 200<=r.status<300
+    except HTTPError as exc:
+        try: exc.close()
+        except Exception: pass
+        if strict: raise
+        return False
     except Exception:
         if strict: raise
         return False
 
+def _dedupe_reports(reports):
+    """Keep one queued report per date, with later calculations winning."""
+    by_date={}; without_date=[]
+    for report in reports:
+        if not isinstance(report,dict): continue
+        key=report.get("date")
+        if key is None: without_date.append(report)
+        else: by_date[str(key)]=report
+    return list(by_date.values()) + without_date
+
 def run(args):
-    STATE_DIR.mkdir(parents=True,exist_ok=True); snapshot()
+    if os.environ.get("WP_AI_SCORE_ENABLED") == "0": return 0
+    if not args.dry_run:
+        STATE_DIR.mkdir(parents=True,exist_ok=True); snapshot()
     history=load_json(HISTORY,{}); history=history if isinstance(history,dict) else {}
     pending=load_json(PENDING,[]); pending=pending if isinstance(pending,list) else []
     today=now().date(); dates=[]
     if args.date: dates=[dt.date.fromisoformat(args.date)]
     else: dates=workdays_before(today,args.backfill_days,False)
+    latest_previous=workdays_before(today,1,False)[-1]
     reports=[]
     for d in dates:
         if not is_workday(d): continue
-        existing=history.get(d.isoformat())
-        if existing and not args.date and not existing.get("pending"): continue
-        rep=compute(d, backfilled=(d!=dates[-1] or not args.date)); history[d.isoformat()]=rep; reports.append(rep)
+        rep=compute(d, backfilled=(d < latest_previous), history=history, persist_snapshot=not args.dry_run)
+        history[d.isoformat()]=rep; reports.append(rep)
     # retry queued reports first
     queued=[r for r in pending if isinstance(r,dict)]
-    to_send=queued+reports
+    to_send=_dedupe_reports(queued+reports)
     if not args.no_upload and not args.dry_run:
         ok=upload(to_send,args.strict)
         if ok: pending=[]
         else: pending=to_send
-    save_json(HISTORY,{k:v for k,v in history.items() if k>= (today-dt.timedelta(days=89)).isoformat()})
-    save_json(PENDING,pending)
+    if not args.dry_run:
+        save_json(HISTORY,{k:v for k,v in history.items() if k>= (today-dt.timedelta(days=89)).isoformat()})
+        save_json(PENDING,_dedupe_reports(pending))
     if args.dry_run: print(json.dumps(reports,ensure_ascii=False,indent=2))
     return 0
 
 def daemon():
     if os.environ.get("WP_AI_SCORE_ENABLED") == "0": return 0
     last={}
+    last_upload=None
     while True:
-        n=now(); key=n.strftime("%Y-%m-%d-%H-%M")
-        morning_key=n.strftime("%Y-%m-%d")+"-morning"
-        if is_workday(n.date()) and n.hour==8 and 45<=n.minute<=55 and morning_key not in last:
-            run(argparse.Namespace(date=None,backfill_days=1,no_upload=False,dry_run=False,strict=False)); last[morning_key]=1
-        if is_workday(n.date()) and ((n.hour,n.minute) in ((12,5),(17,35))) and key not in last: snapshot(); last[key]=1
-        if n.minute%10==0 and key not in last:
-            p=load_json(PENDING,[])
-            if p and upload(p): save_json(PENDING,[])
-            last[key]=1
-        time.sleep(60)
+        try:
+            n=now(); date_key=n.strftime("%Y-%m-%d")
+            # Retain only a small amount of daily deduplication state.
+            cutoff=n.date()-dt.timedelta(days=2)
+            for key in list(last):
+                try:
+                    if dt.date.fromisoformat(key[:10]) < cutoff: del last[key]
+                except (ValueError, TypeError): del last[key]
+            morning_key=date_key+"-morning"
+            if is_workday(n.date()) and n.hour==8 and 45<=n.minute<=55 and morning_key not in last:
+                run(argparse.Namespace(date=None,backfill_days=1,no_upload=False,dry_run=False,strict=False)); last[morning_key]=1
+            minute=n.hour*60+n.minute
+            if is_workday(n.date()) and 12*60 <= minute < 12*60+15:
+                key=date_key+"-noon"
+                if key not in last: snapshot(); last[key]=1
+            if is_workday(n.date()) and 17*60+30 <= minute < 17*60+45:
+                key=date_key+"-evening"
+                if key not in last: snapshot(); last[key]=1
+            mono=time.monotonic()
+            if last_upload is None or mono-last_upload >= 600:
+                p=load_json(PENDING,[])
+                if p and upload(p): save_json(PENDING,[])
+                last_upload=mono
+        except Exception as exc:
+            print("ai-score daemon warning: "+str(exc)[:160],file=sys.stderr)
+        finally:
+            time.sleep(60)
 
 def main():
     p=argparse.ArgumentParser(); sub=p.add_subparsers(dest="cmd",required=True)

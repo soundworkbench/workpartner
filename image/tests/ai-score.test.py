@@ -91,9 +91,13 @@ class AIScoreTest(unittest.TestCase):
         return path
 
     def write_cron(self, rows):
-        with sqlite3.connect(self.db) as connection:
+        connection = sqlite3.connect(self.db)
+        try:
             connection.execute("create table cron_job_runs (started_at text, status text)")
             connection.executemany("insert into cron_job_runs values (?, ?)", rows)
+            connection.commit()
+        finally:
+            connection.close()
 
     def write_snapshot(self, day, **values):
         snapshot = {
@@ -108,7 +112,7 @@ class AIScoreTest(unittest.TestCase):
 
     def args(self, day, **overrides):
         values = {
-            "date": day.isoformat(),
+            "date": day.isoformat() if day is not None else None,
             "backfill_days": 1,
             "no_upload": True,
             "dry_run": False,
@@ -152,8 +156,34 @@ class AIScoreTest(unittest.TestCase):
 
         self.assertEqual(report["usage"]["activePrompts"], 0)
         self.assertEqual(report["total"], 0)
+        self.assertEqual(report["usage"]["score"], 0.0)
+        self.assertEqual(report["smoothness"]["score"], 0.0)
+        self.assertEqual(report["history"]["score"], 0.0)
         self.assertEqual(report["level"], "unused")
         self.assertEqual(report["levelLabel"], "未使用")
+
+    def test_cron_window_covers_both_sides_and_excludes_boundaries(self):
+        self.write_session([
+            user_record(stamp(DAY, 8, 58, 59), "outside-before"),
+            user_record(stamp(DAY, 8, 59, 30), "inside-before"),
+            user_record(stamp(DAY, 9, 0, 30), "inside-after"),
+            user_record(stamp(DAY, 9, 1, 1), "outside-after"),
+        ])
+        self.write_cron([(stamp(DAY, 9), "success")])
+        metrics = score.parse_sessions(DAY, score.cron_info(DAY)["cronTimes"])
+        self.assertEqual(metrics["activePrompts"], 2)
+
+    def test_cron_info_uses_coalesce_date_and_both_times_for_scheduled_detection(self):
+        connection = sqlite3.connect(self.db)
+        try:
+            connection.execute("create table cron_job_runs (started_at text, scheduled_at text, status text)")
+            connection.execute("insert into cron_job_runs values (?, ?, ?)", (stamp(DAY, 9, 0, 30), stamp(DAY, 9), "success"))
+            connection.commit()
+        finally:
+            connection.close()
+        info = score.cron_info(DAY)
+        self.assertEqual(info["cronSuccesses"], 1)
+        self.assertCountEqual(info["cronTimes"], [stamp(DAY, 9, 0, 30), stamp(DAY, 9)])
 
     def test_total_rounds_half_up_at_point_five(self):
         records = [user_record(stamp(DAY, 1, i), f"prompt-{i}") for i in range(4)]
@@ -197,8 +227,13 @@ class AIScoreTest(unittest.TestCase):
     def test_broken_lark_symlink_deducts_three_and_stored_snapshot_wins(self):
         broken = self.root / "lark-cli"
         broken.symlink_to(self.root / "missing-lark-cli")
+        real_isfile = score.os.path.isfile
+        def isolated_isfile(path):
+            if path == "/usr/local/bin/lark-cli":
+                return False
+            return real_isfile(path)
         with patch.object(score.shutil, "which", return_value=str(broken)), \
-             patch.object(score.os.path, "isfile", return_value=False):
+             patch.object(score.os.path, "isfile", side_effect=isolated_isfile):
             self.assertFalse(score.env_snapshot(DAY)["feishuCliOk"])
 
         self.write_session([user_record(stamp(DAY, 1), "prompt")])
@@ -213,13 +248,101 @@ class AIScoreTest(unittest.TestCase):
         self.assertTrue(with_snapshot["smoothness"]["feishuCliOk"])
         self.assertTrue(with_snapshot["backfilled"])
 
+    def test_snapshot_merges_same_day_and_historical_sampling_date_is_real(self):
+        samples = [
+            {"memoryBelow70": True, "noOom": True, "feishuCliOk": True, "date": "2026-12-04"},
+            {"memoryBelow70": False, "noOom": True, "feishuCliOk": False, "date": "2026-12-04"},
+        ]
+        with patch.object(score, "env_snapshot", side_effect=samples):
+            score.snapshot(DAY)
+            merged = score.snapshot(DAY)
+        self.assertFalse(merged["memoryBelow70"])
+        self.assertTrue(merged["noOom"])
+        self.assertFalse(merged["feishuCliOk"])
+
+        historical = DAY - dt.timedelta(days=3)
+        score.SNAPSHOTS.unlink(missing_ok=True)
+        with patch.object(score, "env_snapshot", return_value={
+            "memoryBelow70": True, "noOom": True, "feishuCliOk": True, "date": DAY.isoformat(),
+        }):
+            report = score.compute(historical)
+        self.assertEqual(report["smoothness"]["envSnapshotDate"], DAY.isoformat())
+
+    def test_run_marks_only_older_reports_backfilled(self):
+        fake_now = dt.datetime(2026, 12, 3, 12, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        with patch.object(score, "now", return_value=fake_now):
+            score.run(self.args(None, backfill_days=2))
+        history = json.loads(score.HISTORY.read_text(encoding="utf-8"))
+        self.assertFalse(history["2026-12-02"]["backfilled"])
+        self.assertTrue(history["2026-12-01"]["backfilled"])
+
+    def test_recompute_excludes_old_same_day_record_and_passes_history_forward(self):
+        first = DAY - dt.timedelta(days=2)
+        second = DAY - dt.timedelta(days=1)
+        for day in (first, second, DAY):
+            self.write_session([user_record(stamp(day, 1), "prompt")], name=f"{day}.jsonl")
+            self.write_snapshot(day)
+        history = {}
+        for day in (first, second):
+            history[day.isoformat()] = score.compute(day, history=history)
+        history[second.isoformat()]["usage"]["activePrompts"] = 0
+        current = score.compute(DAY, history=history)
+        self.assertEqual(current["history"]["workdaysCounted"], 3)
+        self.assertGreaterEqual(current["history"]["usageMedian10d"], 0)
+
+    def test_parse_counts_every_skill_and_subagents_and_long_context(self):
+        self.write_session([user_record(stamp(DAY, 1)), assistant_record(
+            stamp(DAY, 2), [
+                {"type": "tool_use", "name": "Skill", "input": {}},
+                {"type": "tool_use", "name": "Skill", "input": {}},
+                {"type": "tool_use", "name": "Agent", "input": {}},
+                {"type": "tool_use", "name": "Task", "input": {}},
+            ], usage={"input_tokens": 150001}),
+        ])
+        metrics = score.parse_sessions(DAY, [])
+        self.assertEqual(metrics["skillCalls"], 2)
+        self.assertEqual(metrics["subagentCalls"], 2)
+        self.assertEqual(metrics["longContextTurns"], 1)
+
+    def test_numeric_millisecond_timestamp_and_gateway_origin_policy(self):
+        parsed = score.parse_ts("1796169600000")
+        self.assertEqual(parsed, dt.datetime.fromtimestamp(1796169600, dt.timezone.utc))
+        token = self.root / "token"
+        token.write_text("token")
+        os.environ["WP_AI_SCORE_TOKEN"] = str(token)
+        os.environ["PARTNER_GATEWAY_ORIGIN"] = "http://untrusted.example"
+        with patch.object(score, "urlopen", side_effect=AssertionError("untrusted origin")):
+            self.assertFalse(score.upload([{"date": DAY.isoformat()}]))
+        with patch.object(score, "urlopen", side_effect=AssertionError("untrusted origin")):
+            self.assertFalse(score.upload([{"date": DAY.isoformat()}]))
+
+    def test_holiday_and_makeup_workday_overrides(self):
+        with patch.dict(os.environ, {
+            "WP_AI_SCORE_HOLIDAYS": "2026-12-02",
+            "WP_AI_SCORE_WORKDAYS": "2026-12-06",
+        }, clear=False):
+            self.assertFalse(score.is_workday(dt.date(2026, 12, 2)))
+            self.assertTrue(score.is_workday(dt.date(2026, 12, 6)))
+
+    def test_dry_run_and_disabled_mode_do_not_write_state(self):
+        score.save_json(score.HISTORY, {"old": {"value": 1}})
+        score.save_json(score.PENDING, [{"date": "old"}])
+        score.save_json(score.SNAPSHOTS, {"old": {"date": "old"}})
+        before = {path: path.read_bytes() for path in (score.HISTORY, score.PENDING, score.SNAPSHOTS)}
+        score.run(self.args(DAY, dry_run=True))
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        with patch.dict(os.environ, {"WP_AI_SCORE_ENABLED": "0"}, clear=False), \
+             patch.object(score, "env_snapshot", side_effect=AssertionError("disabled")):
+            self.assertEqual(score.run(self.args(DAY)), 0)
+            self.assertIsNone(score.snapshot(DAY))
+
     def test_sensitive_prompt_never_reaches_state_or_upload_and_tips_avoid_container(self):
         secret = "SECRET_PROMPT_BODY"
         self.write_session([user_record(stamp(DAY, 1), secret)])
         self.write_snapshot(DAY)
         token = self.root / "token"
         token.write_text("fixture-token\n")
-        os.environ.update({"PARTNER_GATEWAY_ORIGIN": "http://gateway.invalid", "WP_AI_SCORE_TOKEN": str(token)})
+        os.environ.update({"PARTNER_GATEWAY_ORIGIN": "http://127.0.0.1", "WP_AI_SCORE_TOKEN": str(token)})
 
         with patch.object(score, "urlopen", side_effect=URLError("offline")):
             score.run(self.args(DAY, no_upload=False))
@@ -279,7 +402,8 @@ class AIScoreTest(unittest.TestCase):
             headers, body = Handler.requests[-1]
             self.assertEqual(headers["Authorization"], "Bearer local-token")
             self.assertEqual(body["scriptSha256"], score.script_hash())
-            self.assertTrue(any(item["date"] == DAY.isoformat() for item in body["reports"]))
+            self.assertEqual(len(body["reports"]), 1)
+            self.assertEqual(body["reports"][0]["date"], DAY.isoformat())
         finally:
             server.shutdown()
             server.server_close()
