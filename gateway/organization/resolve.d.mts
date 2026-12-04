@@ -72,7 +72,7 @@ export interface Organization {
   bridge: { template: string; upgradeKeys?: { key: string; from?: (string | number | boolean)[] }[] };
   tools?: { legacyRollout?: string };
   myKey: { allow: string[]; publicBaseUrl: string; revealSeconds: number };
-  features: { myKey: boolean; feishuAuthorization: boolean; feishuOnboarding: boolean; marketSkills: boolean; autoTitle: boolean; preview: boolean; orca: { enabled: boolean; users: string[]; port: number }; sleep: SleepConfig };
+  features: { myKey: boolean; feishuAuthorization: boolean; feishuOnboarding: boolean; marketSkills: boolean; autoTitle: boolean; preview: boolean; orca: { enabled: boolean; users: string[]; port: number }; sleep: SleepConfig; aiScore: AiScoreConfig };
   extensions: { configFiles: string[]; gatewayModule: string };
   dataTools?: { catalog: string; blockedPrefixes?: string[]; legacyPassthrough?: string[]; usageAliases?: string[]; provider: {
     origin: string; tokenFile: string; orgIdEnvironment: string; orgSlugEnvironment: string;
@@ -122,3 +122,5 @@ export interface SleepConfig {
   deepSleepDays: number; noBridgeDeepSleepHours: number; scanIntervalMinutes: number;
 }
 export function sleepEnabledFor(config: SleepConfig | undefined, user?: string | { slug?: string }): boolean;
+export interface AiScoreConfig { enabled: boolean; users: string[]; exclude: string[]; timezone: string; pushEnabled: boolean; pushTime: string; holidays: string[]; workdays: string[]; expectedScriptVersion: string; reviewThresholdPct: number; autoPopupDaily: boolean }
+export function aiScoreEnabledFor(config: AiScoreConfig | { features?: { aiScore?: AiScoreConfig } } | undefined, user?: string | { slug?: string; unionId?: string }): boolean;
