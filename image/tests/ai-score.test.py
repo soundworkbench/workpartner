@@ -362,17 +362,18 @@ class AIScoreTest(unittest.TestCase):
         self.write_session(records)
         self.write_cron([
             (stamp(DAY, 9, index), "failed" if index == 0 else "success")
-            for index in range(5)
+            for index in range(10)
         ])
         self.write_snapshot(DAY)
 
         report = score.compute(DAY)
 
         self.assertEqual(report["smoothness"]["toolSuccessRate"], 0.9)
-        self.assertEqual(report["smoothness"]["cron7dRate"], 0.8)
+        self.assertEqual(report["smoothness"]["cron7dRate"], 0.9)
+        self.assertEqual(6 * score.linear(0.9, 0.8, 1), 3.0)
         expected = round(
             10 * score.linear(0.9, 0.85, 0.98)
-            + 6 * score.linear(0.8, 0.8, 1)
+            + 6 * score.linear(0.9, 0.8, 1)
             + 6 * (1 - score.linear(0, 0.1, 0.5))
             + 8,
             1,
@@ -501,6 +502,44 @@ class AIScoreTest(unittest.TestCase):
             self.assertEqual(body["scriptSha256"], score.script_hash())
             self.assertEqual(len(body["reports"]), 1)
             self.assertEqual(body["reports"][0]["date"], DAY.isoformat())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_local_http_upload_does_not_follow_redirect_with_auth(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            redirected_requests = []
+
+            def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
+                if self.path == "/redirected":
+                    type(self).redirected_requests.append(dict(self.headers))
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/redirected")
+                self.end_headers()
+
+            def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
+                if self.path == "/redirected":
+                    type(self).redirected_requests.append(dict(self.headers))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            token = self.root / "token"
+            token.write_text("redirect-token\n")
+            os.environ.update({
+                "PARTNER_GATEWAY_ORIGIN": f"http://127.0.0.1:{server.server_port}",
+                "WP_AI_SCORE_TOKEN": str(token),
+            })
+
+            self.assertFalse(score.upload([{"date": DAY.isoformat()}]))
+            self.assertEqual(Handler.redirected_requests, [])
         finally:
             server.shutdown()
             server.server_close()

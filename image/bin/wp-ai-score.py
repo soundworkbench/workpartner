@@ -245,7 +245,7 @@ def compute(day, backfilled=False, history=None, persist_snapshot=True):
         assets=min(metrics["skillCalls"],6)+min(metrics["subagentCalls"],5)+c["cronSuccesses"]
         usage_score=round(25*linear(active,0,15)+25*linear(assets,0,8),1)
         usage={"score":usage_score,"activePrompts":active,"assetCalls":assets,"skillCalls":metrics["skillCalls"],"subagentCalls":metrics["subagentCalls"],"cronSuccesses":c["cronSuccesses"]}
-        envscore=(3 if snap.get("memoryBelow70") else 0)+(2 if snap.get("noOom") else 0)+(3 if snap.get("feishuCliOk",True) else 0)
+        envscore=(3 if snap.get("memoryBelow70",True) else 0)+(2 if snap.get("noOom",True) else 0)+(3 if snap.get("feishuCliOk",True) else 0)
         smooth_score=round(10*linear(metrics["toolSuccessRate"],.85,.98)+6*linear(c["cron7dRate"],.8,1)+6*(1-linear(longrate,.1,.5))+envscore,1)
         smooth=dict(common_smooth, score=smooth_score, envScore=envscore)
         day_key=day.isoformat()
