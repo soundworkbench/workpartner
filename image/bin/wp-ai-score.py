@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Workpartner AI daily score collector. Metadata only; message text is never read or stored."""
 import argparse, datetime as dt, hashlib, json, os, re, shutil, sqlite3, sys, time
+import urllib.request
 from pathlib import Path
 from statistics import median
 from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from urllib.error import HTTPError, URLError
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,13 @@ SNAPSHOTS = STATE_DIR / "env-snapshots.json"
 SESSION_GLOB = os.environ.get("WP_AI_SCORE_SESSION_GLOB", str(DATA_ROOT / ".claude" / "projects" / "*" / "*.jsonl"))
 CRON_DB = Path(os.environ.get("WP_AI_SCORE_CRON_DB", str(DATA_ROOT / "aionui-data" / "aionui-backend.db")))
 TZ_NAME = os.environ.get("WP_AI_SCORE_TZ", "Asia/Shanghai")
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def urlopen(req, timeout=10):
+    return urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout)
 
 def tz():
     try: return ZoneInfo(TZ_NAME)
@@ -227,7 +235,7 @@ def compute(day, backfilled=False, history=None, persist_snapshot=True):
         history=load_json(HISTORY,{})
     records=history if isinstance(history,dict) else {}
     longrate=metrics["longContextTurns"]/metrics["totalTurns"] if metrics["totalTurns"] else 0.0
-    common_smooth={"toolTotal":metrics["toolTotal"],"toolSuccess":metrics["toolSuccess"],"toolSuccessRate":metrics["toolSuccessRate"],"cron7dTotal":c["cron7dTotal"],"cron7dSuccess":c["cron7dSuccess"],"cron7dRate":c["cron7dRate"],"longContextTurns":metrics["longContextTurns"],"totalTurns":metrics["totalTurns"],"longContextRate":longrate,"envScore":0,"memoryBelow70":snap.get("memoryBelow70",True),"noOom":snap.get("noOom",True),"feishuCliOk":snap.get("feishuCliOk",False),"envSnapshotDate":snap.get("date",day.isoformat())}
+    common_smooth={"toolTotal":metrics["toolTotal"],"toolSuccess":metrics["toolSuccess"],"toolSuccessRate":metrics["toolSuccessRate"],"cron7dTotal":c["cron7dTotal"],"cron7dSuccess":c["cron7dSuccess"],"cron7dRate":c["cron7dRate"],"longContextTurns":metrics["longContextTurns"],"totalTurns":metrics["totalTurns"],"longContextRate":longrate,"envScore":0,"memoryBelow70":snap.get("memoryBelow70",True),"noOom":snap.get("noOom",True),"feishuCliOk":snap.get("feishuCliOk",True),"envSnapshotDate":snap.get("date",day.isoformat())}
     if active==0:
         usage={"score":0.0,"activePrompts":0,"assetCalls":0,"skillCalls":metrics["skillCalls"],"subagentCalls":metrics["subagentCalls"],"cronSuccesses":c["cronSuccesses"]}
         smooth=dict(common_smooth, score=0.0)
@@ -237,7 +245,7 @@ def compute(day, backfilled=False, history=None, persist_snapshot=True):
         assets=min(metrics["skillCalls"],6)+min(metrics["subagentCalls"],5)+c["cronSuccesses"]
         usage_score=round(25*linear(active,0,15)+25*linear(assets,0,8),1)
         usage={"score":usage_score,"activePrompts":active,"assetCalls":assets,"skillCalls":metrics["skillCalls"],"subagentCalls":metrics["subagentCalls"],"cronSuccesses":c["cronSuccesses"]}
-        envscore=(3 if snap.get("memoryBelow70") else 0)+(2 if snap.get("noOom") else 0)+(3 if snap.get("feishuCliOk") else 0)
+        envscore=(3 if snap.get("memoryBelow70") else 0)+(2 if snap.get("noOom") else 0)+(3 if snap.get("feishuCliOk",True) else 0)
         smooth_score=round(10*linear(metrics["toolSuccessRate"],.85,.98)+6*linear(c["cron7dRate"],.8,1)+6*(1-linear(longrate,.1,.5))+envscore,1)
         smooth=dict(common_smooth, score=smooth_score, envScore=envscore)
         day_key=day.isoformat()
@@ -333,6 +341,7 @@ def run(args):
     reports=[]
     for d in dates:
         if not is_workday(d): continue
+        if not args.date and d.isoformat() in history: continue
         rep=compute(d, backfilled=(d < latest_previous), history=history, persist_snapshot=not args.dry_run)
         history[d.isoformat()]=rep; reports.append(rep)
     # retry queued reports first

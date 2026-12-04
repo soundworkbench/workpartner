@@ -276,6 +276,55 @@ class AIScoreTest(unittest.TestCase):
         self.assertFalse(history["2026-12-02"]["backfilled"])
         self.assertTrue(history["2026-12-01"]["backfilled"])
 
+    def test_run_backfill_is_incremental_and_explicit_date_replaces_old_record(self):
+        fake_now = dt.datetime(2026, 12, 4, 12, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        days = [dt.date(2026, 12, 1), dt.date(2026, 12, 2), dt.date(2026, 12, 3)]
+        snapshots = {}
+        for index, day in enumerate(days, 1):
+            self.write_session(
+                [user_record(stamp(day, 1, minute)) for minute in range(3)]
+                + [assistant_record(stamp(day, 2), [
+                    {"type": "tool_use", "name": "Skill", "input": {}}
+                    for _ in range(index)
+                ])],
+                name=f"{day}.jsonl",
+            )
+            snapshots[day.isoformat()] = {
+                "date": day.isoformat(),
+                "memoryBelow70": True,
+                "noOom": True,
+                "feishuCliOk": True,
+            }
+        score.save_json(score.SNAPSHOTS, snapshots)
+
+        with patch.object(score, "now", return_value=fake_now):
+            score.run(self.args(None, backfill_days=3))
+        history = json.loads(score.HISTORY.read_text(encoding="utf-8"))
+        self.assertEqual(history["2026-12-02"]["history"]["usageMedian10d"], 8.1)
+        self.assertEqual(history["2026-12-02"]["history"]["activeDays10d"], 2)
+        self.assertEqual(history["2026-12-02"]["history"]["workdaysCounted"], 2)
+        self.assertEqual(history["2026-12-02"]["history"]["prev7Avg"], 58.0)
+        self.assertAlmostEqual(history["2026-12-03"]["history"]["usageMedian10d"], 9.65)
+        self.assertEqual(history["2026-12-03"]["history"]["activeDays10d"], 3)
+        self.assertEqual(history["2026-12-03"]["history"]["workdaysCounted"], 3)
+        self.assertEqual(history["2026-12-03"]["history"]["prev7Avg"], 59.5)
+        self.assertFalse(history["2026-12-03"]["backfilled"])
+
+        with patch.object(score, "now", return_value=fake_now), \
+             patch.object(score, "compute", side_effect=AssertionError("existing dates must be skipped")):
+            score.run(self.args(None, backfill_days=3))
+        unchanged = json.loads(score.HISTORY.read_text(encoding="utf-8"))
+        self.assertEqual(unchanged, history)
+        self.assertFalse(unchanged["2026-12-03"]["backfilled"])
+
+        unchanged["2026-12-02"]["total"] = 999
+        score.save_json(score.HISTORY, unchanged)
+        with patch.object(score, "now", return_value=fake_now):
+            score.run(self.args(dt.date(2026, 12, 2)))
+        replaced = json.loads(score.HISTORY.read_text(encoding="utf-8"))
+        self.assertEqual(replaced["2026-12-02"]["total"], 61)
+        self.assertNotEqual(replaced["2026-12-02"]["total"], 999)
+
     def test_recompute_excludes_old_same_day_record_and_passes_history_forward(self):
         first = DAY - dt.timedelta(days=2)
         second = DAY - dt.timedelta(days=1)
@@ -304,6 +353,56 @@ class AIScoreTest(unittest.TestCase):
         self.assertEqual(metrics["subagentCalls"], 2)
         self.assertEqual(metrics["longContextTurns"], 1)
 
+    def test_tool_and_cron_failure_rates_use_linear_score_ranges(self):
+        records = [user_record(stamp(DAY, 1), "prompt")]
+        records.append(assistant_record(stamp(DAY, 2), [
+            {"type": "tool_result", "is_error": index == 0}
+            for index in range(10)
+        ]))
+        self.write_session(records)
+        self.write_cron([
+            (stamp(DAY, 9, index), "failed" if index == 0 else "success")
+            for index in range(5)
+        ])
+        self.write_snapshot(DAY)
+
+        report = score.compute(DAY)
+
+        self.assertEqual(report["smoothness"]["toolSuccessRate"], 0.9)
+        self.assertEqual(report["smoothness"]["cron7dRate"], 0.8)
+        expected = round(
+            10 * score.linear(0.9, 0.85, 0.98)
+            + 6 * score.linear(0.8, 0.8, 1)
+            + 6 * (1 - score.linear(0, 0.1, 0.5))
+            + 8,
+            1,
+        )
+        self.assertEqual(report["smoothness"]["score"], expected)
+
+    def test_all_tip_categories_are_nonempty_and_do_not_mention_containers(self):
+        cases = [
+            ("zero prompts", {}, "昨日未发起主动提问"),
+            ("feishu failure", {"feishuCliOk": False}, "飞书工具连接异常"),
+            ("memory pressure", {"memoryBelow70": False, "noOom": False}, "助手内存负载偏高"),
+            ("long context", {}, "过长对话占比"),
+            ("few assets", {}, "AI 资产调用"),
+            ("tool failures", {}, "工具运行成功率"),
+        ]
+        for index, (label, snapshot_values, expected_tip) in enumerate(cases):
+            for path in self.sessions.glob("*.jsonl"):
+                path.unlink()
+            score.SNAPSHOTS.unlink(missing_ok=True)
+            records = [] if label == "zero prompts" else [user_record(stamp(DAY, 1), label)]
+            if label == "long context":
+                records.append(assistant_record(stamp(DAY, 2), [], usage={"input_tokens": 150001}))
+            elif label == "tool failures":
+                records.append(assistant_record(stamp(DAY, 2), [{"type": "tool_result", "is_error": True}]))
+            self.write_session(records, name=f"tips-{index}.jsonl")
+            self.write_snapshot(DAY, **snapshot_values)
+            report = score.compute(DAY)
+            self.assertTrue(any(expected_tip in tip for tip in report["tips"]), label)
+            self.assertTrue(all(tip.strip() and "容器" not in tip for tip in report["tips"]), label)
+
     def test_numeric_millisecond_timestamp_and_gateway_origin_policy(self):
         parsed = score.parse_ts("1796169600000")
         self.assertEqual(parsed, dt.datetime.fromtimestamp(1796169600, dt.timezone.utc))
@@ -311,8 +410,6 @@ class AIScoreTest(unittest.TestCase):
         token.write_text("token")
         os.environ["WP_AI_SCORE_TOKEN"] = str(token)
         os.environ["PARTNER_GATEWAY_ORIGIN"] = "http://untrusted.example"
-        with patch.object(score, "urlopen", side_effect=AssertionError("untrusted origin")):
-            self.assertFalse(score.upload([{"date": DAY.isoformat()}]))
         with patch.object(score, "urlopen", side_effect=AssertionError("untrusted origin")):
             self.assertFalse(score.upload([{"date": DAY.isoformat()}]))
 
