@@ -152,20 +152,24 @@ export function createAiScore({ organization, organizationData = () => organizat
     if (running) return; running = true; try {
       const c = config(), today = dateAt(now(), c.timezone), log = pushLog();
       const cutoff = Date.parse(`${today}T00:00:00Z`) - 30 * 86400000;
-      for (const key of Object.keys(log)) { const date = key.slice(key.lastIndexOf(':') + 1); if (DATE.test(date) && Date.parse(`${date}T00:00:00Z`) < cutoff) delete log[key]; }
-      atomic(pushFile, log);
-      if (!c.pushEnabled || !c.enabled || !workday(today, c)) return; const [hh, mm] = String(c.pushTime || '09:00').split(':').map(Number); if (clockAt(now(), c.timezone) < hh * 60 + mm) return; const target = previousWorkdays(today, 1, c)[0];
-      for (const user of users()) {
-        if (!enabled(user)) continue; const key = `${user.slug}:${target}`, entry = object(log[key]) ? log[key] : (log[key] ? { sent: true, failures: 0 } : { sent: false, failures: 0 });
-        if (entry.sent || entry.failures >= 3) { log[key] = entry; continue; }
-        try { if (!sendCard) throw Error('no sender'); const v = view(user); await sendCard(user.unionId, { ...v, ...v.latest, date: target, latest: v.trend.find(x => x.date === target) || empty(target) }); entry.sent = true; log[key] = entry; }
-        catch { entry.failures = Number(entry.failures || 0) + 1; log[key] = entry; if (entry.failures >= 3) console.warn(`[ai-score] ${user.slug} push failed 3 times for ${target}`); }
-        atomic(pushFile, log);
+      let changed = false;
+      for (const key of Object.keys(log)) { const date = key.slice(key.lastIndexOf(':') + 1); if (DATE.test(date) && Date.parse(`${date}T00:00:00Z`) < cutoff) { delete log[key]; changed = true; } }
+      if (c.pushEnabled && c.enabled && workday(today, c)) {
+        const [hh, mm] = String(c.pushTime || '09:00').split(':').map(Number);
+        if (clockAt(now(), c.timezone) >= hh * 60 + mm) {
+          const target = previousWorkdays(today, 1, c)[0];
+          for (const user of users()) {
+            if (!enabled(user)) continue; const key = `${user.slug}:${target}`, entry = object(log[key]) ? log[key] : (log[key] ? { sent: true, failures: 0 } : { sent: false, failures: 0 });
+            if (entry.sent || entry.failures >= 3) { log[key] = entry; continue; }
+            try { if (!sendCard) throw Error('no sender'); const v = view(user); await sendCard(user.unionId, { ...v, ...v.latest, date: target, latest: v.trend.find(x => x.date === target) || empty(target) }); entry.sent = true; log[key] = entry; changed = true; }
+            catch { entry.failures = Number(entry.failures || 0) + 1; log[key] = entry; changed = true; if (entry.failures >= 3) console.warn(`[ai-score] ${user.slug} push failed 3 times for ${target}`); }
+          }
+        }
       }
-      atomic(pushFile, log);
+      if (changed) atomic(pushFile, log);
     } finally { running = false; }
   }
-  function startScheduler(intervalMs = 60000) { if (!timer) { timer = timers.setInterval(() => void schedulerTick(), intervalMs); timer.unref?.(); } return timer; }
+  function startScheduler(intervalMs = 60000) { if (!timer) { timer = timers.setInterval(() => { void schedulerTick().catch(err => console.warn('[ai-score] tick failed', err?.message || err)); }, intervalMs); timer.unref?.(); } return timer; }
   function close() { if (timer) { timers.clearInterval(timer); timer = undefined; } }
   const api = handle; api.startScheduler = startScheduler; api.close = close; api.tick = schedulerTick; api.clientFor = user => enabled(user) ? aiScoreClient({ autoPopupDaily: config().autoPopupDaily === true }) : ''; api.report = report; api.view = view;
   return api;

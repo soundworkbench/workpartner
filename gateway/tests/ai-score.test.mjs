@@ -60,6 +60,15 @@ test('page escapes values and renders embed privacy view', () => {
   const html = renderAiScorePage({ latestDate: '2026-12-04', latest: { total: 90, level: '<x>', tips: ['<script>alert(1)</script>'], usage: { score: 45, activePrompts: 1 }, smoothness: { score: 27 }, history: { score: 18 } }, trend: [] }, { embed: true });
   assert.match(html, /AI 使用度/); assert.match(html, /svg/); assert.doesNotMatch(html, /容器/); assert.doesNotMatch(html, /<script>alert/); assert.doesNotMatch(html, /打开工作伙伴/);
 });
+test('page puts comparison below the ring and keeps refresh styling safe for prototype levels', () => {
+  const html = renderAiScorePage({ latestDate: '2026-12-04', latest: { total: 90, level: 'toString', usage: { score: 45 }, smoothness: { score: 27 }, history: { score: 18 } }, trend: [], prev7Avg: 82.5, deltaFromAvg: 8 });
+  assert.match(html, /\.refresh\{text-decoration:none;font-size:12px;color:#2563eb;background:#eff6ff;padding:3px 10px;border-radius:999px;font-weight:600\}/);
+  assert.match(html, /<a class="refresh" href="\/_wp\/ai-score">刷新<\/a>/);
+  assert.match(html, /class="comparison">比前 7 个工作日平均（82\.5）<strong>高 8 分<\/strong>/);
+  assert.ok(html.indexOf('</svg>') < html.indexOf('class="comparison"'));
+  assert.match(html, /\.badge\{[^}]*color:#2563eb\}/);
+  assert.match(html, /class="section-title"><strong>近 10 个工作日<\/strong><span>虚线为前 7 日平均（82\.5）<\/span>/);
+});
 test('Feishu card exposes three scores, integer delta and safe same-origin link', () => {
   const card = aiScoreCard({ latest: { total: 89, levelLabel: '良好', usage: { score: 45 }, smoothness: { score: 27 }, history: { score: 17 } }, prev7Avg: 73.6, deltaFromAvg: 15.4, latestDate: '2026-12-04' }, { publicOrigin: 'https://work.example/' });
   const text = JSON.stringify(card); assert.match(text, /高 15 分/); assert.ok(text.includes('https://work.example/_wp/ai-score')); assert.doesNotMatch(text, /容器/);

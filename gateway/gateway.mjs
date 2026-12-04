@@ -133,7 +133,7 @@ async function fetchGatewayUsage(user, date) {
     const response = await fetch(`${base}/magpie/usage/requests?period=${encodeURIComponent(`${date}..${date}`)}&limit=1&offset=0`, { headers: { authorization: `Bearer ${key}` }, signal: controller.signal, redirect: 'error' });
     if (!response.ok) return null;
     const data = await response.json();
-    return Number.isFinite(Number(data?.calls)) ? { calls: Number(data.calls) } : null;
+    return data?.calls !== null && data?.calls !== '' && Number.isFinite(Number(data?.calls)) ? { calls: Number(data.calls) } : null;
   } catch { return null; } finally { clearTimeout(timer); }
 }
 const sharedStore = organization.features.marketSkills ? createSharedSkillStore({
