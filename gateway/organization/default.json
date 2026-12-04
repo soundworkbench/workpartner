@@ -182,6 +182,19 @@
       "deepSleepDays": 7,
       "noBridgeDeepSleepHours": 24,
       "scanIntervalMinutes": 15
+    },
+    "aiScore": {
+      "enabled": false,
+      "users": [],
+      "exclude": [],
+      "timezone": "Asia/Shanghai",
+      "pushEnabled": true,
+      "pushTime": "09:00",
+      "holidays": [],
+      "workdays": [],
+      "expectedScriptVersion": "1.0.0",
+      "reviewThresholdPct": 20,
+      "autoPopupDaily": true
     }
   },
   "voice": {

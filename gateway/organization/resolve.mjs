@@ -123,6 +123,19 @@ export function sleepEnabledFor(sleepConfig, user) {
     && !(Array.isArray(sleepConfig.exclude) && sleepConfig.exclude.includes(slug));
 }
 
+/** Whether the AI daily score feature applies to a user. */
+export function aiScoreEnabledFor(config, user) {
+  const value = config?.features?.aiScore ?? config?.aiScore ?? config;
+  if (!value || value.enabled !== true) return false;
+  const slug = typeof user === 'string' ? user : user?.slug;
+  const unionId = typeof user === 'object' ? user?.unionId : undefined;
+  if (!slug && !unionId) return false;
+  const users = Array.isArray(value.users) ? value.users : [];
+  const exclude = Array.isArray(value.exclude) ? value.exclude : [];
+  if (exclude.includes('*') || (slug && exclude.includes(slug)) || (unionId && exclude.includes(unionId))) return false;
+  return Boolean(users.includes('*') || (slug && users.includes(slug)) || (unionId && users.includes(unionId)));
+}
+
 /** Read non-secret release data without requiring deployment endpoints during a build. */
 export function organizationData(environment = process.env) {
   const directory = environment.WORKPARTNER_ORG_DIR ? resolve(environment.WORKPARTNER_ORG_DIR) : fileURLToPath(new URL('../../org/default/', import.meta.url));
@@ -133,6 +146,7 @@ export function organizationData(environment = process.env) {
   // validated shape for consumers.
   if (data.features?.orca === false) data.features.orca = { enabled: false, users: [], port: 6768 };
   if (data.features?.sleep === false) data.features.sleep = structuredClone(defaults.features.sleep);
+  if (data.features?.aiScore === false) data.features.aiScore = structuredClone(defaults.features.aiScore);
   for (const resources of Object.values(data.runtime.k8s?.userResources ?? {})) {
     if (resources && ['tier', 'tasks', 'taskMemoryMiB'].some(key => Object.hasOwn(resources, key))) {
       Object.assign(resources, taskTier(resources));
@@ -167,6 +181,25 @@ export function organizationData(environment = process.env) {
     || !positive(sleep.deepSleepDays) || !positive(sleep.noBridgeDeepSleepHours)
     || !positive(sleep.scanIntervalMinutes)) {
     throw new Error('Invalid features.sleep configuration');
+  }
+  const aiScore = data.features?.aiScore;
+  const validDate = item => {
+    if (typeof item !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(item)) return false;
+    const d = new Date(`${item}T00:00:00Z`);
+    return d.toISOString().slice(0, 10) === item;
+  };
+  const dateList = value => Array.isArray(value) && value.every(validDate);
+  if (!aiScore || typeof aiScore !== 'object' || Array.isArray(aiScore)
+    || typeof aiScore.enabled !== 'boolean'
+    || !Array.isArray(aiScore.users) || aiScore.users.some(value => typeof value !== 'string' || !value.trim())
+    || !Array.isArray(aiScore.exclude) || aiScore.exclude.some(value => typeof value !== 'string' || !value.trim())
+    || typeof aiScore.timezone !== 'string' || !aiScore.timezone.trim()
+    || typeof aiScore.pushEnabled !== 'boolean' || typeof aiScore.autoPopupDaily !== 'boolean'
+    || typeof aiScore.pushTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(aiScore.pushTime)
+    || !dateList(aiScore.holidays) || !dateList(aiScore.workdays)
+    || typeof aiScore.expectedScriptVersion !== 'string' || !aiScore.expectedScriptVersion.trim()
+    || !Number.isFinite(aiScore.reviewThresholdPct) || aiScore.reviewThresholdPct < 1 || aiScore.reviewThresholdPct > 100) {
+    throw new Error('Invalid features.aiScore configuration');
   }
   const dnsNdots = data.runtime.k8s?.dnsNdots;
   if (dnsNdots !== undefined && (!Number.isInteger(dnsNdots) || dnsNdots < 1 || dnsNdots > 15)) {
