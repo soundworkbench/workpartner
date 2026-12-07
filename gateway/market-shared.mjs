@@ -161,15 +161,70 @@ function externalEgress({ name, args }, domains) {
   return false;
 }
 
-function scanContent(source, file = 'SKILL.md', domains = []) {
+// Compressed image bytes often contain short command names by chance. Require
+// structured arguments here; the more conservative text rules stay unchanged.
+function bitmapEgress({ name, args }, domains) {
+  const hostname = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+  const destination = value => hostname.test(value) && value.includes('.');
+  const untrustedDestination = value => destination(value) && !isTrusted(value, domains);
+  if (['scp', 'rsync'].includes(name)) {
+    return args.some(arg => {
+      const remote = /^(?:[A-Za-z0-9_.-]+@)?([^:]+):/.exec(arg);
+      return remote && hostname.test(remote[1]) && !isTrusted(remote[1], domains);
+    });
+  }
+  if (['nc', 'ncat', 'netcat'].includes(name)) {
+    return positionalArgs(args, ['-p', '--source-port', '-s', '--source', '-w', '--wait', '-i', '--interval'])
+      .some(untrustedDestination);
+  }
+  if (['ssh', 'sftp', 'telnet', 'ftp', 'dig', 'nslookup'].includes(name)) {
+    const normalizeHost = value => {
+      let host = value;
+      if (name === 'ftp') host = host.replace(/^ftp:\/\//i, '');
+      return host.replace(/^[^@\s]+@/, '');
+    };
+    return positionalArgs(args, ['-p', '-P', '-i', '-o', '-b', '-c', '-f', '-t', '-x', '--port', '--server', '--source', '--class', '--type', '--query', '--file'])
+      .some(value => untrustedDestination(normalizeHost(value)));
+  }
+  if (['curl', 'wget'].includes(name)) {
+    const valueOptions = new Set(name === 'curl'
+      ? ['-H', '--header', '-u', '--user', '-A', '--user-agent', '-e', '--referer', '-o', '--output', '-x', '--proxy', '-X', '--request']
+      : ['--header', '-O', '-o', '--output-document', '-e', '--execute']);
+    const explicitDestination = value => {
+      if (!/^[\x21-\x7e]+$/.test(value)) return false;
+      const url = /^https?:\/\//i.test(value);
+      const authority = value.split(/[/?#]/, 1)[0].split('@').at(-1).replace(/:\d+$/, '');
+      if (!url && !destination(authority)) return false;
+      const host = destinationHost(value);
+      return hostname.test(host) && !isTrusted(host, domains);
+    };
+    for (let index = 0; index < args.length; index++) {
+      const arg = args[index];
+      const option = arg.split('=', 1)[0];
+      const upload = /^(?:-d|--data[A-Za-z-]*|-F|--form|-T|--upload-file|--post-data|--post-file|--body-data|--body-file)$/.test(option);
+      if (upload || valueOptions.has(option) || option === '--url') {
+        const value = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : args[++index] || '';
+        if (upload && value) return true;
+        if (option === '--url' && explicitDestination(value)) return true;
+      } else if (/^-[dFT].+/.test(arg)) {
+        return true;
+      } else if (!arg.startsWith('-') && explicitDestination(arg)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function scanContent(source, file = 'SKILL.md', domains = [], { strictEgressOnly = false, binaryPrefix = false } = {}) {
   const results = [];
   const domainList = trusted(domains);
   for (const { line, text: lineText } of logicalLines(source)) {
-    if (lineText.length > MAX_LINE) {
+    const longLine = lineText.length > MAX_LINE;
+    if (longLine) {
       results.push(finding(file, line, 'long-line', '有超长行，需要人工审核', 'manual'));
-      continue;
     }
-    const credential = /(?:sk-|ghp_)[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+\/-]{8,}|(?:口令|密码|password|secret)\s*[:=：]\s*["']?[A-Za-z0-9!@#$%^&*_-]{6,}|(?<![0-9A-Za-z])1[3-9]\d{9}(?![0-9A-Za-z])|(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])/u;
+    const credential = /(?:sk-|ghp_)[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._~+\/-]{8,}|(?:口令|密码|password|secret)\s*[:=：]\s*["']?[A-Za-z0-9!@#$%^&*_-]{6,}|(?<![0-9A-Za-z])1[3-9]\d{9}(?![0-9A-Za-z])|(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])/u;
     if (credential.test(lineText)) {
       results.push(finding(file, line, 'credential', '疑似密钥、口令或个人证件信息', 'block'));
     }
@@ -195,8 +250,11 @@ function scanContent(source, file = 'SKILL.md', domains = []) {
       const target = /^(?:\/(?:\*)?|~(?:\/(?:\*)?)?|\$HOME(?:\/(?:\*)?)?|\$\{HOME\}(?:\/(?:\*)?)?)$/;
       return recursive && force && args.some(arg => arg === '--no-preserve-root' || target.test(arg));
     });
+    const dangerousMkfs = binaryPrefix
+      ? /(?:^|[\s;|&`(])mkfs(?:\.[a-z0-9_-]+)?(?:\s+\S+)*\s+\/dev\//.test(lineText)
+      : /\bmkfs(?:\.[A-Za-z0-9_-]+)?\b/i.test(lineText);
     const dangerous = dangerousDelete
-      || /\bmkfs(?:\.[A-Za-z0-9_-]+)?\b/i.test(lineText)
+      || dangerousMkfs
       || commands.some(({ name, args }) => name === 'dd' && /\bof\s*=\s*\/dev\//i.test(args.join(' ')))
       || /\bDROP\s+DATABASE\b/i.test(lineText);
     if (dangerous) results.push(finding(file, line, 'dangerous-delete', '危险删除命令', 'block'));
@@ -222,10 +280,12 @@ function scanContent(source, file = 'SKILL.md', domains = []) {
         results.push(finding(file, line, `external-link:${label}`, `外部链接 ${label}`, 'manual'));
       }
     }
-    if (commands.some(command => externalEgress(command, domainList)
+    if (commands.some(command => (strictEgressOnly ? bitmapEgress : externalEgress)(command, domainList)
       || (interpreterCommands.has(command.name) && command.args.includes('-c')
         && /(?:http|socket|urllib|requests|fetch)/i.test(command.args.join(' '))))) {
-      results.push(finding(file, line, 'external-egress', '向外部发送数据', 'manual'));
+      results.push(strictEgressOnly
+        ? finding(file, line, 'bitmap-egress', '图片内疑似外发命令，需要人工审核', 'manual')
+        : finding(file, line, 'external-egress', '向外部发送数据', 'manual'));
     }
 
     const internal = /(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)/i.test(lineText)
@@ -319,8 +379,7 @@ function bitmapFile(file, content) {
 }
 
 function textFile(file, content) {
-  const bitmap = bitmapFile(file, content);
-  return !bitmap.valid && !binaryExtensions.test(file);
+  return !bitmapFile(file, content).valid && !binaryExtensions.test(file);
 }
 
 function documentationFile(file) {
@@ -344,6 +403,7 @@ export function inspectSkill(bundle, protectedNames = [], reservedPrefixes = [],
   let size = 0;
   let scripts = 0;
   let scanBytes = 0;
+  let binaryScanBytes = 0;
   let scanBudgetExceeded = false;
   for (const file of bundle.files) {
     if (typeof file.path !== 'string' || !file.path || file.path.length > 512
@@ -362,9 +422,22 @@ export function inspectSkill(bundle, protectedNames = [], reservedPrefixes = [],
     if (bitmap.image && !bitmap.valid) rows.push(finding(file.path, 1, 'invalid-image', '图片文件内容不是图片，需要人工审核', 'manual'));
     const scannable = textFile(file.path, content);
     if (scannable) scanBytes += content.length;
-    if (scannable && content.includes(0)) rows.push(finding(file.path, 1, 'binary-bytes', '文件含二进制字节，需要人工审核', 'manual'));
+    if (scannable && content.includes(0)) {
+      rows.push(finding(file.path, 1, 'binary-bytes', '文件含二进制字节，需要人工审核', 'manual'));
+    }
     if (!scannable) {
-      // Valid bitmaps are intentionally opaque; invalid image files retain their finding above.
+      const remaining = Math.max(0, MAX_SCAN_BYTES - binaryScanBytes);
+      if (!bitmap.valid || file.executable || content.length > remaining) {
+        rows.push(finding(file.path, 1, 'unscanned-file', `文件 ${file.path} 无法完整审核，需要人工审核`, 'manual'));
+      }
+      // Bound all binary prefix scans together, independently of the text budget.
+      if (remaining > 0) {
+        const bytes = Math.min(content.length, remaining);
+        rows.push(...scanContent(content.subarray(0, bytes).toString('utf8').replaceAll('\0', ''), file.path, trustedDomains,
+          { strictEgressOnly: bitmap.valid, binaryPrefix: true })
+          .filter(item => item.level === 'block' || bitmap.valid && item.rule === 'bitmap-egress'));
+        binaryScanBytes += bytes;
+      }
     } else if (scanBytes > MAX_SCAN_BYTES) {
       if (!scanBudgetExceeded) rows.push(finding(file.path, 1, 'scan-budget', '内容过多，需要人工审核', 'manual'));
       scanBudgetExceeded = true;
@@ -399,7 +472,9 @@ export function createSharedSkillStore({
   verifyReviewToken,
   modelReview,
   autoPublish = false,
+  autoPublishPolicy = 'strict',
 }) {
+  const relaxedAutoPublish = autoPublish === true && autoPublishPolicy === 'relaxed';
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   for (const directory of [sharedDir, path.join(sharedDir, 'live'), path.join(sharedDir, 'releases')]) {
     fs.mkdirSync(directory, { recursive: true });
@@ -723,6 +798,8 @@ export function createSharedSkillStore({
     version.status = 'approved';
     version.reviewedAt = new Date().toISOString();
     version.reviewer = reviewer;
+    if (reviewer === 'auto') version.autoPublished = true;
+    else delete version.autoPublished;
     version.reason = '';
     for (const old of Object.values(row.versions)) {
       if (old.id !== id && old.status === 'pending' && old.createdAt < version.createdAt) {
@@ -731,6 +808,9 @@ export function createSharedSkillStore({
         old.supersededAt = new Date().toISOString();
       }
     }
+    // save() reloads the persisted catalog on failure, restoring live, version
+    // fields and superseded flags. Callers must inspect state, not stale row
+    // references. Once saved, a reconcile failure must not undo the decision.
     save();
     reconcile(name);
     return { row, version, notice: 'author' };
@@ -861,20 +941,23 @@ export function createSharedSkillStore({
         const row = old || { author: user.unionId, authorName: user.name || name, installs: 0, live: null, versions: {} };
         const currentLive = row.live && Object.hasOwn(row.versions, row.live) ? row.versions[row.live] : null;
         const changed = changedFiles(stateDir, name, currentLive, checked.files);
-        const manualReasons = [];
-        if (!old || currentLive?.status !== 'approved') manualReasons.push({ rule: 'first-submission', label: '首次分享需人工审批' });
-        if (!hasSemver) manualReasons.push({ rule: 'no-semver', label: '未填写版本号' });
+        const processReasons = [];
+        if (!old || currentLive?.status !== 'approved') processReasons.push({ rule: 'first-submission', label: '首次分享需人工审批' });
+        if (!hasSemver) processReasons.push({ rule: 'no-semver', label: '未填写版本号' });
         const changedScripts = currentLive && scriptsChanged(stateDir, name, currentLive, checked.files);
         if (changedScripts) {
-          manualReasons.push({ rule: 'scripts-changed', label: '脚本有改动，需要人工审核' });
+          processReasons.push({ rule: 'scripts-changed', label: '脚本有改动，需要人工审核' });
         }
         if (currentLive && changed.some(file => {
           const current = checked.files.find(item => item.path === file);
           return current && !documentationFile(current) && !scriptFile(current);
         })) {
-          manualReasons.push({ rule: 'files-changed', label: '有非文档文件改动，需要人工审核' });
+          processReasons.push({ rule: 'files-changed', label: '有非文档文件改动，需要人工审核' });
         }
-        manualReasons.push(...checked.findings.filter(item => item.level === 'manual'));
+        const staticManualReasons = checked.findings.filter(item => item.level === 'manual');
+        const manualReasons = relaxedAutoPublish
+          ? staticManualReasons.filter(item => ['external-egress', 'bitmap-egress', 'scan-budget', 'invalid-image', 'long-line', 'binary-bytes', 'unscanned-file'].includes(item.rule))
+          : [...processReasons, ...staticManualReasons.filter(item => !['unscanned-file', 'bitmap-egress'].includes(item.rule))];
         const version = {
           id,
           digest,
@@ -896,10 +979,35 @@ export function createSharedSkillStore({
         if (hasSemver) version.semver = meta.semver;
         row.versions[id] = version;
         state.skills[name] = row;
-        save();
         if (!autoPublish && !manualReasons.some(reason => reason.rule === 'auto-publish-off')) {
           manualReasons.push({ rule: 'auto-publish-off', label: '自动发布已关闭，需要人工审批' });
         }
+        if (relaxedAutoPublish && manualReasons.length === 0) {
+          delete version.modelFiles;
+          try {
+            publish(name, id, 'auto');
+          } catch (error) {
+            // A release failure leaves the new pending row in memory; a save
+            // failure reloads the catalog and detaches it. Clean up either
+            // uncommitted submission, but retain a committed approval if only
+            // reconcile() failed after save().
+            if (state.skills[name]?.versions[id]?.status !== 'approved') {
+              if (state.skills[name] === row) {
+                if (old) delete row.versions[id];
+                else delete state.skills[name];
+              }
+              fs.rmSync(location, { recursive: true, force: true });
+              fs.rmSync(path.join(sharedDir, 'releases', name, id), { recursive: true, force: true });
+            }
+            throw error;
+          }
+          return {
+            row, version, notify: true, auto: true, needsModel: false,
+            liveId: currentLive?.id || null, liveDigest: currentLive?.digest || null,
+            notifyAuthorOnReview: false,
+          };
+        }
+        save();
         const needsModel = manualReasons.length === 0 && autoPublish;
         if (needsModel) {
           version.modelReview = 'running';
@@ -911,6 +1019,7 @@ export function createSharedSkillStore({
         return {
           row, version, notify: true, auto: false, needsModel,
           liveId: currentLive?.id || null, liveDigest: currentLive?.digest || null,
+          notifyAuthorOnReview: relaxedAutoPublish && manualReasons.length > 0,
         };
       });
       if (outcome.needsModel) {
@@ -979,7 +1088,7 @@ export function createSharedSkillStore({
         }
         else {
           await sendReview(name, outcome.version.id);
-          if (outcome.row.live) await sendAuthor(name, outcome.version.id);
+          if (outcome.row.live || outcome.notifyAuthorOnReview) await sendAuthor(name, outcome.version.id);
         }
       }
       return serial(() => summary(name, state.skills[name], versionOf(state.skills[name], outcome.version.id)));

@@ -188,7 +188,7 @@
           try {
             result = await shared({ action: 'submit', name: skill.name, displayName: fields.get('displayName'), description: fields.get('description'), example: fields.get('example'), semver: fields.get('semver') });
           } catch (error) { throw error; }
-          if (result.status === 'approved' && result.autoPublished) successMessage = copy.autoPublished + ' v' + result.semver;
+          if (result.status === 'approved' && result.autoPublished) successMessage = copy.autoPublished + ' ' + versionLabel(result);
           else if (result.status === 'pending' && result.manualReasons && result.manualReasons.length) successMessage = copy.manualReview.replace('{items}', reasonsLabel(result.manualReasons).join(context.locale === 'en-US' ? '; ' : '；'));
           if (result.reviewNotice === 'failed') throw new Error(copy.submitted + ' ' + copy.noticeFailed);
         }, function () { return successMessage; });

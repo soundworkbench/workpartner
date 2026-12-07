@@ -284,6 +284,16 @@ test('share result explains auto publish, manual review reasons and findings', a
     assert.match(find(approved.host, 'wp-skills-status')[0].textContent, /已自动审核通过并发布 v1\.2\.4/);
   } finally { approved.dispose(); }
 
+  for (const [locale, label] of [['zh-CN', '已自动审核通过并发布 未标注'], ['en-US', 'Auto-reviewed and published Unversioned']]) {
+    const unversioned = await submissionView({ locale, postResult: { status: 'approved', autoPublished: true } });
+    try {
+      find(unversioned.host, 'wp-skill-action').find(button => button.textContent === (locale === 'en-US' ? 'Share with company' : '分享给公司')).click();
+      const dialog = find(unversioned.host, 'wp-skill-dialog')[0]; findTag(dialog, 'form')[0].listeners.submit[0]({ preventDefault() {} });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.equal(find(unversioned.host, 'wp-skills-status')[0].textContent, label);
+    } finally { unversioned.dispose(); }
+  }
+
   const pending = await submissionView({ postResult: { status: 'pending', manualReasons: [{ file: 'SKILL.md', line: 3, label: '外部链接 example.com' }] } });
   try {
     find(pending.host, 'wp-skill-action').find(button => button.textContent === '分享给公司').click();

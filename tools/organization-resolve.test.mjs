@@ -96,6 +96,17 @@ test('organization validates market.dauUsers as an allowlist of nonempty strings
   }
 });
 
+test('organization validates market.autoPublishPolicy and defaults to strict', t => {
+  assert.equal(resolveOrganization(fixture(t)).market.autoPublishPolicy, 'strict');
+  for (const policy of ['strict', 'relaxed']) {
+    assert.equal(resolveOrganization(fixture(t, { market: { autoPublishPolicy: policy } })).market.autoPublishPolicy, policy);
+  }
+  for (const policy of [null, '', 'unsafe', 1, true, [], {}]) {
+    assert.throws(() => resolveOrganization(fixture(t, { market: { autoPublishPolicy: policy } })),
+      /Invalid market\.autoPublishPolicy/);
+  }
+});
+
 test('organization validates optional runtime.k8s.dnsNdots as an integer from 1 to 15', t => {
   for (const dnsNdots of [undefined, 1, 4, 15]) {
     const org = resolveOrganization(fixture(t, { runtime: { k8s: { dnsNdots } } }));
