@@ -6,11 +6,12 @@ import path from 'node:path';
 import http from 'node:http';
 import { Readable } from 'node:stream';
 import { spawnSync } from 'node:child_process';
-import { marketNotifications } from '../market-notifications.mjs';
+import { buildDauLeaderboardCard, marketNotifications } from '../market-notifications.mjs';
 import { createSharedSkillStore, createSharedSkillsHandler, inspectSkill } from '../market-shared.mjs';
 const alice = { slug: 'alice', unionId: 'author-a', name: '作者甲', backend: 'aionui' };
 const bob = { slug: 'bob', unionId: 'reader-b', name: '读者乙', backend: 'aionui' };
 const it = { slug: 'it', unionId: 'reviewer-c', name: 'IT', backend: 'aionui' };
+const tang = { slug: 'tang', unionId: 'u-tang', name: '唐志雄', backend: 'aionui' };
 const meta = { displayName: '会议整理', description: '整理会议里的行动项', example: '请整理这次会议的行动项' };
 async function waitFor(predicate) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -409,4 +410,199 @@ test('startup logs and skips an unrecoverable skill while keeping other releases
   assert.equal(logs.length, 1); assert.match(logs[0], /meeting-notes/); assert.match(logs[0], /ENOENT/);
   await restarted.install(bob, healthy.name, f.execute);
   assert.ok(fs.existsSync(path.join(f.root, 'bob/.codex/skills/healthy-skill/SKILL.md')));
+});
+
+function dauSnapshot() {
+  const item = { name: 'meeting-notes', displayName: '会议整理', authorName: '作者甲', authorSlug: 'alice', installs: 50,
+    preinstalled: false, prizePersonDays: 12, prizeUniqueUsers: 5, totalPersonDays: 15, authorPersonDays: 2, cronOnlyPersonDays: 1,
+    dailyPrize: { '2026-12-07': 3 }, dailyAudit: { '2026-12-07': [{ slug: 'bob', name: '读者乙', channels: ['web'] }] } };
+  const period = { start: '2026-12-01', end: '2026-12-07', eligible: [item],
+    preinstalled: [{ ...item, name: 'image', displayName: '生图和改图', preinstalled: true, prizePersonDays: 100 }] };
+  return { version: 1, generatedAt: '2026-12-07T18:26:53+08:00', timezone: 'Asia/Shanghai', totalPvcsScanned: 266,
+    windows: { today: structuredClone(period), last7d: structuredClone(period), last30d: structuredClone(period) } };
+}
+
+test('DAU visibility is closed by default and opens by union ID, slug or wildcard', async t => {
+  const snapshot = dauSnapshot();
+  const closed = await dauHttp(t);
+  await closed.store.saveDau(it, snapshot);
+  assert.equal(Object.hasOwn(closed.store.list(bob), 'dau'), false);
+  assert.equal((await closed.request('/dau', { cookie: 'bob' })).status, 403);
+  assert.equal((await closed.request('/dau?audit=1', { cookie: 'it' })).status, 200);
+  assert.equal((await closed.request('/dau?audit=1', { cookie: 'bob' })).status, 403);
+
+  const union = await dauHttp(t, { dauUsers: ['u-tang'] });
+  await union.store.saveDau(it, snapshot);
+  assert.ok(union.store.list(tang).dau);
+  assert.equal(Object.hasOwn(union.store.list(bob), 'dau'), false);
+  assert.equal((await union.request('/dau', { cookie: 'tang' })).status, 200);
+  assert.equal((await union.request('/dau', { cookie: 'bob' })).status, 403);
+
+  const slug = await dauHttp(t, { dauUsers: ['tang'] });
+  await slug.store.saveDau(it, snapshot);
+  assert.ok(slug.store.list(tang).dau);
+  assert.equal((await slug.request('/dau', { cookie: 'tang' })).status, 200);
+
+  const wildcard = await dauHttp(t, { dauUsers: ['*'] });
+  await wildcard.store.saveDau(it, snapshot);
+  for (const user of [alice, bob, tang, it]) {
+    assert.ok(wildcard.store.list(user).dau);
+    assert.equal((await wildcard.request('/dau', { cookie: user.slug })).status, 200);
+  }
+});
+
+async function dauHttp(t, extra = {}) {
+  const f = fixture(t, extra);
+  const handler = createSharedSkillsHandler({ store: f.store, execute: f.execute, origin: 'https://partner.example',
+    authenticate: req => ({ alice, bob, it, tang })[req.headers.cookie] || null,
+    tokenAuthenticate: req => req.headers.authorization === 'Bearer approver' ? it : null });
+  const server = http.createServer(async (req, res) => {
+    if (!await handler(req, res, new URL(req.url, 'http://local'))) { res.writeHead(404); res.end(); }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  return { ...f, request: async (route = '/dau', { method = 'GET', cookie = 'alice', headers = {}, body } = {}) => {
+    const pathname = route.startsWith('/_wp/') ? route : `/_wp/market/shared${route}`;
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${pathname}`, {
+      method, headers: { cookie, origin: 'https://partner.example', 'content-type': 'application/json', ...headers },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: response.status, body: await response.json() };
+  } };
+}
+
+test('DAU HTTP: absent snapshots preserve list shape, authentication and approver boundaries', async t => {
+  const f = await dauHttp(t, { dauUsers: ['*'] });
+  assert.deepEqual(await f.request(), { status: 200, body: { version: 1, generatedAt: null, windows: {} } });
+  assert.equal(Object.hasOwn((await f.request('')).body, 'dau'), false);
+  assert.equal((await f.request('/dau', { cookie: '' })).status, 401);
+  assert.equal((await f.request('/dau', { method: 'POST', body: dauSnapshot() })).status, 403);
+  assert.equal((await f.request('/dau?audit=1')).status, 403);
+  assert.equal((await f.request('/dau', { method: 'DELETE' })).status, 405);
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: 'it', body: dauSnapshot(), headers: { origin: 'https://foreign.example' } })).status, 403);
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: 'it', body: dauSnapshot(), headers: { 'content-type': 'text/plain' } })).status, 415);
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: 'it', body: 'x'.repeat(2 * 1024 * 1024) })).status, 413);
+});
+
+test('DAU HTTP: validates snapshots, writes privately and exposes audit only on explicit approver requests', async t => {
+  const f = await dauHttp(t, { dauUsers: ['*'] });
+  const invalid = [null, [], {}, { ...dauSnapshot(), version: 2 }, { ...dauSnapshot(), generatedAt: ' ' },
+    { ...dauSnapshot(), windows: {} }, { ...dauSnapshot(), windows: { today: [] } }];
+  for (const [field, value] of [['start', '12-07'], ['end', null], ['eligible', {}], ['preinstalled', null]]) {
+    const payload = dauSnapshot(); payload.windows.today[field] = value; invalid.push(payload);
+  }
+  for (const [field, value] of [['name', ''], ['name', {}], ['prizePersonDays', -1], ['prizeUniqueUsers', 1.5], ['prizeUniqueUsers', '2']]) {
+    const payload = dauSnapshot(); payload.windows.today.eligible[0][field] = value; invalid.push(payload);
+  }
+  for (const body of invalid) {
+    const result = await f.request('/dau', { method: 'POST', cookie: 'it', body });
+    assert.equal(result.status, 400); assert.equal(result.body.message, '日活统计数据格式无效。');
+  }
+  const snapshot = dauSnapshot();
+  // A legitimate audit can exceed the ordinary market route's 16 KB limit.
+  snapshot.windows.today.eligible[0].dailyAudit['2026-12-07'] = Array.from({ length: 400 }, () => ({ slug: 'bob', name: '读者乙', channels: ['web'] }));
+  const result = await f.request('/dau', { method: 'POST', cookie: 'it', body: snapshot });
+  assert.deepEqual(result, { status: 200, body: { saved: true, generatedAt: snapshot.generatedAt } });
+  const file = path.join(f.options.stateDir, 'dau.json');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), snapshot);
+  assert.deepEqual(fs.readdirSync(f.options.stateDir), ['dau.json']);
+  for (const cookie of ['alice', 'it']) {
+    const publicDau = (await f.request('/dau', { cookie })).body;
+    assert.deepEqual((await f.request('', { cookie })).body.dau, publicDau);
+    assert.deepEqual(Object.keys(publicDau).sort(), ['generatedAt', 'timezone', 'version', 'windows']);
+    for (const period of Object.values(publicDau.windows)) {
+      assert.deepEqual(Object.keys(period).sort(), ['eligible', 'end', 'preinstalled', 'start']);
+      for (const item of [...period.eligible, ...period.preinstalled]) {
+        assert.deepEqual(Object.keys(item).sort(), ['authorName', 'dailyPrize', 'displayName', 'installs', 'name', 'preinstalled', 'prizePersonDays', 'prizeUniqueUsers']);
+      }
+    }
+    assert.doesNotMatch(JSON.stringify(publicDau), /dailyAudit|authorSlug|authorPersonDays|cronOnlyPersonDays|totalPersonDays|totalPvcsScanned|读者乙/);
+  }
+  assert.deepEqual((await f.request('/dau?audit=1', { cookie: 'it' })).body, snapshot);
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: '', headers: { authorization: 'Bearer approver', origin: '' }, body: snapshot })).status, 200);
+});
+
+test('DAU store: caches unchanged files, detects host updates and sanitizes nested public fields', async t => {
+  const f = fixture(t, { dauUsers: ['*'] }), snapshot = dauSnapshot(), file = path.join(f.options.stateDir, 'dau.json');
+  await assert.rejects(f.store.saveDau(bob, snapshot), error => error.status === 403);
+  assert.throws(() => f.store.dau(bob, { audit: true }), error => error.status === 403);
+  fs.writeFileSync(file, JSON.stringify(snapshot));
+  const read = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = function (target, ...args) { if (target === file) reads++; return read.call(this, target, ...args); };
+  try {
+    assert.deepEqual(f.store.dau(it, { audit: true }), snapshot);
+    f.store.list(bob); f.store.list(it); f.store.dau(bob);
+    assert.equal(reads, 1);
+    const publicDau = f.store.dau(bob);
+    publicDau.windows.today.eligible[0].dailyPrize['2026-12-07'] = 999;
+    assert.equal(f.store.dau(bob).windows.today.eligible[0].dailyPrize['2026-12-07'], 3);
+    const stamp = fs.statSync(file).mtime;
+    snapshot.windows.today.eligible[0].prizePersonDays = 21;
+    fs.writeFileSync(file, JSON.stringify(snapshot));
+    fs.utimesSync(file, stamp, new Date(stamp.getTime() + 2000));
+    assert.equal(f.store.dau(bob).windows.today.eligible[0].prizePersonDays, 21);
+    const updatedStamp = fs.statSync(file).mtime;
+    snapshot.windows.today.eligible[0].prizePersonDays = 210;
+    fs.writeFileSync(file, JSON.stringify(snapshot)); fs.utimesSync(file, updatedStamp, updatedStamp);
+    assert.equal(f.store.dau(bob).windows.today.eligible[0].prizePersonDays, 210);
+    assert.equal(reads, 3);
+    fs.writeFileSync(file, '{invalid');
+    assert.equal(f.store.dau(bob), null); assert.equal(f.store.dau(it, { audit: true }), null);
+    assert.equal(reads, 4);
+    fs.writeFileSync(file, JSON.stringify({ version: 1 }));
+    assert.equal(Object.hasOwn(f.store.list(bob), 'dau'), false);
+    snapshot.windows.today.eligible[0].displayName = { dailyAudit: 'private' };
+    snapshot.windows.today.eligible[0].dailyPrize = { alice: 'private', '2026-12-07': { slug: 'private' } };
+    snapshot.windows.today.extraAudit = 'private'; snapshot.extraAudit = 'private';
+    fs.writeFileSync(file, JSON.stringify(snapshot));
+    assert.doesNotMatch(JSON.stringify(f.store.dau(bob)), /private|extraAudit|dailyAudit|alice/);
+    fs.unlinkSync(file); assert.equal(f.store.dau(bob), null);
+  } finally { fs.readFileSync = read; }
+});
+
+test('DAU broadcast card ranks top ten, separates preinstalled skills and uses valid elements', () => {
+  const snapshot = dauSnapshot(), item = snapshot.windows.last7d.eligible[0];
+  snapshot.windows.last7d.eligible = Array.from({ length: 12 }, (_, i) => ({ ...item, name: `skill-${i}`, displayName: `技能${i}`, prizePersonDays: i }));
+  const original = structuredClone(snapshot);
+  const card = buildDauLeaderboardCard(snapshot, { origin: 'https://partner.example/' });
+  assert.deepEqual(snapshot, original);
+  assert.equal(card.header.title.content, '工作伙伴技能日活周榜（12-01 ~ 12-07）');
+  assert.ok(card.elements.every(element => ['div', 'markdown', 'action', 'hr', 'note'].includes(element.tag)));
+  assert.match(card.elements[0].text.content, /^🥇 技能11（作者甲）— 11 人次 \/ 5 人$/);
+  assert.match(card.elements[1].text.content, /^🥈/); assert.match(card.elements[2].text.content, /^🥉/);
+  assert.match(card.elements[9].text.content, /^#10 技能2/);
+  assert.equal(card.elements[10].tag, 'hr');
+  assert.match(card.elements[11].text.content, /预装技能单列（不占发奖名额）：生图和改图 100 人次 \/ 5 人/);
+  assert.match(card.elements.find(element => element.tag === 'note').elements[0].content, /按北京时间自然日去重，已剔除作者本人与定时任务自动触发/);
+  assert.equal(card.elements.find(element => element.tag === 'action').actions[0].url, 'https://partner.example/#/market');
+  assert.doesNotMatch(JSON.stringify(card), /读者乙|dailyAudit|authorSlug|totalPvcsScanned/);
+  assert.equal(buildDauLeaderboardCard(snapshot, { window: 'today', title: '今日榜' }).header.title.content, '今日榜');
+  assert.equal(buildDauLeaderboardCard(null).elements.some(element => element.tag === 'action'), false);
+  assert.match(buildDauLeaderboardCard(null).elements[0].text.content, /暂无/);
+});
+
+test('DAU writes replace snapshots atomically and keep the previous snapshot on rename failure', async t => {
+  const f = fixture(t, { dauUsers: [bob.unionId] }), snapshot = dauSnapshot(), file = path.join(f.options.stateDir, 'dau.json');
+  await f.store.saveDau(it, snapshot);
+  const replacement = { ...snapshot, generatedAt: '2026-12-08T00:00:00+08:00' };
+  const rename = fs.renameSync;
+  let attempted = false;
+  fs.renameSync = function (source, target) {
+    if (target !== file) return rename.call(this, source, target);
+    attempted = true;
+    assert.match(path.basename(source), /^dau\.json\.\d+\.[\w-]+\.tmp$/);
+    assert.equal(fs.statSync(source).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(fs.readFileSync(source, 'utf8')).generatedAt, replacement.generatedAt);
+    assert.equal(JSON.parse(fs.readFileSync(target, 'utf8')).generatedAt, snapshot.generatedAt);
+    throw Object.assign(new Error('Simulated rename failure'), { code: 'EIO' });
+  };
+  try { await assert.rejects(f.store.saveDau(it, replacement), /Simulated rename failure/); }
+  finally { fs.renameSync = rename; }
+  assert.equal(attempted, true);
+  assert.deepEqual(fs.readdirSync(f.options.stateDir), ['dau.json']);
+  assert.deepEqual(f.store.dau(it, { audit: true }), snapshot);
+  await f.store.saveDau(it, replacement);
+  assert.equal(f.store.dau(bob).generatedAt, replacement.generatedAt);
 });

@@ -1,6 +1,33 @@
 /** Feishu review and author notifications for the shared skill market. */
 import fs from 'node:fs';
 
+/** Build a public summary card without exposing individual usage or sending a message. */
+export function buildDauLeaderboardCard(dau, { window = 'last7d', title, origin } = {}) {
+  const period = dau?.windows?.[window];
+  const active = items => (items || []).filter(item => item.prizePersonDays > 0)
+    .sort((a, b) => b.prizePersonDays - a.prizePersonDays || a.name.localeCompare(b.name));
+  const eligible = active(period?.eligible).slice(0, 10);
+  const preinstalled = active(period?.preinstalled);
+  const summary = item => `${item.displayName || item.name}（${item.authorName || '未知作者'}）— ${item.prizePersonDays} 人次 / ${item.prizeUniqueUsers} 人`;
+  const div = content => ({ tag: 'div', text: { tag: 'plain_text', content } });
+  const label = { today: '今日榜', last7d: '周榜', last30d: '近30天榜' }[window] || '日活榜';
+  const dates = period?.start && period?.end ? `（${period.start.slice(5)} ~ ${period.end.slice(5)}）` : '';
+  return {
+    config: { wide_screen_mode: true },
+    header: { title: { tag: 'plain_text', content: title || `工作伙伴技能日活${label}${dates}` } },
+    elements: [
+      ...eligible.map((item, index) => div(`${['🥇', '🥈', '🥉'][index] || `#${index + 1}`} ${summary(item)}`)),
+      ...(!eligible.length ? [div('该时段暂无同事共创技能调用记录')] : []),
+      ...(preinstalled.length ? [{ tag: 'hr' }, div(`预装技能单列（不占发奖名额）：${preinstalled.map(item => `${item.displayName || item.name} ${item.prizePersonDays} 人次 / ${item.prizeUniqueUsers} 人`).join('；')}`)] : []),
+      { tag: 'note', elements: [{ tag: 'plain_text', content: '统计口径：按北京时间自然日去重，已剔除作者本人与定时任务自动触发' }] },
+      ...(origin ? [{ tag: 'action', actions: [{
+        tag: 'button', type: 'primary', text: { tag: 'plain_text', content: '前往技能市场' },
+        url: `${origin.replace(/\/+$/, '')}/#/market`,
+      }] }] : []),
+    ],
+  };
+}
+
 export function marketNotifications(organization, fetcher = fetch) {
   async function send(unionId, type, content) {
     async function request(route, body, token) {

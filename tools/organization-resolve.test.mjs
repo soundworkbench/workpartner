@@ -86,6 +86,16 @@ test('organization accepts market.autoPublish as a boolean', t => {
   }
 });
 
+test('organization validates market.dauUsers as an allowlist of nonempty strings', t => {
+  assert.deepEqual(resolveOrganization(fixture(t)).market.dauUsers, []);
+  for (const value of [[], ['tang'], [' u-tang '], ['*']]) {
+    assert.deepEqual(resolveOrganization(fixture(t, { market: { dauUsers: value } })).market.dauUsers, value);
+  }
+  for (const value of [null, {}, '', 'tang', [null], [1], [''], ['   ']]) {
+    assert.throws(() => resolveOrganization(fixture(t, { market: { dauUsers: value } })), /Invalid market\.dauUsers/);
+  }
+});
+
 test('organization validates optional runtime.k8s.dnsNdots as an integer from 1 to 15', t => {
   for (const dnsNdots of [undefined, 1, 4, 15]) {
     const org = resolveOrganization(fixture(t, { runtime: { k8s: { dnsNdots } } }));

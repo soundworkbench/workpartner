@@ -239,6 +239,7 @@ export function organizationData(environment = process.env) {
   }
   const market = data.market;
   if (typeof market.autoPublish !== 'boolean') throw new Error('Invalid market.autoPublish');
+  if (!Array.isArray(market.dauUsers) || market.dauUsers.some(value => typeof value !== 'string' || !value.trim())) throw new Error('Invalid market.dauUsers');
   for (const key of ['approvers', 'reservedPrefixes', 'protectedNames', 'preinstalled']) {
     if (!Array.isArray(market[key]) || market[key].some(value => typeof value !== 'string' || !value)) throw new Error(`Invalid market.${key}`);
   }

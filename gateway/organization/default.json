@@ -227,6 +227,7 @@
   "market": {
     "autoPublish": false,
     "approvers": [],
+    "dauUsers": [],
     "trustedDomains": [],
     "reservedPrefixes": [],
     "protectedNames": [

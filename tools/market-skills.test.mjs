@@ -231,14 +231,16 @@ class FormDataMock {
   get(name) { return this.values[name]; }
 }
 
-async function submissionView({ locale = 'zh-CN', mine = [], postResult, postStatus = 200, company = [], pending = [], reviewed = [] }) {
+async function submissionView({ locale = 'zh-CN', mine = [], postResult, postStatus = 200, company = [], pending = [], reviewed = [], dau }) {
   let render, requestBody;
+  const requests = [];
   const personal = [{ name: 'meeting-notes', id: 'meeting-notes', shared: false, preinstalled: false, description: '整理会议' }];
-  const market = { submissionsEnabled: true, company, mine, pending, reviewed, isApprover: !!(pending.length || reviewed.length) };
+  const market = { submissionsEnabled: true, company, mine, pending, reviewed, dau, isApprover: !!(pending.length || reviewed.length) };
   const context = {
     window: { wpMarket: { register(name, callback) { assert.equal(name, 'skills'); render = callback; }, tryExample() {} }, confirm: () => true },
     AbortController, FormData: FormDataMock, document: { createElement: tag => new Element(tag) },
     fetch: async (url, options) => {
+      requests.push(url);
       if (url === '/_wp/market/skills' && !options?.method) return Response.json({ skills: personal });
       if (url === '/_wp/market/shared' && !options?.method) return Response.json(market);
       if (options?.method === 'POST') {
@@ -251,7 +253,7 @@ async function submissionView({ locale = 'zh-CN', mine = [], postResult, postSta
   runInNewContext(readFileSync(new URL('../image/rebrand/overlay/wp-skills.js', import.meta.url), 'utf8'), context);
   const host = new Element('main'), dispose = render(host, { locale });
   await new Promise(resolve => setTimeout(resolve, 0));
-  return { host, dispose, body: () => requestBody };
+  return { host, dispose, requests, body: () => requestBody };
 }
 
 test('share dialog defaults semver and sends the entered value', async () => {
@@ -311,4 +313,101 @@ test('cards show versions, unversioned and superseded labels, including approver
     assert.match(find(sections[3], 'wp-skill-meta')[0].textContent, /v2\.0\.0/); assert.match(find(sections[3], 'wp-skill-reason')[0].textContent, /SKILL\.md 第 8 行/);
     assert.match(find(sections[4], 'wp-skill-reason')[0].textContent, /自动发布/);
   } finally { approver.dispose(); }
+});
+
+function leaderboardSnapshot() {
+  const skill = (name, n) => ({ name, displayName: name === 'meeting-notes' ? '会议整理' : name, authorName: '作者甲', prizePersonDays: n, prizeUniqueUsers: 3 });
+  const week = { start: '2026-12-01', end: '2026-12-07', eligible: [skill('zero', 0), skill('fourth', 4), skill('meeting-notes', 12), skill('second', 10), skill('third', 8)],
+    preinstalled: [skill('生图和改图', 100)] };
+  return { version: 1, windows: { last7d: week,
+    today: { start: '2026-12-07', end: '2026-12-07', eligible: [skill('today-skill', 2)], preinstalled: [] },
+    last30d: { start: '2026-11-08', end: '2026-12-07', eligible: [skill('monthly-skill', 30)], preinstalled: [] } } };
+}
+
+const findClass = (node, className) => (node.className || '').split(' ').includes(className) ? [node] : node.children.flatMap(child => findClass(child, className));
+
+test('DAU leaderboard shows podium, remaining ranks, preinstalled note and company counts without new requests or section changes', async () => {
+  const view = await submissionView({ dau: leaderboardSnapshot(),
+    company: [{ name: 'meeting-notes', displayName: '会议整理', author: '作者甲', installs: 50 }],
+    pending: [{ name: 'pending', displayName: '待审', version: '1.0.0' }], reviewed: [{ name: 'reviewed', displayName: '已审' }] });
+  try {
+    assert.deepEqual(view.requests, ['/_wp/market/skills', '/_wp/market/shared']);
+    const sections = find(view.host, 'wp-skills-section');
+    assert.equal(sections.length, 5);
+    assert.deepEqual(sections.map(section => find(section, 'wp-skills-heading')[0].textContent), ['官方', '公司技能', '我的', '待我审批', '审批记录']);
+    const board = find(view.host, 'wp-skills-leaderboard')[0];
+    assert.ok(board); assert.equal(find(view.host, 'wp-skills-sections')[0].children[0], board);
+    const podium = findClass(board, 'wp-dau-podium-card');
+    assert.equal(podium.length, 3);
+    assert.deepEqual(podium.map(card => find(card, 'wp-dau-rank')[0].textContent), ['#1', '#2', '#3']);
+    assert.deepEqual(podium.map(card => find(card, 'wp-dau-name')[0].textContent), ['会议整理', 'second', 'third']);
+    assert.equal(find(podium[0], 'wp-dau-count')[0].textContent, '12 人次');
+    assert.equal(find(podium[0], 'wp-dau-users')[0].textContent, '3 位同事');
+    const rows = find(board, 'wp-dau-row');
+    assert.equal(rows.length, 1); assert.equal(find(rows[0], 'wp-dau-rank')[0].textContent, '#4');
+    assert.match(find(board, 'wp-dau-preinstalled')[0].textContent, /预装技能单列（不占发奖名额）：生图和改图 100 人次 \/ 3 人/);
+    assert.match(find(sections[1], 'wp-skill-meta')[0].textContent, /近7天 12 人次/);
+    assert.doesNotMatch(find(sections[2], 'wp-skill-meta')[0].textContent, /近7天/);
+  } finally { view.dispose(); }
+});
+
+test('DAU period tabs replace content cleanly, maintain pressed states and never fetch', async () => {
+  const view = await submissionView({ dau: leaderboardSnapshot() });
+  try {
+    const board = find(view.host, 'wp-skills-leaderboard')[0];
+    const tabs = findClass(board, 'wp-dau-tab');
+    for (const [period, name, count] of [['today', 'today-skill', 2], ['last30d', 'monthly-skill', 30], ['last7d', '会议整理', 12]]) {
+      tabs.find(tab => tab.dataset.period === period).click();
+      assert.equal(find(board, 'wp-dau-name')[0].textContent, name);
+      assert.equal(find(board, 'wp-dau-count')[0].textContent, count + ' 人次');
+      assert.equal(find(board, 'wp-dau-podium').length, 1);
+      assert.equal(findClass(board, 'wp-dau-podium-card').length, period === 'last7d' ? 3 : 1);
+      assert.equal(find(board, 'wp-dau-row').length, period === 'last7d' ? 1 : 0);
+      assert.equal(find(board, 'wp-dau-preinstalled').length, period === 'last7d' ? 1 : 0);
+      assert.equal(findClass(board, 'wp-dau-tab-active').length, 1);
+      tabs.forEach(tab => assert.equal(tab['aria-pressed'], String(tab.dataset.period === period)));
+    }
+    assert.deepEqual(view.requests, ['/_wp/market/skills', '/_wp/market/shared']);
+  } finally { view.dispose(); }
+});
+
+test('DAU absent or entirely inactive renders no extra DOM; empty windows keep their fallback', async () => {
+  const inactive = leaderboardSnapshot();
+  for (const period of Object.values(inactive.windows)) for (const skill of [...period.eligible, ...period.preinstalled]) skill.prizePersonDays = 0;
+  const shape = node => ({ tag: node.tagName, className: node.className, text: node.textContent, children: node.children.map(shape) });
+  let baseline;
+  for (const dau of [undefined, inactive]) {
+    const view = await submissionView({ dau });
+    try {
+      assert.equal(find(view.host, 'wp-skills-leaderboard').length, 0);
+      if (!baseline) baseline = shape(view.host); else assert.deepEqual(shape(view.host), baseline);
+      assert.equal(view.requests.length, 2);
+    } finally { view.dispose(); }
+  }
+  const dau = leaderboardSnapshot(); dau.windows.today.eligible = [];
+  const view = await submissionView({ dau });
+  try {
+    findClass(view.host, 'wp-dau-tab').find(tab => tab.dataset.period === 'today').click();
+    assert.equal(find(view.host, 'wp-dau-empty')[0].textContent, '该时段暂无同事共创技能调用记录');
+    assert.equal(find(view.host, 'wp-dau-podium').length, 0);
+  } finally { view.dispose(); }
+});
+
+test('DAU English copy, preinstalled-only activity, missing windows and top-ten limit', async () => {
+  const dau = leaderboardSnapshot();
+  dau.windows.last7d.eligible = Array.from({ length: 12 }, (_, i) => ({ name: i === 11 ? 'meeting-notes' : `skill-${i}`, authorName: 'Author', prizePersonDays: i + 1, prizeUniqueUsers: 1 }));
+  const view = await submissionView({ locale: 'en-US', dau, company: [{ name: 'meeting-notes', author: 'Author', installs: 0 }] });
+  try {
+    assert.equal(find(view.host, 'wp-dau-title')[0].textContent, 'Top Active Skills');
+    assert.equal(find(view.host, 'wp-dau-row').length, 7);
+    assert.match(find(find(view.host, 'wp-skills-section')[1], 'wp-skill-meta')[0].textContent, /12 active\/7d/);
+  } finally { view.dispose(); }
+  const preinstalled = await submissionView({ dau: { windows: { today: { eligible: [], preinstalled: dau.windows.last7d.preinstalled } } } });
+  try {
+    assert.equal(find(preinstalled.host, 'wp-skills-leaderboard').length, 1);
+    assert.equal(find(preinstalled.host, 'wp-dau-empty').length, 1);
+    findClass(preinstalled.host, 'wp-dau-tab').find(tab => tab.dataset.period === 'today').click();
+    assert.equal(find(preinstalled.host, 'wp-dau-preinstalled').length, 1);
+    assert.equal(findClass(preinstalled.host, 'wp-dau-podium-card').length, 0);
+  } finally { preinstalled.dispose(); }
 });

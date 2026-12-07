@@ -388,6 +388,7 @@ export function createSharedSkillStore({
   stateDir,
   sharedDir,
   approvers = [],
+  dauUsers = [],
   reservedPrefixes = [],
   protectedNames = [],
   trustedDomains = [],
@@ -405,6 +406,7 @@ export function createSharedSkillStore({
     fs.chmodSync(directory, 0o755);
   }
   const stateFile = path.join(stateDir, 'catalog.json');
+  const dauFile = path.join(stateDir, 'dau.json');
   let state = fs.existsSync(stateFile)
     ? JSON.parse(fs.readFileSync(stateFile, 'utf8'))
     : { version: 1, skills: {} };
@@ -441,6 +443,87 @@ export function createSharedSkillStore({
     }
   }
   const admin = user => approvers.includes(user?.unionId);
+  dauUsers = Array.isArray(dauUsers)
+    ? dauUsers.filter(value => typeof value === 'string').map(value => value.trim()).filter(Boolean)
+    : [];
+  const dauVisible = user => Boolean(user && (
+    dauUsers.includes('*')
+    || (user.slug && dauUsers.includes(user.slug))
+    || (user.unionId && dauUsers.includes(user.unionId))
+  ));
+  const dauWindows = ['today', 'last7d', 'last30d'];
+  const plainObject = value => value !== null && typeof value === 'object'
+    && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+  const count = value => Number.isSafeInteger(value) && value >= 0;
+  const date = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  function validDau(payload) {
+    return plainObject(payload) && payload.version === 1
+      && typeof payload.generatedAt === 'string' && Boolean(payload.generatedAt.trim())
+      && plainObject(payload.windows) && dauWindows.some(key => Object.hasOwn(payload.windows, key))
+      && dauWindows.every(key => {
+        if (!Object.hasOwn(payload.windows, key)) return true;
+        const window = payload.windows[key];
+        return plainObject(window) && date(window.start) && date(window.end)
+          && ['eligible', 'preinstalled'].every(group => Array.isArray(window[group])
+            && window[group].every(item => plainObject(item) && typeof item.name === 'string' && NAME.test(item.name)
+              && count(item.prizePersonDays) && count(item.prizeUniqueUsers)));
+      });
+  }
+  // Reconstruct every level: even nested values in public fields must never carry audit data.
+  function sanitizeDau(payload, audit) {
+    const string = value => typeof value === 'string' ? value : '';
+    const number = value => count(value) ? value : 0;
+    const days = (value, clean) => Object.fromEntries(Object.entries(plainObject(value) ? value : {})
+      .filter(([day]) => date(day)).map(([day, entry]) => [day, clean(entry)]));
+    const skill = item => ({
+      name: item.name,
+      displayName: string(item.displayName) || item.name,
+      authorName: string(item.authorName),
+      installs: number(item.installs),
+      preinstalled: item.preinstalled === true,
+      prizePersonDays: item.prizePersonDays,
+      prizeUniqueUsers: item.prizeUniqueUsers,
+      dailyPrize: days(item.dailyPrize, number),
+      ...(audit ? {
+        authorSlug: string(item.authorSlug),
+        totalPersonDays: number(item.totalPersonDays),
+        authorPersonDays: number(item.authorPersonDays),
+        cronOnlyPersonDays: number(item.cronOnlyPersonDays),
+        dailyAudit: days(item.dailyAudit, entries => (Array.isArray(entries) ? entries : [])
+          .filter(plainObject).map(entry => ({
+            slug: string(entry.slug), name: string(entry.name),
+            channels: (Array.isArray(entry.channels) ? entry.channels : []).filter(channel => typeof channel === 'string'),
+          }))),
+      } : {}),
+    });
+    return {
+      version: 1, generatedAt: payload.generatedAt, timezone: string(payload.timezone) || 'Asia/Shanghai',
+      windows: Object.fromEntries(dauWindows.filter(key => Object.hasOwn(payload.windows, key)).map(key => {
+        const window = payload.windows[key];
+        return [key, { start: window.start, end: window.end,
+          eligible: window.eligible.map(skill), preinstalled: window.preinstalled.map(skill) }];
+      })),
+      ...(audit ? { totalPvcsScanned: number(payload.totalPvcsScanned) } : {}),
+    };
+  }
+  let dauCache;
+  function readDau(audit) {
+    try {
+      const { mtimeMs, size } = fs.statSync(dauFile);
+      if (!dauCache || dauCache.mtimeMs !== mtimeMs || dauCache.size !== size) {
+        dauCache = { mtimeMs, size, public: null, audit: null };
+        const payload = JSON.parse(fs.readFileSync(dauFile, 'utf8'));
+        if (validDau(payload)) {
+          dauCache.public = sanitizeDau(payload, false);
+          dauCache.audit = sanitizeDau(payload, true);
+        }
+      }
+      return structuredClone(audit ? dauCache.audit : dauCache.public);
+    } catch (error) {
+      if (error.code === 'ENOENT') dauCache = undefined;
+      return null;
+    }
+  }
   const get = name => {
     if (!NAME.test(name) || !Object.hasOwn(state.skills, name)) throw fail(404, '没有找到这个技能。');
     return state.skills[name];
@@ -661,7 +744,30 @@ export function createSharedSkillStore({
 
   return {
     admin,
+    dau(user, { audit = false } = {}) {
+      if (audit === true && !admin(user)) throw fail(403, '只有配置的审批人可以查看统计明细。');
+      if (audit !== true && !dauVisible(user)) throw fail(403, '日活榜单暂未向你开放。');
+      return readDau(audit === true);
+    },
+    async saveDau(user, payload) {
+      if (!admin(user)) throw fail(403, '只有配置的审批人可以更新日活数据。');
+      if (!validDau(payload)) throw fail(400, '日活统计数据格式无效。');
+      const snapshot = sanitizeDau(payload, true);
+      return serial(() => {
+        const temporary = `${dauFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+        try {
+          fs.writeFileSync(temporary, JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 });
+          fs.renameSync(temporary, dauFile);
+          dauCache = undefined;
+          readDau(false);
+        } finally {
+          fs.rmSync(temporary, { force: true });
+        }
+        return { saved: true, generatedAt: snapshot.generatedAt };
+      });
+    },
     list(user) {
+      const dau = dauVisible(user) ? readDau(false) : null;
       const company = [];
       const mine = [];
       const pending = [];
@@ -684,6 +790,7 @@ export function createSharedSkillStore({
         reviewed,
         isApprover: admin(user),
         submissionsEnabled: approvers.length > 0,
+        ...(dau ? { dau } : {}),
       };
     },
     async submit(user, bundle, meta) {
@@ -1011,7 +1118,8 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
     res.end(body);
   };
   return async (req, res, url) => {
-    if (url.pathname !== prefix && url.pathname !== `${prefix}/review`) return false;
+    if (![prefix, `${prefix}/review`, `${prefix}/dau`].includes(url.pathname)) return false;
+    const isDau = url.pathname === `${prefix}/dau`;
     const started = Date.now();
     let action = req.method === 'GET' ? 'list' : 'unknown';
     let skillName = url.searchParams.get('name') || undefined;
@@ -1050,6 +1158,18 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
       }
       if (!store.admin(user) && (user.backend !== 'aionui' || !/^[a-zA-Z0-9_-]+$/.test(user.slug))) {
         throw fail(403, '请在新版工作伙伴中使用。');
+      }
+      if (isDau) {
+        action = 'dau';
+        if (req.method === 'GET') {
+          json(res, 200, store.dau(user, { audit: url.searchParams.get('audit') === '1' })
+            || { version: 1, generatedAt: null, windows: {} });
+          return true;
+        }
+        if (req.method === 'POST') {
+          if (!store.admin(user)) throw fail(403, '只有配置的审批人可以更新日活数据。');
+          if (!signed && req.headers.origin !== origin) throw fail(403, '请求来源不受信任。');
+        }
       }
       if (req.method === 'GET' && url.pathname.endsWith('/review')) {
         const name = url.searchParams.get('name');
@@ -1130,7 +1250,7 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
       let size = 0;
       for await (const chunk of req) {
         size += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk));
-        if (size > 16384) throw fail(413, '请求过大。');
+        if (size > (isDau ? 2 * 1024 * 1024 : 16384)) throw fail(413, '请求过大。');
         chunks.push(chunk);
       }
       let body;
@@ -1138,6 +1258,10 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       } catch {
         throw fail(400, '请求格式无效。');
+      }
+      if (isDau) {
+        json(res, 200, await store.saveDau(user, body));
+        return true;
       }
       if (!body || typeof body.name !== 'string' || !NAME.test(body.name)) throw fail(400, '技能名称无效。');
       skillName = body.name;
