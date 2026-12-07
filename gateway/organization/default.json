@@ -226,6 +226,7 @@
   },
   "market": {
     "autoPublish": false,
+    "autoPublishPolicy": "strict",
     "approvers": [],
     "dauUsers": [],
     "trustedDomains": [],
