@@ -643,6 +643,29 @@ html body .message-item.text.justify-start + .message-item.text.justify-start { 
 .wp-skills-status:empty{display:none}
 .wp-skills-error{color:var(--text-primary)}
 .wp-skills-retry{margin-bottom:16px}
+.wp-skills-leaderboard{margin:0 0 24px;padding:20px;border:1px solid var(--border-base);border-radius:14px;background:var(--bg-1);color:var(--text-primary)}
+.wp-dau-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:18px}
+.wp-dau-title{margin:0;font-size:18px;font-weight:600;line-height:26px}
+.wp-dau-sub,.wp-dau-preinstalled,.wp-dau-empty{margin:6px 0 0;font-size:12px;line-height:1.6;color:var(--text-secondary)}
+.wp-dau-tabs{display:flex;gap:4px;flex-shrink:0;padding:4px;border:1px solid var(--border-base);border-radius:9px;background:var(--bg-2)}
+.wp-dau-tab{border:1px solid transparent;border-radius:6px;padding:5px 10px;background:transparent;color:var(--text-secondary);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.wp-dau-tab-active{background:var(--bg-1);border-color:var(--border-base);color:var(--text-primary);font-weight:600}
+.wp-dau-tab:focus-visible{outline:2px solid var(--text-primary);outline-offset:2px}
+.wp-dau-tab:disabled{opacity:.5;cursor:wait}
+.wp-dau-podium{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.wp-dau-podium-card{padding:16px;border:1px solid var(--border-base);border-top:3px solid var(--dau-accent);border-radius:10px;background:var(--bg-2);min-width:0}
+.wp-dau-rank-1{--dau-accent:#d97706}.wp-dau-rank-2{--dau-accent:#64748b}.wp-dau-rank-3{--dau-accent:#b45309}
+.wp-dau-rank{font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--text-secondary)}
+.wp-dau-podium-card>.wp-dau-rank{color:var(--dau-accent)}
+.wp-dau-name{margin:8px 0 0;font-size:14px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
+.wp-dau-author,.wp-dau-users{margin:4px 0 0;color:var(--text-secondary);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.wp-dau-count{margin:18px 0 0;font-size:24px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums}
+.wp-dau-list{margin-top:12px}
+.wp-dau-row{display:grid;grid-template-columns:28px minmax(0,1fr) minmax(60px,.5fr) auto;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-base)}
+.wp-dau-row .wp-dau-name,.wp-dau-row .wp-dau-author{margin:0}
+.wp-dau-metrics{font-size:12px;font-variant-numeric:tabular-nums;color:var(--text-secondary)}
+.wp-dau-preinstalled{margin-top:16px;padding-top:12px;border-top:1px solid var(--border-base)}
+@media(max-width:767px){.wp-skills-leaderboard{padding:16px}.wp-dau-head{flex-direction:column;gap:12px}.wp-dau-podium{grid-template-columns:1fr}.wp-dau-tabs{max-width:100%;box-sizing:border-box;flex-wrap:wrap}.wp-dau-row{grid-template-columns:24px minmax(0,1fr) auto;gap:8px}.wp-dau-row .wp-dau-author{grid-column:2;grid-row:2}.wp-dau-metrics{grid-column:3;grid-row:1 / span 2}.wp-dau-count{margin-top:12px}}
 /* Cards fill 3 columns on a wide content area, 2 on a narrow one and 1 on a phone. */
 .wp-skills-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr));gap:12px}
 .wp-skills-list>.wp-market-empty{grid-column:1/-1;min-height:96px}

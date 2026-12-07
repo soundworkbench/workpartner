@@ -120,6 +120,54 @@
       });
     }
     function appendVersion(node, skill) { node.appendChild(element('p', 'wp-skill-meta', copy.semver + ': ' + versionLabel(skill))); }
+    var dauPeriod = 'last7d';
+    function leaderboard(dau) {
+      var windows = dau && dau.windows, english = context.locale === 'en-US';
+      function active(items) { return (items || []).filter(function (item) { return item.prizePersonDays > 0; }).sort(function (a, b) { return b.prizePersonDays - a.prizePersonDays || a.name.localeCompare(b.name); }); }
+      if (!windows || !['today', 'last7d', 'last30d'].some(function (key) {
+        var period = windows[key] || {}; return active((period.eligible || []).concat(period.preinstalled || [])).length > 0;
+      })) return;
+      var area = element('section', 'wp-skills-leaderboard'), head = element('div', 'wp-dau-head'), heading = element('div', 'wp-dau-heading');
+      var subtitle = element('p', 'wp-dau-sub'), tabs = element('div', 'wp-dau-tabs'), body = element('div', 'wp-dau-body'), tabButtons = [];
+      heading.append(element('h2', 'wp-dau-title', english ? 'Top Active Skills' : '热门技能日活榜'), subtitle);
+      tabs.setAttribute('aria-label', english ? 'Leaderboard period' : '日活榜时段');
+      head.append(heading, tabs); area.append(head, body); list.appendChild(area);
+      function metrics(item) { return item.prizePersonDays + (english ? ' person-days / ' : ' 人次 / ') + item.prizeUniqueUsers + (english ? ' people' : ' 人'); }
+      function draw() {
+        var period = windows[dauPeriod] || {}, ranked = active(period.eligible).slice(0, 10), preinstalled = active(period.preinstalled);
+        subtitle.textContent = (period.start && period.end ? period.start + ' ~ ' + period.end + ' · ' : '') + (english ? 'Excludes authors and scheduled tasks' : '剔除作者本人与定时任务');
+        tabButtons.forEach(function (tab) { var selected = tab.dataset.period === dauPeriod; tab.className = 'wp-dau-tab' + (selected ? ' wp-dau-tab-active' : ''); tab.setAttribute('aria-pressed', String(selected)); });
+        body.replaceChildren();
+        if (!ranked.length) body.appendChild(element('p', 'wp-dau-empty', english ? 'No colleague-created skill activity in this period.' : '该时段暂无同事共创技能调用记录'));
+        else {
+          var podium = element('div', 'wp-dau-podium');
+          ranked.slice(0, 3).forEach(function (item, index) {
+            var card = element('article', 'wp-dau-podium-card wp-dau-rank-' + (index + 1));
+            card.append(element('span', 'wp-dau-rank', '#' + (index + 1)), element('h3', 'wp-dau-name', item.displayName || item.name),
+              element('p', 'wp-dau-author', item.authorName), element('p', 'wp-dau-count', item.prizePersonDays + (english ? ' person-days' : ' 人次')),
+              element('p', 'wp-dau-users', item.prizeUniqueUsers + (english ? ' colleagues' : ' 位同事')));
+            podium.appendChild(card);
+          });
+          body.appendChild(podium);
+          if (ranked.length > 3) {
+            var rows = element('div', 'wp-dau-list');
+            ranked.slice(3).forEach(function (item, index) {
+              var row = element('div', 'wp-dau-row');
+              row.append(element('span', 'wp-dau-rank', '#' + (index + 4)), element('span', 'wp-dau-name', item.displayName || item.name),
+                element('span', 'wp-dau-author', item.authorName), element('span', 'wp-dau-metrics', metrics(item)));
+              rows.appendChild(row);
+            });
+            body.appendChild(rows);
+          }
+        }
+        if (preinstalled.length) body.appendChild(element('p', 'wp-dau-preinstalled',
+          (english ? 'Preinstalled skills (excluded from awards): ' : '预装技能单列（不占发奖名额）：') + preinstalled.map(function (item) { return (item.displayName || item.name) + ' ' + metrics(item); }).join(english ? '; ' : '；')));
+      }
+      [['last7d', english ? 'This week (7 days)' : '本周（近7天）'], ['today', english ? 'Today' : '今日'], ['last30d', english ? 'Last 30 days' : '近30天']].forEach(function (entry) {
+        var tab = button(tabs, entry[1], function () { dauPeriod = entry[0]; draw(); }, 'wp-dau-tab'); tab.dataset.period = entry[0]; tabButtons.push(tab);
+      });
+      draw();
+    }
     function submit(skill, market) {
       if (busy) return;
       var dialog = element('dialog', 'wp-skill-dialog'), form = element('form', 'wp-skill-form');
@@ -150,7 +198,10 @@
     function render(personal, market) {
       latestMarket = market;
       sharingEnabled = market.submissionsEnabled;
-      list.replaceChildren(); var official = section(copy.official), company = section(copy.company), mine = section(copy.mine);
+      list.replaceChildren(); leaderboard(market.dau);
+      var week = market.dau && market.dau.windows && market.dau.windows.last7d, weeklyUsage = new Map();
+      if (week) (week.eligible || []).concat(week.preinstalled || []).forEach(function (item) { weeklyUsage.set(item.name, item.prizePersonDays); });
+      var official = section(copy.official), company = section(copy.company), mine = section(copy.mine);
       // Preinstalled display names come from the Chinese translation table; English keeps the skill's own name and description.
       personal.filter(function (s) { return s.preinstalled; }).forEach(function (skill) {
         card(official, context.locale === 'en-US' ? { name: skill.name, description: skill.description, source: skill.source } : skill, copy.preinstalled);
@@ -159,7 +210,8 @@
         var authored = (market.mine || []).some(function (s) { return s.name === skill.name; }), superseded = skill.status === 'superseded' || (market.mine || []).some(function (s) { return s.name === skill.name && s.status === 'superseded'; });
         var personalConflict = personal.some(function (s) { return s.name === skill.name && !s.shared && !s.preinstalled; });
         var installed = personal.some(function (s) { return s.name === skill.name && s.shared; }), companyBadge = superseded ? statusLabel('superseded') : authored ? copy.myShare : installed ? copy.installedBadge : copy.company, node = card(company, skill, companyBadge);
-        node.appendChild(element('p', 'wp-skill-meta', copy.author + skill.author + ' · ' + skill.installs + copy.installs + ' · ' + copy.semver + ': ' + versionLabel(skill)));
+        var usage = weeklyUsage.get(skill.name), usageLabel = usage > 0 ? (context.locale === 'en-US' ? ' · ' + usage + ' active/7d' : ' · 近7天 ' + usage + ' 人次') : '';
+        node.appendChild(element('p', 'wp-skill-meta', copy.author + skill.author + ' · ' + skill.installs + copy.installs + ' · ' + copy.semver + ': ' + versionLabel(skill) + usageLabel));
         if (personalConflict) node.appendChild(element('p', 'wp-skills-error', copy.nameConflict));
         if (!authored && !installed && !personalConflict) {
           var installButton;
