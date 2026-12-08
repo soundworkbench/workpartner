@@ -255,6 +255,8 @@ function proxy(req, res, r, body, retried) {
   const titleCreate = r.backend === "aionui" && req.method === "POST" && /^\/api\/conversations(?:\?|$)/.test(req.url);
   const headers = r.headers(req, r.cookie);
   if (titleCreate) headers["accept-encoding"] = "identity";
+  // The buffered body is what is sent upstream, so its length is the only length the workspace may be told.
+  if (headers["content-length"] !== undefined) headers["content-length"] = String(body.length);
   const up = http.request({ ...r.up.address, path: req.url, method: req.method,
     headers }, async (ur) => {
     if (ur.statusCode === 401 && !retried) {
@@ -470,6 +472,14 @@ const server = http.createServer(async (req, res) => {
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
       const body = Buffer.concat(chunks);
+      // Node only ends a request after every declared byte was parsed, so a shorter buffer means chunks were
+      // lost inside this process. Refuse it instead of storing a silently truncated file.
+      const declared = req.headers["content-length"];
+      if (declared !== undefined && req.headers["transfer-encoding"] === undefined && Number(declared) !== body.length) {
+        console.error(`[upload] ${r.user?.slug || "unknown"}: ${req.method} ${req.url.split("?")[0]} declared ${declared} bytes, received ${body.length}; rejected`);
+        res.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", connection: "close" });
+        return res.end(JSON.stringify({ success: false, code: "INCOMPLETE_UPLOAD", msg: "The upload was not received completely. Please try again." }));
+      }
       const titleWrite = chatTitles.before(req, r, body);
       if (titleWrite) await titleWrite;
       proxy(req, res, r, body);

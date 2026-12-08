@@ -93,7 +93,7 @@ assert.equal(typeof context.personalRuntime.inspect, 'function');
   assert.equal(result.status, 0, result.stdout + result.stderr + (result.error?.message || ''));
 });
 
-async function fixture(t, { disabled = false, extension = false, userImages, feedback, myKey } = {}) {
+async function fixture(t, { disabled = false, extension = false, userImages, feedback, myKey, runtimeDelayMs = 0 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-services-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const org = fixtureOrganization(t);
@@ -154,8 +154,10 @@ export function createGatewayExtension({ docker, runtime, personalRuntime, SESSI
   let conversation = { id: 'new-chat', name: 'Initial', extra: { backend: 'codex' } };
   const upstream = http.createServer(async (req, res) => {
     if (req.url === '/login') { res.writeHead(200, { 'set-cookie': 'personal-session=fixture; HttpOnly' }); return res.end('{}'); }
-    upstreamHits.push({ path: req.url, headers: req.headers });
+    const hit = { path: req.url, headers: req.headers };
+    upstreamHits.push(hit);
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    hit.body = Buffer.concat(chunks);
     if (req.method === 'PATCH') conversation = { ...conversation, ...JSON.parse(Buffer.concat(chunks)) };
     res.setHeader('content-type', 'application/json'); res.setHeader('set-cookie', 'private-cookie=upstream');
     res.end(req.url.startsWith('/api/conversations') ? JSON.stringify({ data: conversation }) : 'workspace response');
@@ -165,6 +167,7 @@ export function createGatewayExtension({ docker, runtime, personalRuntime, SESSI
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined;
     calls.push({ method: req.method, path: req.url, body });
+    if (runtimeDelayMs) await new Promise(resolve => setTimeout(resolve, runtimeDelayMs));
     res.setHeader('content-type', 'application/json');
     if (req.url.endsWith('/exec')) { res.writeHead(201); return res.end('{"Id":"command"}'); }
     if (req.url === '/exec/command/json') return res.end('{"ExitCode":0}');
@@ -193,6 +196,12 @@ const request = http.request;
 http.request = (options, ...rest) => request.call(http, options.socketPath ? { ...options, socketPath: undefined, host: '127.0.0.1', port: ${docker.address().port} } : options, ...rest);
 const listen = http.Server.prototype.listen;
 http.Server.prototype.listen = function(...args) { const kind = typeof args.at(-1) === 'function' ? 'gateway' : 'internal'; this.once('listening', () => process.send({ kind, port: this.address().port })); return listen.apply(this, args); };
+// Simulate body bytes lost inside the gateway process: a request marked by the test loses its third body chunk.
+const emit = http.IncomingMessage.prototype.emit;
+http.IncomingMessage.prototype.emit = function(name, ...args) {
+  if (name === 'data' && this.headers?.['x-fixture-drop-chunk'] === '1' && (this.fixtureChunks = (this.fixtureChunks || 0) + 1) === 3) return true;
+  return emit.call(this, name, ...args);
+};
 globalThis.fetch = async (url, init) => {
   url = String(url);
   const result = value => ({ ok: true, json: async () => value });
@@ -230,8 +239,70 @@ globalThis.fetch = async (url, init) => {
     assert.equal(done.status, 302, output);
     return done.headers['set-cookie'][0].split(';')[0];
   }
-  return { request, login, calls, upstreamHits, dir, org, user, output: () => output };
+  return { request, login, calls, upstreamHits, dir, org, user, ports, output: () => output };
 }
+
+/** Send a body in small pieces with pauses, the way a browser upload arrives over a real network. */
+function streamUpload(f, url, bytes, headers, { piece = 4096, pauseMs = 1, timeoutMs = 15000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: f.ports.gateway, path: url, method: 'POST',
+      headers: { host: f.org.publicHost, 'content-type': 'application/octet-stream', 'content-length': bytes.length, ...headers } }, res => {
+      const chunks = []; res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`no response to ${url} within ${timeoutMs} ms`)));
+    req.on('error', reject);
+    (async () => {
+      for (let offset = 0; offset < bytes.length; offset += piece) {
+        if (!req.write(bytes.subarray(offset, offset + piece))) await once(req, 'drain');
+        if (pauseMs) await new Promise(r => setTimeout(r, pauseMs));
+      }
+      req.end();
+    })().catch(reject);
+  });
+}
+
+const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+
+async function assertUploads(f, cookie, label, files, options) {
+  const paths = files.map((_, i) => `/api/fs/upload?case=${label}-${i}`);
+  const results = await Promise.all(files.map((bytes, i) => streamUpload(f, paths[i], bytes, { cookie }, options)));
+  files.forEach((bytes, i) => {
+    assert.equal(results[i].status, 200, f.output());
+    const hit = f.upstreamHits.find(h => h.path === paths[i]);
+    assert.ok(hit, `${paths[i]} reached the workspace`);
+    assert.equal(Number(hit.headers['content-length']), bytes.length, `${paths[i]}: forwarded length header`);
+    assert.equal(hit.body.length, bytes.length, `${paths[i]}: received ${hit.body.length} of ${bytes.length} bytes`);
+    assert.equal(sha256(hit.body), sha256(bytes), `${paths[i]}: content differs`);
+  });
+}
+
+test('gateway forwards workspace uploads byte for byte, alone, concurrently and while resolution is slow', { timeout: 120000 }, async t => {
+  for (const runtimeDelayMs of [0, 150]) await t.test(`runtime delay ${runtimeDelayMs} ms`, async t => {
+    const f = await fixture(t, { runtimeDelayMs });
+    const cookie = await f.login();
+    await assertUploads(f, cookie, `${runtimeDelayMs}-single`, [crypto.randomBytes(2100510)]);
+    // Concurrent uploads, plus unrelated requests that keep the gateway awaiting other work meanwhile.
+    const busy = Promise.all(Array.from({ length: 6 }, () => f.request('/api/example', { headers: { cookie } })));
+    await assertUploads(f, cookie, `${runtimeDelayMs}-three`,
+      [crypto.randomBytes(3500000), crypto.randomBytes(2100510), crypto.randomBytes(1900000)]);
+    for (const response of await busy) assert.equal(response.status, 200);
+    await assertUploads(f, cookie, `${runtimeDelayMs}-burst`, [crypto.randomBytes(2100510), crypto.randomBytes(46000)], { piece: 65536, pauseMs: 0 });
+  });
+});
+
+test('gateway refuses a request body that lost bytes inside the gateway instead of forwarding it', { timeout: 60000 }, async t => {
+  const f = await fixture(t);
+  const cookie = await f.login();
+  const bytes = crypto.randomBytes(2100510);
+  const refused = await streamUpload(f, '/api/fs/upload?case=dropped', bytes, { cookie, 'x-fixture-drop-chunk': '1' });
+  assert.equal(refused.status, 400, f.output());
+  assert.equal(JSON.parse(refused.body).code, 'INCOMPLETE_UPLOAD');
+  assert.equal(f.upstreamHits.some(h => h.path === '/api/fs/upload?case=dropped'), false, 'a truncated body must not reach the workspace');
+  assert.match(f.output(), /declared 2100510 bytes, received \d+; rejected/);
+  // The same gateway still forwards complete uploads unchanged afterwards.
+  await assertUploads(f, cookie, 'after-drop', [bytes]);
+});
 
 test('Docker gateway warns once and ignores per-user Kubernetes images', async t => {
   for (const userImages of [{ user1: 'workspace:pilot' }, {}, undefined]) await t.test(JSON.stringify(userImages) ?? 'omitted', async t => {
