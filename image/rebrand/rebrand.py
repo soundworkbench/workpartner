@@ -70,6 +70,11 @@ UI_PATCHES = [
      'hint:window.wpSlashSkills.status(ne.catalogState)'),
     ('title:s("messages.slash.title",{defaultValue:"Commands"})', 'title:window.wpUI.copy("skills")'),
     ('title:T("messages.slash.title",{defaultValue:"Commands"})', 'title:window.wpUI.copy("skills")'),
+    # Home composer: attachments alone are a sendable message, matching the conversation send box.
+    ('he=g||!c.trim()||!_;return{handleSend:ee',
+     'he=g||!c.trim()&&l.length===0||!_;return{handleSend:ee'),
+    ('if(a.preventDefault(),!i.input.trim())return;te.sendMessageHandler()',
+     'if(a.preventDefault(),!i.input.trim()&&i.files.length===0)return;te.sendMessageHandler()'),
     # 聚焦统一交给覆盖层的路由策略；原生 autoFocus 不知道触屏、弹窗和用户操作。
     ('autoFocus:!M,disabled:d,spellCheck:!1',
      'autoFocus:!1,disabled:d,spellCheck:!1'),
