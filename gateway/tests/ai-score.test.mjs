@@ -56,6 +56,15 @@ test('missing day is synthesized and delta is rounded', () => {
   const { organization } = setup(); const api = createAiScore({ organization, sessionAuthenticate: () => user, now: () => Date.parse('2026-12-07T12:00:00Z') });
   const view = api.view(user); assert.equal(view.latest.total, 0); assert.equal(view.latest.synthesized, true); assert.equal(view.latest.backfilled, false); assert.equal(view.prev7Avg, 0); assert.equal(view.deltaFromAvg, 0);
 });
+test('missing latest workday is pending before push time and normal after it', () => {
+  const { organization } = setup({ timezone: 'Asia/Shanghai' });
+  const before = createAiScore({ organization, sessionAuthenticate: () => user, now: () => Date.parse('2026-12-09T00:43:00Z') }).view(user);
+  assert.equal(before.pending, true); assert.equal(before.deltaFromAvg, null); assert.equal(before.latest.total, null); assert.equal(before.latest.levelLabel, '计算中'); assert.equal(before.trend.at(-1).pending, true);
+  const after = createAiScore({ organization, sessionAuthenticate: () => user, now: () => Date.parse('2026-12-09T01:00:00Z') }).view(user);
+  assert.equal(after.pending, false); assert.equal(after.latest.total, 0); assert.equal(after.latest.levelLabel, '未使用');
+  const weekend = createAiScore({ organization, sessionAuthenticate: () => user, now: () => Date.parse('2026-12-12T00:43:00Z') }).view(user);
+  assert.equal(weekend.pending, false); assert.equal(weekend.latest.total, 0);
+});
 test('page escapes values and renders embed privacy view', () => {
   const html = renderAiScorePage({ latestDate: '2026-12-04', latest: { total: 90, level: '<x>', tips: ['<script>alert(1)</script>'], usage: { score: 45, activePrompts: 1 }, smoothness: { score: 27 }, history: { score: 18 } }, trend: [] }, { embed: true });
   assert.match(html, /AI 使用度/); assert.match(html, /svg/); assert.doesNotMatch(html, /容器/); assert.doesNotMatch(html, /<script>alert/); assert.doesNotMatch(html, /打开工作伙伴/);
@@ -68,6 +77,10 @@ test('page puts comparison below the ring and keeps refresh styling safe for pro
   assert.ok(html.indexOf('</svg>') < html.indexOf('class="comparison"'));
   assert.match(html, /\.badge\{[^}]*color:#2563eb\}/);
   assert.match(html, /class="section-title"><strong>近 10 个工作日<\/strong><span>虚线为前 7 日平均（82\.5）<\/span>/);
+});
+test('pending page uses neutral computing state and pending trend placeholder', () => {
+  const html = renderAiScorePage({ pending: true, latestDate: '2026-12-08', latest: { pending: true, total: null, levelLabel: '计算中', tips: [] }, trend: [{ date: '2026-12-08', pending: true, total: null }] });
+  assert.match(html, /计算中/); assert.match(html, /总分 --/); assert.match(html, /--\/50/); assert.match(html, /--\/30/); assert.match(html, /--\/20/); assert.match(html, /昨日评分统计中，通常会在 09:00 前出分/); assert.match(html, /待出/); assert.match(html, /bar latest pending/); assert.match(html, /昨日数据统计中，出分后展示明细/); assert.doesNotMatch(html, /<b>0<\/b>/);
 });
 test('Feishu card exposes three scores, integer delta and safe same-origin link', () => {
   const card = aiScoreCard({ latest: { total: 89, levelLabel: '良好', usage: { score: 45 }, smoothness: { score: 27 }, history: { score: 17 } }, prev7Avg: 73.6, deltaFromAvg: 15.4, latestDate: '2026-12-04' }, { publicOrigin: 'https://work.example/' });
