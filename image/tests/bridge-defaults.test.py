@@ -225,6 +225,34 @@ class BridgeDefaultsTest(unittest.TestCase):
         self.assertEqual([p.get('reset_on_idle_mins') for p in projects], [720, 720, 0])
         self.assertEqual([p['name'] for p in projects][1:], ['second', 'third'])
 
+    def test_agent_session_idle_timeout_upgrade_reaches_all_projects_and_keeps_personal_values(self):
+        template = self.template().replace(
+            b'name = "__PROJECT__"',
+            b'name = "__PROJECT__"\nagent_session_idle_timeout_mins = 30', 1)
+        second = self.old_config().split(b'[[projects]]', 1)[1].replace(b'__PROJECT__', b'second')
+        second = second.replace(b'name = "second"', b'name = "second"\nagent_session_idle_timeout_mins = 0')
+        third = self.old_config().split(b'[[projects]]', 1)[1].replace(b'__PROJECT__', b'third')
+        third = third.replace(b'name = "third"', b'name = "third"\nagent_session_idle_timeout_mins = 60')
+        source = self.old_config() + b'\n[[projects]]' + second + b'\n[[projects]]' + third
+        upgrades = [{'key': 'projects.agent_session_idle_timeout_mins'}]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'template.toml').write_bytes(template)
+            (root / 'organization.json').write_text(json.dumps({'bridge': {'upgradeKeys': upgrades}}))
+            target = root / 'config.toml'; target.write_bytes(source)
+            with patch.dict(os.environ, dict(ENV, WORKPARTNER_ORG_DIR=directory)), \
+                    patch.object(bridge, 'TEMPLATE', root / 'template.toml'):
+                self.assertTrue(bridge.refresh(target))
+                content = target.read_bytes()
+                metadata = target.stat()
+                self.assertFalse(bridge.refresh(target))
+                self.assertEqual(target.stat(), metadata)
+        projects = tomllib.loads(content.decode())['projects']
+        self.assertEqual([p.get('agent_session_idle_timeout_mins') for p in projects], [30, 0, 60])
+
+    def test_public_bridge_template_keeps_stream_idle_timeout_at_120(self):
+        self.assertEqual(tomllib.loads(self.template().decode())['idle_timeout_mins'], 120)
+
     def test_only_the_bridge_ends_turns_for_background_work(self):
         sync = module('wp-sync-instructions')
         end_turn = '然后结束本轮'

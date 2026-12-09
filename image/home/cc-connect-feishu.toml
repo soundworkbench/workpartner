@@ -2,7 +2,7 @@
 # 由切换脚本按本人原来的飞书机器人填 __PROJECT__、__ALLOW_FROM__、__APP_ID__、__APP_SECRET__，写到 /data/.cc-connect/config.toml（600）。
 data_dir = "/data/.cc-connect/data"
 language = "zh"
-idle_timeout_mins = 30
+idle_timeout_mins = 120
 max_turn_time_mins = 120
 
 [display]
