@@ -34,9 +34,15 @@ class SleepManagerTest(unittest.TestCase):
         self.assertEqual(config.web_sleep_seconds, 2)
         self.assertEqual(config.port, 25808)
 
+    def test_idle_cpu_ratio_override_and_range_validation(self):
+        for raw, expected in [('0.0', 0.0), ('0.125', 0.125), ('0.5', 0.5), ('-0.1', 0.02),
+                              ('0.5001', 0.02), ('invalid', 0.02)]:
+            with self.subTest(raw=raw), patch.dict(os.environ, {'WP_IDLE_REAP_CPU_RATIO': raw}, clear=False):
+                self.assertEqual(sleep.Config.from_env().idle_cpu_ratio, expected)
+
     def test_idle_reap_only_kills_quiet_owned_candidate(self):
         table = {
-            10: {"pid": 10, "ppid": 1, "comm": "cc-connect", "argv0": "cc-connect", "cpu": 1, "cmdline": "cc-connect"},
+            10: {"pid": 10, "ppid": 1, "comm": "aionui-web", "argv0": "aionui-web", "cpu": 1, "cmdline": "aionui-web"},
             11: {"pid": 11, "ppid": 10, "comm": "claude", "argv0": "claude", "cpu": 1, "cmdline": "claude"},
             12: {"pid": 12, "ppid": 10, "comm": "chromium", "argv0": "chromium", "cpu": 5, "cmdline": "chromium"},
             13: {"pid": 13, "ppid": 10, "comm": "cc-connect", "argv0": "cc-connect", "cpu": 1, "cmdline": "cc-connect"},
@@ -44,13 +50,106 @@ class SleepManagerTest(unittest.TestCase):
         manager = sleep.SleepManager(sleep.Config(1, 60, 1, 25808))
         manager.proc = Path(tempfile.mkdtemp())
         manager.cpu_seen[99] = (1, 0)
-        active = {**table, 12: {**table[12], "cpu": 6}}
+        active = {**table, 12: {**table[12], "cpu": 11}}
         with patch.object(sleep, "processes", side_effect=[table, active]), patch.object(sleep, "_owner_busy", return_value=False), patch.object(sleep, "terminate") as kill:
             manager.reap(now=0)
             manager.reap(now=2)
         kill.assert_called_once()
         self.assertEqual(kill.call_args.args[0], 11)
         self.assertNotIn(99, manager.cpu_seen)
+
+    def test_low_cpu_web_engine_is_reaped_after_continuous_idle(self):
+        manager = sleep.SleepManager(sleep.Config(60, 60, 1, 25808, 0.02))
+        table = {
+            1: {"pid": 1, "ppid": 0, "comm": "aionui-web", "argv0": "aionui-web", "cpu": 0, "cmdline": "aionui-web"},
+            2: {"pid": 2, "ppid": 1, "comm": "claude", "argv0": "claude", "cpu": 0, "cmdline": "claude"},
+        }
+        samples = []
+        for timestamp, cpu in ((0, 0), (20, 10), (40, 20), (61, 30)):
+            samples.append({1: table[1], 2: {**table[2], "cpu": cpu}})
+        with patch.object(sleep, "processes", side_effect=samples), patch.object(sleep, "_owner_busy", return_value=False), patch.object(sleep, "terminate", return_value=True) as kill:
+            for timestamp in (0, 20, 40, 61):
+                manager.reap(now=timestamp)
+        kill.assert_called_once_with(2, proc=manager.proc)
+
+    def test_active_web_engine_resets_idle_timer(self):
+        manager = sleep.SleepManager(sleep.Config(60, 60, 1, 25808, 0.02))
+        parent = {"pid": 1, "ppid": 0, "comm": "aioncore", "argv0": "aioncore", "cpu": 0, "cmdline": "aioncore"}
+        samples = [{1: parent, 2: {"pid": 2, "ppid": 1, "comm": "claude", "argv0": "claude", "cpu": cpu, "cmdline": "claude"}} for cpu in (0, 100, 200)]
+        with patch.object(sleep, "processes", side_effect=samples), patch.object(sleep, "_owner_busy", return_value=False), patch.object(sleep, "terminate") as kill:
+            manager.reap(now=0); manager.reap(now=20); manager.reap(now=61)
+        kill.assert_not_called()
+
+    def test_cc_connect_descendants_and_unrelated_pid1_descendants_are_skipped(self):
+        bridge = {"pid": 10, "ppid": 1, "comm": "cc-connect", "argv0": "cc-connect", "cpu": 0, "cmdline": "cc-connect"}
+        claude = {"pid": 11, "ppid": 10, "comm": "claude", "argv0": "claude", "cpu": 0, "cmdline": "claude"}
+        browser = {"pid": 12, "ppid": 10, "comm": "chromium", "argv0": "chromium", "cpu": 0, "cmdline": "chromium"}
+        bash = {"pid": 20, "ppid": 1, "comm": "bash", "argv0": "bash", "cpu": 0, "cmdline": "bash"}
+        child = {"pid": 21, "ppid": 20, "comm": "claude", "argv0": "claude", "cpu": 0, "cmdline": "claude"}
+        self.assertFalse(sleep.candidate(claude, {10: bridge, 11: claude}))
+        self.assertFalse(sleep.candidate(browser, {10: bridge, 12: browser}))
+        self.assertFalse(sleep.candidate(child, {1: {"pid": 1, "ppid": 0, "comm": "init", "argv0": "init", "cpu": 0, "cmdline": "init"}, 20: bash, 21: child}))
+
+    def test_orphan_browser_is_candidate(self):
+        browser = {"pid": 12, "ppid": 1, "comm": "chromium", "argv0": "chromium", "cpu": 0, "cmdline": "chromium"}
+        self.assertTrue(sleep.candidate(browser, {12: browser}))
+        self.assertFalse(sleep._owner_busy(browser, {12: browser}, 25808))
+
+    def test_orphan_playwright_services_are_not_candidates(self):
+        for argv0, cmdline in (
+            ("node", "node /data/work/playwright-crawl.js"),
+            ("npx", "npx @playwright/mcp --port 8931"),
+        ):
+            with self.subTest(cmdline=cmdline):
+                item = {"pid": 12, "ppid": 1, "comm": argv0, "argv0": argv0, "cpu": 0, "cmdline": cmdline}
+                self.assertFalse(sleep.candidate(item, {12: item}))
+
+    def test_pid_reuse_with_lower_cpu_resets_idle_timer(self):
+        manager = sleep.SleepManager(sleep.Config(60, 60, 1, 25808, 0.02))
+        parent = {"pid": 1, "ppid": 0, "comm": "aioncore", "argv0": "aioncore", "cpu": 0, "cmdline": "aioncore"}
+        samples = [
+            {1: parent, 2: {"pid": 2, "ppid": 1, "comm": "claude", "argv0": "claude", "cpu": 100, "starttime": 10, "cmdline": "claude"}},
+            {1: parent, 2: {"pid": 2, "ppid": 1, "comm": "claude", "argv0": "claude", "cpu": 100, "starttime": 10, "cmdline": "claude"}},
+            {1: parent, 2: {"pid": 2, "ppid": 1, "comm": "claude", "argv0": "claude", "cpu": 1, "starttime": 10, "cmdline": "claude"}},
+        ]
+        with patch.object(sleep, "processes", side_effect=samples), patch.object(sleep, "_owner_busy", return_value=False), patch.object(sleep, "terminate") as kill:
+            manager.reap(now=0); manager.reap(now=50); manager.reap(now=59)
+        kill.assert_not_called()
+        self.assertEqual(manager.cpu_seen[2], (1, 59, 59, 10))
+
+    def test_pid_reuse_with_changed_starttime_resets_idle_timer(self):
+        manager = sleep.SleepManager(sleep.Config(60, 60, 1, 25808, 0.02))
+        parent = {"pid": 1, "ppid": 0, "comm": "aioncore", "argv0": "aioncore", "cpu": 0, "cmdline": "aioncore"}
+        samples = [
+            {1: parent, 2: {"pid": 2, "ppid": 1, "comm": "claude", "argv0": "claude", "cpu": 0, "starttime": 10, "cmdline": "claude"}},
+            {1: parent, 2: {"pid": 2, "ppid": 1, "comm": "claude", "argv0": "claude", "cpu": 0, "starttime": 10, "cmdline": "claude"}},
+            {1: parent, 2: {"pid": 2, "ppid": 1, "comm": "claude", "argv0": "claude", "cpu": 0, "starttime": 20, "cmdline": "claude"}},
+        ]
+        with patch.object(sleep, "processes", side_effect=samples), patch.object(sleep, "_owner_busy", return_value=False), patch.object(sleep, "terminate") as kill:
+            manager.reap(now=0); manager.reap(now=50); manager.reap(now=59)
+        kill.assert_not_called()
+        self.assertEqual(manager.cpu_seen[2], (0, 59, 59, 20))
+
+    def test_terminate_uses_only_safe_process_groups(self):
+        gone = lambda _proc: {}
+        with patch.object(sleep.os, "getpgid", return_value=123), patch.object(sleep.os, "getpgrp", return_value=1), patch.object(sleep.os, "killpg") as killpg, patch.object(sleep.os, "kill") as kill:
+            self.assertTrue(sleep.terminate(123, processes_fn=gone, wait=0))
+        self.assertEqual(killpg.call_args_list, [unittest.mock.call(123, sleep.signal.SIGTERM),
+                                                  unittest.mock.call(123, sleep.signal.SIGKILL)])
+        kill.assert_not_called()
+        with patch.object(sleep.os, "getpgid", return_value=1), patch.object(sleep.os, "getpgrp", return_value=1), patch.object(sleep.os, "kill") as kill:
+            self.assertTrue(sleep.terminate(123, processes_fn=gone, wait=0))
+        self.assertEqual(kill.call_args_list, [unittest.mock.call(123, sleep.signal.SIGTERM),
+                                               unittest.mock.call(123, sleep.signal.SIGKILL)])
+        with patch.object(sleep.os, "getpgid", return_value=456), patch.object(sleep.os, "getpgrp", return_value=1), patch.object(sleep.os, "killpg") as killpg, patch.object(sleep.os, "kill") as kill:
+            self.assertTrue(sleep.terminate(123, processes_fn=gone, wait=0))
+        killpg.assert_not_called()
+        self.assertEqual(kill.call_args_list, [unittest.mock.call(123, sleep.signal.SIGTERM),
+                                               unittest.mock.call(123, sleep.signal.SIGKILL)])
+
+    def test_terminate_treats_process_gone_before_sigkill_as_success(self):
+        with patch.object(sleep.os, "getpgid", return_value=1), patch.object(sleep.os, "getpgrp", return_value=1), patch.object(sleep.os, "kill", side_effect=[None, ProcessLookupError]):
+            self.assertTrue(sleep.terminate(123, processes_fn=lambda _proc: {123: {"state": "R"}}, wait=0))
 
     def test_bridge_busy_checks_each_session_state_with_encoded_query(self):
         socket_path = "/data/.cc-connect/data/run/api.sock"

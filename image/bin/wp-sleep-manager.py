@@ -44,11 +44,12 @@ def _positive(name: str, default: float, minimum: float = 0.1, maximum: float = 
 
 class Config:
     def __init__(self, reap_seconds: float = 30 * 60, web_sleep_seconds: float = 120 * 60,
-                 check_interval: float = 30, port: int = 25808):
+                 check_interval: float = 30, port: int = 25808, idle_cpu_ratio: float = 0.02):
         self.reap_seconds = reap_seconds
         self.web_sleep_seconds = web_sleep_seconds
         self.check_interval = check_interval
         self.port = port
+        self.idle_cpu_ratio = idle_cpu_ratio
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -65,7 +66,22 @@ class Config:
             port = 25808
         if not 1024 <= port <= 65535:
             port = 25808
-        return cls(reap, web, interval, port)
+        raw_ratio = os.environ.get("WP_IDLE_REAP_CPU_RATIO")
+        try:
+            idle_cpu_ratio = float(raw_ratio) if raw_ratio not in (None, "") else 0.02
+        except (TypeError, ValueError):
+            idle_cpu_ratio = 0.02
+        if not 0.0 <= idle_cpu_ratio <= 0.5:
+            idle_cpu_ratio = 0.02
+        return cls(reap, web, interval, port, idle_cpu_ratio)
+
+
+def _clk_tck() -> float:
+    try:
+        value = float(os.sysconf("SC_CLK_TCK"))
+        return value if value > 0 else 100.0
+    except (AttributeError, OSError, TypeError, ValueError):
+        return 100.0
 
 
 def _stat(entry: Path) -> dict[str, Any] | None:
@@ -81,6 +97,7 @@ def _stat(entry: Path) -> dict[str, Any] | None:
             "pid": int(entry.name), "comm": comm, "ppid": int(fields[1]),
             "state": fields[0], "cpu": int(fields[11]) + int(fields[12]), "argv0": os.path.basename(first),
             "cmdline": " ".join(x.decode(errors="replace") for x in argv if x),
+            "starttime": int(fields[19]) if len(fields) > 19 else None,
         }
     except (OSError, ValueError, IndexError):
         return None
@@ -114,23 +131,48 @@ def _name(item: dict[str, Any]) -> str:
     return os.path.basename(item.get("argv0", "")) or item.get("comm", "")
 
 
-def candidate(item: dict[str, Any], table: dict[int, dict[str, Any]]) -> bool:
+def _is_cc_connect(item: dict[str, Any]) -> bool:
+    return _name(item).lower() == "cc-connect" or item.get("comm", "").lower() == "cc-connect"
+
+
+def _is_web_service(item: dict[str, Any]) -> bool:
+    names = ("aionui-web", "aioncore")
     name = _name(item).lower()
     comm = item.get("comm", "").lower()
     command = item.get("cmdline", "").lower()
+    return name in names or comm in names or any(service in command for service in names)
+
+
+def _is_browser(item: dict[str, Any]) -> bool:
+    name = _name(item).lower()
+    comm = item.get("comm", "").lower()
+    command = item.get("cmdline", "").lower()
+    return name in BROWSERS or comm in BROWSERS or any(
+        word in command for word in ("/chrome", "/chromium", "headless_shell", "playwright")
+    )
+
+
+def _is_orphan_browser_binary(item: dict[str, Any]) -> bool:
+    """Recognize only browser executable names for the PID 1 orphan fallback."""
+    binaries = {"chrome", "chromium", "headless_shell"}
+    return _name(item).lower() in binaries or item.get("comm", "").lower() in binaries
+
+
+def candidate(item: dict[str, Any], table: dict[int, dict[str, Any]]) -> bool:
+    name = _name(item).lower()
+    comm = item.get("comm", "").lower()
     if name in PROTECTED or comm in PROTECTED:
         return False
     is_engine = name in ENGINES or comm in ENGINES
-    is_browser = name in BROWSERS or comm in BROWSERS or any(word in command for word in ("/chrome", "/chromium", "headless_shell", "playwright"))
-    if not is_engine and not is_browser:
-        return False
     chain = ancestry(item["pid"], table)
-    # 引擎/浏览器必须属于桥或网页服务，或者是被托管的孤儿（父链到 init）。
-    owners = {"cc-connect", "aionui-web", "aioncore"}
-    if any(_name(parent) in owners or parent.get("comm") in owners or
-           any(owner in parent.get("cmdline", "") for owner in owners) for parent in chain[1:]):
-        return True
-    return len(chain) > 1 and chain[-1]["ppid"] == 0
+    # 飞书桥和它的多智能体子桥拥有会话级空闲回收，外部回收器不得介入。
+    if any(_is_cc_connect(parent) for parent in chain[1:]):
+        return False
+    # 网页服务拥有这些引擎和浏览器，交由网页活动状态保护。
+    if any(_is_web_service(parent) for parent in chain[1:]):
+        return is_engine or _is_browser(item)
+    # 只有明确的 PID 1 孤儿浏览器允许兜底回收。
+    return _is_orphan_browser_binary(item) and item.get("ppid") == 1
 
 
 def _http_json(url: str, timeout: float = 1.5, unix_socket: str | None = None) -> Any | None:
@@ -224,11 +266,11 @@ def aionui_busy(port: int) -> bool:
 
 def _owner_busy(item: dict[str, Any], table: dict[int, dict[str, Any]], port: int) -> bool:
     chain = ancestry(item["pid"], table)
-    if any(_name(p) == "cc-connect" or p.get("comm") == "cc-connect" for p in chain):
-        return bridge_busy()
-    if any("aionui-web" in p.get("cmdline", "") or p.get("comm") == "aionui-web" for p in chain):
+    if any(_is_web_service(p) for p in chain[1:]):
         return aionui_busy(port)
-    # 无法确定归属时宁可跳过。
+    if _is_orphan_browser_binary(item) and item.get("ppid") == 1:
+        return False
+    # 无法确定归属时宁可跳过，避免误杀。
     return True
 
 
@@ -236,8 +278,20 @@ def terminate(pid: int, processes_fn=None, proc: Path = Path("/proc"), wait: flo
     if processes_fn is None:
         processes_fn = processes
     try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+        pgid = os.getpgid(pid)
+        use_group = pgid == pid and pgid != os.getpgrp()
+    except (ProcessLookupError, PermissionError, OSError):
+        use_group = False
+
+    def send(sig: signal.Signals) -> None:
+        if use_group:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+    try:
+        send(signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
         return False
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
@@ -246,9 +300,11 @@ def terminate(pid: int, processes_fn=None, proc: Path = Path("/proc"), wait: flo
             return True
         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
     try:
-        os.kill(pid, signal.SIGKILL)
+        send(signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        return False
     return True
 
 
@@ -308,7 +364,7 @@ class SleepManager:
         self.config = config or Config.from_env()
         self.proc = proc
         self.table: dict[int, dict[str, Any]] = {}
-        self.cpu_seen: dict[int, tuple[int, float]] = {}
+        self.cpu_seen: dict[int, tuple[int, float, float, int | None]] = {}
         self.last_web_active = time.monotonic()
         self.web: subprocess.Popen | None = None
         self.preview: subprocess.Popen | None = None
@@ -439,11 +495,33 @@ class SleepManager:
             if not candidate(item, self.table):
                 continue
             previous = self.cpu_seen.get(item["pid"])
-            if previous is None or item["cpu"] != previous[0]:
-                self.cpu_seen[item["pid"]] = (item["cpu"], now)
+            if previous is None:
+                self.cpu_seen[item["pid"]] = (item["cpu"], now, now, item.get("starttime"))
                 continue
-            self.cpu_seen[item["pid"]] = (item["cpu"], previous[1])
-            if now - previous[1] < self.config.reap_seconds or _owner_busy(item, self.table, self.config.port):
+            # Accept the old two-field shape left by older in-memory callers.
+            if len(previous) == 2:
+                last_cpu, last_sample_time = previous
+                idle_since = last_sample_time
+                prev_start = None
+            elif len(previous) == 3:
+                last_cpu, last_sample_time, idle_since = previous
+                prev_start = None
+            else:
+                last_cpu, last_sample_time, idle_since, prev_start = previous
+            item_start = item.get("starttime")
+            if (item["cpu"] < last_cpu or
+                    (item_start is not None and prev_start is not None and item_start != prev_start)):
+                self.cpu_seen[item["pid"]] = (item["cpu"], now, now, item_start)
+                continue
+            dt = now - last_sample_time
+            delta_cpu = item["cpu"] - last_cpu
+            active = ((dt > 0 and (delta_cpu / _clk_tck()) / dt > self.config.idle_cpu_ratio) or
+                      (dt <= 0 and delta_cpu > 0))
+            if active:
+                self.cpu_seen[item["pid"]] = (item["cpu"], now, now, item_start)
+                continue
+            self.cpu_seen[item["pid"]] = (item["cpu"], now, idle_since, item_start)
+            if now - idle_since < self.config.reap_seconds or _owner_busy(item, self.table, self.config.port):
                 continue
             if terminate(item["pid"], proc=self.proc):
                 print(f"闲置回收：已结束 {item.get('comm', '进程')}，pid {item['pid']}", file=sys.stderr, flush=True)
