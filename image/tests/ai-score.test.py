@@ -431,6 +431,20 @@ class AIScoreTest(unittest.TestCase):
             self.assertFalse(score.is_workday(dt.date(2026, 12, 2)))
             self.assertTrue(score.is_workday(dt.date(2026, 12, 6)))
 
+    def test_daemon_windows_stagger_early_and_morning_and_skip_weekends(self):
+        host = "fixture-host"
+        early_offset = score.hostname_offset(host, 10)
+        morning_offset = score.hostname_offset(host, 5)
+        day = dt.date(2026, 12, 9)
+        early = dt.datetime.combine(day, dt.time(1, early_offset), tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        self.assertIn("early", score.daemon_windows(early, host))
+        before_early = early - dt.timedelta(minutes=1)
+        self.assertNotIn("early", score.daemon_windows(before_early, host))
+        morning = dt.datetime.combine(day, dt.time(8, 30 + morning_offset), tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        self.assertIn("morning", score.daemon_windows(morning, host))
+        weekend = dt.datetime(2026, 12, 12, 1, 5, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        self.assertEqual(score.daemon_windows(weekend, host), ())
+
     def test_dry_run_and_disabled_mode_do_not_write_state(self):
         score.save_json(score.HISTORY, {"old": {"value": 1}})
         score.save_json(score.PENDING, [{"date": "old"}])

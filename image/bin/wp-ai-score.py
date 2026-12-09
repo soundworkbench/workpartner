@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Workpartner AI daily score collector. Metadata only; message text is never read or stored."""
-import argparse, datetime as dt, hashlib, json, os, re, shutil, sqlite3, sys, time
+import argparse, datetime as dt, hashlib, json, os, re, shutil, socket, sqlite3, sys, time
 import urllib.request
 from pathlib import Path
 from statistics import median
@@ -367,29 +367,58 @@ def run(args):
     if args.dry_run: print(json.dumps(reports,ensure_ascii=False,indent=2))
     return 0
 
+def hostname_offset(hostname=None, modulo=10):
+    """Return a stable per-host minute offset without exposing the hostname."""
+    name = hostname or socket.gethostname()
+    digest = hashlib.sha256(str(name).encode("utf-8", "replace")).digest()
+    return int.from_bytes(digest[:4], "big") % modulo
+
+def daemon_windows(moment=None, hostname=None):
+    """Return daemon actions eligible at a local time, suitable for testing."""
+    current = moment or now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=tz())
+    current = current.astimezone(tz())
+    if not is_workday(current.date()):
+        return ()
+    minute = current.hour * 60 + current.minute
+    early_start = 60 + hostname_offset(hostname, 10)
+    morning_start = 8 * 60 + 30 + hostname_offset(hostname, 5)
+    windows = []
+    if early_start <= minute < 80:
+        windows.append("early")
+    if morning_start <= minute < 8 * 60 + 45:
+        windows.append("morning")
+    if 12 * 60 <= minute < 12 * 60 + 15:
+        windows.append("noon")
+    if 17 * 60 + 30 <= minute < 17 * 60 + 45:
+        windows.append("evening")
+    return tuple(windows)
+
 def daemon():
     if os.environ.get("WP_AI_SCORE_ENABLED") == "0": return 0
     last={}
     last_upload=None
     while True:
         try:
-            n=now(); date_key=n.strftime("%Y-%m-%d")
+            n=now()
+            if n.tzinfo is None: n=n.replace(tzinfo=tz())
+            n=n.astimezone(tz()); date_key=n.strftime("%Y-%m-%d")
             # Retain only a small amount of daily deduplication state.
             cutoff=n.date()-dt.timedelta(days=2)
             for key in list(last):
                 try:
                     if dt.date.fromisoformat(key[:10]) < cutoff: del last[key]
                 except (ValueError, TypeError): del last[key]
-            morning_key=date_key+"-morning"
-            if is_workday(n.date()) and n.hour==8 and 45<=n.minute<=55 and morning_key not in last:
-                run(argparse.Namespace(date=None,backfill_days=1,no_upload=False,dry_run=False,strict=False)); last[morning_key]=1
-            minute=n.hour*60+n.minute
-            if is_workday(n.date()) and 12*60 <= minute < 12*60+15:
-                key=date_key+"-noon"
-                if key not in last: snapshot(); last[key]=1
-            if is_workday(n.date()) and 17*60+30 <= minute < 17*60+45:
-                key=date_key+"-evening"
-                if key not in last: snapshot(); last[key]=1
+            windows = daemon_windows(n)
+            for window in ("early", "morning"):
+                key = date_key + "-" + window
+                if window in windows and key not in last:
+                    run(argparse.Namespace(date=None,backfill_days=1,no_upload=False,dry_run=False,strict=False)); last[key] = 1
+            for window in ("noon", "evening"):
+                key = date_key + "-" + window
+                if window in windows and key not in last:
+                    snapshot(); last[key] = 1
             mono=time.monotonic()
             if last_upload is None or mono-last_upload >= 600:
                 p=load_json(PENDING,[])

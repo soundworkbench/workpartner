@@ -103,10 +103,19 @@ export function createAiScore({ organization, organizationData = () => organizat
   }
   function view(user, { nullWhenEmpty = false } = {}) {
     const records = load(user).records.filter(r => validDate(r.date)).sort((a, b) => a.date.localeCompare(b.date));
-    const today = dateAt(now(), config().timezone), dates = previousWorkdays(today, 10, config()).reverse(), by = new Map(records.map(r => [r.date, r]));
-    const trend = dates.map(date => publicRow(by.get(date) || empty(date))), latestDate = dates.at(-1), latest = trend.at(-1) || empty(latestDate);
+    const c = config(), current = now(), today = dateAt(current, c.timezone), dates = previousWorkdays(today, 10, c).reverse(), by = new Map(records.map(r => [r.date, r]));
+    const latestDate = dates.at(-1), latestReported = Boolean(latestDate && by.has(latestDate));
+    const pushTime = String(c.pushTime || '09:00'), pushParts = /^(\d{1,2}):(\d{2})$/.exec(pushTime);
+    const pushHour = pushParts ? Number(pushParts[1]) : NaN, pushMinutePart = pushParts ? Number(pushParts[2]) : NaN;
+    const pushMinute = Number.isInteger(pushHour) && Number.isInteger(pushMinutePart) && pushHour >= 0 && pushHour < 24 && pushMinutePart >= 0 && pushMinutePart < 60
+      ? pushHour * 60 + pushMinutePart : 540;
+    const latestPending = Boolean(latestDate && !latestReported && workday(today, c) && clockAt(current, c.timezone) < pushMinute);
+    const pendingLatest = latestPending ? { ...empty(latestDate), pending: true, total: null, level: 'pending', levelLabel: '计算中', tips: ['昨日评分正在统计中，通常会在 09:00 前出分，请稍后点击刷新查看。'] } : null;
+    const trend = dates.map(date => publicRow(by.get(date) || empty(date)));
+    if (pendingLatest && trend.length) trend[trend.length - 1] = pendingLatest;
+    const latest = pendingLatest || trend.at(-1) || empty(latestDate);
     const prev = trend.slice(0, -1).slice(-7), prev7Avg = records.length && prev.length ? Number((prev.reduce((sum, row) => sum + Number(row.total || 0), 0) / prev.length).toFixed(1)) : (nullWhenEmpty ? null : 0);
-    return { latestDate, latest, trend, prev7Avg, deltaFromAvg: prev7Avg == null ? null : Math.round(Number(latest.total || 0) - prev7Avg) };
+    return { latestDate, latest, trend, prev7Avg, pending: latestPending, deltaFromAvg: latestPending ? null : (prev7Avg == null ? null : Math.round(Number(latest.total || 0) - prev7Avg)) };
   }
   async function report(req, res) {
     const user = tokenAuthenticate(req); if (!user) throw fail(401, '身份无效'); if (!enabled(user)) throw fail(403, '评分功能未启用');

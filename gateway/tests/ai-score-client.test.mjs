@@ -29,3 +29,7 @@ test('client handles delayed DOM, menu cleanup, manual popup races and iframe re
   assert.match(script, /Date\.now\(\)/);
   assert.match(script, /localStorage\.setItem\('wp-ai-score-seen'/);
 });
+test('client defers pending daily popup with a bounded review timer', () => {
+  const script = aiScoreClient({ autoPopupDaily: true });
+  assert.match(script, /data\.pending === true/); assert.match(script, /!date \|\| data\.pending === true/); assert.match(script, /120000/); assert.match(script, /pendingChecks < 3/); assert.match(script, /stopPendingReview/);
+});
