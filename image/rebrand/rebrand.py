@@ -311,6 +311,14 @@ UI_PATCHES = [
      'x.map((S,w)=>r.createElement(r.Fragment,{key:ke(S)||w},Z(w,S))),window.wpWaiting(r,ol,{conversationId:a?.conversation_id,messages:t,isProcessing:u,rowWidthClass:l}),r.createElement("div",{className:"h-20px"})'),
     ('`${l||t("conversation.thinking.label",{defaultValue:"Thinking..."})} · ${s(p)}`',
      'wpWaitingLabel?wpWaitingLabel(p):`${l||t("conversation.thinking.label",{defaultValue:"Thinking..."})}${p>0?" · "+s(p):""}`'),
+    # Pasted clipboard images get a per-mount counter name (image-1.png, ...) that restarts whenever the
+    # input box remounts, so a later paste can reuse an earlier upload name. Make the name unique per paste.
+    ('else if(E)_=`image-${E.next()}${x}`',
+     'else if(E)_=`image-${Date.now().toString(36)}${Math.random().toString(36).slice(2,6)}-${E.next()}${x}`'),
+    # A failed pasted-image upload was only logged, so the progress bar vanished and nothing was attached.
+    # Rethrow so the paste hook shows its existing "attach failed" message.
+    ('f)}else console.warn(`Unsupported image type:',
+     'f);throw f}else console.warn(`Unsupported image type:'),
     # Time windows use the native form and scheduler.
     ('function M(){return{mode:"interval",',
      'function M(){return{...(window.wpCronWindow?{wpw:window.wpCronWindow.defaults()}:{}),mode:"interval",'),
