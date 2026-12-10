@@ -193,8 +193,17 @@ class InputsTest(unittest.TestCase):
                 rendered = updated.decode()
                 self.assertIn(f'内存上限为 {expected[0]} MiB', rendered)
                 self.assertIn(f'后台任务最多使用 {expected[1]} MiB', rendered)
-                for text in ('同一轮里等它们全部完成', '不要用睡眠或轮询', '同时最多运行 3 个', '互相独立的工作用子代理并行处理'):
+                for text in (
+                    '同一轮里等它们全部完成',
+                    '不要用睡眠或轮询',
+                    '同时最多运行 3 个',
+                    '互相独立的工作用子代理并行处理',
+                    '查网页优先用自带的网页搜索',
+                    '容器内置的无头浏览器（Chromium/Playwright）',
+                    '每次只开一个实例、用完立即关闭',
+                ):
                     self.assertEqual(rendered.count(text), 1)
+                self.assertNotIn('不要自己写脚本抓网页', rendered)
                 self.assertNotIn('__MEMORY', rendered)
                 metadata = target.stat()
                 instructions.sync(source, root, 'Colleague', memory_bytes=memory)
