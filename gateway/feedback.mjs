@@ -255,7 +255,7 @@ export function createFeedback({ organization, organizationData, authenticate, s
             status: 'open', createdAt: at, updatedAt: at, seq: 0, files: [], comments: [], approval: { state: 'none' } };
           touch(item); state.items[item.id] = item; save(); return item;
         });
-        json(res, 201, { item: publicItem(item) }); return true;
+        json(res, 201, { item: { ...publicItem(item), url: `${origin}/?wp-feedback=${item.id}` } }); return true;
       }
       if (!match) { missing(res); return true; }
       const [, key, action, fileId] = match;

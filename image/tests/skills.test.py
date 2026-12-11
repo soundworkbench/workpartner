@@ -60,7 +60,7 @@ class SkillsTest(unittest.TestCase):
 
     def test_list_preinstalled_chinese_names_and_personal_frontmatter(self):
         rows = self.store.run('list')['skills']
-        self.assertEqual({row['displayName'] for row in rows}, {'办公文件', '演示文稿', '文字文档', '电子表格', '飞书', '分享技能'})
+        self.assertEqual({row['displayName'] for row in rows}, {'办公文件', '演示文稿', '文字文档', '电子表格', '飞书', '分享技能', '提交问题'})
         self.assertTrue(all(row['preinstalled'] for row in rows))
         # AionUi built-ins live elsewhere and do not appear in this personal store.
         (self.home / '.aionui/skills/builtin').mkdir(parents=True)
@@ -69,7 +69,7 @@ class SkillsTest(unittest.TestCase):
         row = self.store.run('list')['skills'][-1]
         self.assertEqual(row['name'], 'my-skill'); self.assertEqual(row['displayName'], 'my-skill')
         self.assertEqual(row['description'], 'Multiline description\n'); self.assertFalse(row['preinstalled'])
-        self.assertEqual(len(self.store.run('list')['skills']), 7)
+        self.assertEqual(len(self.store.run('list')['skills']), 8)
 
     def test_list_returns_only_a_named_https_source(self):
         head = '---\nname: {}\ndescription: Data\nmetadata:\n  source-name: "Example Data"\n  source-url: "{}"\n---\n'
@@ -123,7 +123,7 @@ class SkillsTest(unittest.TestCase):
         for code, entries in cases:
             with self.subTest(code=code, names=list(entries)[:2]):
                 self.rejected(code, 'install', self.archive(entries))
-                self.assertEqual(len(self.store.run('list')['skills']), 6)
+                self.assertEqual(len(self.store.run('list')['skills']), 7)
         self.assertFalse((self.root / 'escape').exists())
         self.assertFalse(list(self.store.skills.parent.glob('.wp-skill-*')))
 

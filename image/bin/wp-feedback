@@ -1,0 +1,268 @@
+#!/usr/bin/python3
+"""Submit a bug or feature request to the gateway feedback service."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
+
+
+MAX_TITLE = 120
+MAX_BODY = 8000
+MAX_BODY_BYTES = 64 * 1024
+MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_FILES = 6
+
+
+class CliError(Exception):
+    """An expected command-line or local input failure."""
+
+
+class GatewayError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """Never forward the bearer token to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise CliError(message)
+
+
+def _image_magic(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if (len(data) >= 16 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+            and data[12:16] in (b"VP8 ", b"VP8L", b"VP8X")):
+        return "webp"
+    return None
+
+
+def _read_files(paths):
+    if len(paths) > MAX_FILES:
+        raise CliError(f"附件最多 {MAX_FILES} 个")
+    files = []
+    for value in paths:
+        path = Path(value)
+        try:
+            if not path.is_file():
+                raise CliError(f"附件不存在或不是文件：{value}")
+            if path.stat().st_size > MAX_FILE_BYTES:
+                raise CliError(f"附件不能超过 5 MB：{path.name}")
+            with path.open("rb") as stream:
+                data = stream.read(MAX_FILE_BYTES + 1)
+        except OSError:
+            raise CliError(f"无法读取附件：{value}") from None
+        if len(data) > MAX_FILE_BYTES:
+            raise CliError(f"附件不能超过 5 MB：{path.name}")
+        if _image_magic(data) is None:
+            raise CliError(f"附件只支持 PNG、JPEG 或 WebP：{path.name}")
+        try:
+            encoded_name = quote(path.name, safe="")
+        except (UnicodeError, ValueError):
+            raise CliError(f"附件文件名无法编码：{path.name!r}") from None
+        files.append((path.name, encoded_name, data))
+    return files
+
+
+def _origin():
+    value = os.environ.get("PARTNER_GATEWAY_ORIGIN", "").strip()
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        if parsed.port is None:
+            pass
+    except ValueError:
+        raise CliError("PARTNER_GATEWAY_ORIGIN 必须是无用户信息的 http/https 地址") from None
+    if (parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        raise CliError("PARTNER_GATEWAY_ORIGIN 必须是无用户信息且不带路径的 http/https 地址")
+    return value.rstrip("/")
+
+
+def _read_token():
+    filename = os.environ.get("WP_MARKET_TOKEN_FILE", "/data/.zp-market-token")
+    try:
+        token = Path(filename).read_text(encoding="utf-8").strip()
+    except OSError:
+        raise CliError("身份令牌不可用，请稍后重试") from None
+    if not token:
+        raise CliError("身份令牌不可用，请稍后重试")
+    return token
+
+
+def _response_data(response):
+    try:
+        value = json.loads(response.read().decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise GatewayError("网关返回格式无效", response.status) from None
+    if not isinstance(value, dict):
+        raise GatewayError("网关返回格式无效", response.status)
+    return value
+
+
+def _redact(value, token):
+    return value.replace(token, "[redacted]") if token and token in value else value
+
+
+def _request(opener, url, token, body=None, content_type="application/json"):
+    headers = {"Authorization": "Bearer " + token, "Content-Type": content_type}
+    request = Request(url, data=body, headers=headers, method="POST")
+    try:
+        with opener.open(request, timeout=90) as response:
+            data = _response_data(response)
+            return data, response.status
+    except HTTPError as error:
+        try:
+            data = _response_data(error)
+            message = data.get("error") if isinstance(data.get("error"), str) else "网关拒绝了请求"
+            message = _redact(message, token)
+        except GatewayError:
+            message = "网关拒绝了请求"
+        if error.code == 401:
+            message = "登录态或身份令牌已失效，请重新登录后再试"
+        elif error.code == 404:
+            message = "反馈功能未开通，或当前账号不在允许名单中"
+        raise GatewayError(message, error.code) from None
+    except (URLError, TimeoutError, OSError):
+        raise GatewayError("无法连接反馈网关") from None
+
+
+def _parser():
+    parser = JsonArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", choices=["submit"], default="submit")
+    parser.add_argument("--type", required=True, choices=["bug", "feature"])
+    parser.add_argument("--title", required=True)
+    body = parser.add_mutually_exclusive_group()
+    body.add_argument("--body")
+    body.add_argument("--body-file")
+    parser.add_argument("--file", dest="files", action="append", default=[])
+    return parser
+
+
+def _body(args):
+    source = None
+    if args.body_file is not None:
+        try:
+            with Path(args.body_file).open("rb") as stream:
+                raw = stream.read(MAX_BODY_BYTES + 1)
+            source = "正文文件"
+        except OSError:
+            raise CliError("无法读取正文文件") from None
+    elif args.body is not None:
+        try:
+            raw = args.body.encode("utf-8")
+        except UnicodeError:
+            raise CliError("正文编码无效") from None
+        source = "正文"
+    elif not sys.stdin.isatty():
+        try:
+            stream = getattr(sys.stdin, "buffer", sys.stdin)
+            raw = stream.read(MAX_BODY_BYTES + 1)
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+            source = "标准输入"
+        except OSError:
+            raise CliError("无法读取标准输入") from None
+    else:
+        raise CliError("请提供 --body、--body-file 或标准输入正文")
+    if len(raw) > MAX_BODY_BYTES:
+        raise CliError(f"{source}不能超过 {MAX_BODY_BYTES} 字节")
+    try:
+        value = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise CliError(f"{source}必须是有效的 UTF-8 文本") from None
+    if not value:
+        raise CliError("正文不能为空")
+    if len(value) > MAX_BODY:
+        raise CliError(f"正文不能超过 {MAX_BODY} 字")
+    return value
+
+
+def submit(args):
+    title = args.title.strip()
+    if not title or len(title) > MAX_TITLE:
+        raise CliError(f"标题不能为空且不能超过 {MAX_TITLE} 字")
+    content = _body(args)
+    files = _read_files(args.files)
+    origin = _origin()
+    token = _read_token()
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    payload = json.dumps({"type": args.type, "title": title, "body": content}, ensure_ascii=False).encode("utf-8")
+    result, status = _request(opener, origin + "/_wp/api/feedback", token, payload)
+    item = result.get("item")
+    if not isinstance(item, dict) or not item.get("id"):
+        raise GatewayError("网关返回的反馈编号无效", status)
+    item_id = str(item["id"])
+    details = []
+    path = "/?wp-feedback=" + item_id
+    returned_url = item.get("url")
+    public_url = None
+    if isinstance(returned_url, str):
+        try:
+            parsed = urlsplit(returned_url)
+            if (not any(character.isspace() for character in returned_url)
+                    and parsed.scheme in ("http", "https") and parsed.netloc and parsed.hostname
+                    and parsed.username is None and parsed.password is None):
+                public_url = returned_url
+        except ValueError:
+            public_url = None
+    for filename, encoded_name, data in files:
+        try:
+            encoded_id = quote(item_id, safe="")
+        except (UnicodeError, ValueError):
+            raise GatewayError("网关返回的反馈编号无效", status) from None
+        route = "/_wp/api/feedback/items/" + encoded_id + "/files?filename=" + encoded_name
+        try:
+            _, upload_status = _request(opener, origin + route, token, data, "application/octet-stream")
+            detail = {"filename": filename, "ok": True, "status": upload_status}
+            details.append(detail)
+        except Exception as error:
+            message = _redact(str(error), token) or "附件上传失败"
+            detail = {"filename": filename, "ok": False, "error": message}
+            error_status = getattr(error, "status", None)
+            if error_status is not None:
+                detail["status"] = error_status
+            details.append(detail)
+    result = {"ok": True, "id": item_id, "no": item.get("no"), "type": args.type,
+              "title": title, "path": path, "files": details}
+    if public_url is not None:
+        result["url"] = public_url
+    return result
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0].startswith("-"):
+        argv.insert(0, "submit")
+    try:
+        args = _parser().parse_args(argv)
+        return submit(args)
+    except (CliError, GatewayError) as error:
+        result = {"ok": False, "error": str(error)}
+        status = getattr(error, "status", None)
+        if status is not None:
+            result["status"] = status
+        return result
+
+
+if __name__ == "__main__":
+    try:
+        output = main()
+    except Exception:
+        output = {"ok": False, "error": "提交结果未确认，请检查连接后再试。"}
+    print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
+    sys.exit(0 if output.get("ok") else 1)
