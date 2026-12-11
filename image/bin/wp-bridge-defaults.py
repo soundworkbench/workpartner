@@ -25,6 +25,49 @@ TEMPLATE = Path('/opt/workpartner/home/cc-connect-feishu.toml')
 # base URL, so the agent keeps the container's model endpoint and key.
 PROVIDER = 'workpartner'
 HEADER = re.compile(r'(?m)^[ \t]*\[')
+EFFORTS = {'low', 'medium', 'high'}
+EFFORT_ALIASES = {'xhigh': 'high', 'max': 'high'}
+EFFORT_MARKER = '.wp-organization-effort.json'
+
+
+def canonical_effort(value):
+    value = EFFORT_ALIASES.get(value, value)
+    return value if value in EFFORTS else None
+
+
+def validate_effort(value):
+    """Validate an organization default; legacy aliases are marker-only data."""
+    if value not in EFFORTS:
+        raise ValueError('Invalid organization reasoning effort')
+    return value
+
+
+def read_effort_marker(target):
+    try:
+        value = json.loads(target.with_name(EFFORT_MARKER).read_text())
+        if not isinstance(value, dict):
+            return {}
+        return value
+    except (OSError, ValueError):
+        return {}
+
+
+def write_effort_marker(target, effort, user_effort=None):
+    marker = target.with_name(EFFORT_MARKER)
+    value = {'effort': effort}
+    if canonical_effort(user_effort):
+        value['user_effort'] = canonical_effort(user_effort)
+    encoded = (json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+    metadata = marker.stat() if marker.exists() else None
+    with tempfile.NamedTemporaryFile(dir=marker.parent, prefix='.bridge-effort-', delete=False) as pending:
+        name = Path(pending.name)
+        try:
+            pending.write(encoded)
+            pending.flush()
+            os.fchmod(pending.fileno(), stat.S_IMODE(metadata.st_mode) if metadata else 0o600)
+            os.replace(name, marker)
+        finally:
+            name.unlink(missing_ok=True)
 
 
 def replace_key(source, path, key, value):
@@ -181,6 +224,7 @@ def template_upgrades(config, template, upgrades):
 def migrate(target, model, effort, *, apply=True, template=None, upgrades=(), catalog=None, keep_listed=False, orca_bot_id=None):
     """Atomically update all projects, or leave the original untouched on failure."""
     target = Path(target).resolve()
+    validate_effort(effort)
     if not target.exists():
         return False
     if not model or not effort or model.startswith('__') or effort.startswith('__'):
@@ -191,10 +235,22 @@ def migrate(target, model, effort, *, apply=True, template=None, upgrades=(), ca
     if not isinstance(projects, list) or not projects:
         raise ValueError('Missing bridge projects')
     original_models = [project.get('agent', {}).get('options', {}).get('model') for project in projects]
+    marker = read_effort_marker(target)
+    previous_effort = canonical_effort(marker.get('effort'))
+    user_effort = canonical_effort(marker.get('user_effort'))
     for index in range(len(projects)):
-        for table, key, value in [('', 'type', 'orca' if orca_bot_id else 'claudecode'), ('options', 'mode', 'bypassPermissions'),
-                                  ('options', 'model', model), ('options', 'reasoning_effort', effort),
-                                  ('options', 'append_system_prompt', BACKGROUND_PROMPT)]:
+        options = projects[index].get('agent', {}).get('options', {})
+        current_effort = canonical_effort(options.get('reasoning_effort'))
+        follow_effort = (previous_effort is None or current_effort is None or current_effort == previous_effort)
+        # wp-bridge-model.py records a deliberate user choice separately. It wins
+        # over later organization default changes until the user changes it again.
+        if user_effort and current_effort == user_effort:
+            follow_effort = False
+        entries = [('', 'type', 'orca' if orca_bot_id else 'claudecode'), ('options', 'mode', 'bypassPermissions'),
+                   ('options', 'model', model), ('options', 'append_system_prompt', BACKGROUND_PROMPT)]
+        if follow_effort:
+            entries.insert(3, ('options', 'reasoning_effort', effort))
+        for table, key, value in entries:
             path = ('projects', index, 'agent') + (('options',) if table else ())
             source = replace_key(source, path, key, value)
     if orca_bot_id:
@@ -206,21 +262,29 @@ def migrate(target, model, effort, *, apply=True, template=None, upgrades=(), ca
         for index, original_model in enumerate(original_models):
             source = set_provider(source, index, catalog, original_model, keep_listed)
     updated = source.encode('utf-8')
-    if updated == original:
+    config_changed = updated != original
+    if not config_changed:
+        # A marker is bookkeeping only.  Callers use this return value to decide
+        # whether a bridge restart is needed, so marker-only maintenance is not
+        # reported as a migration.
+        if apply and previous_effort != canonical_effort(effort):
+            write_effort_marker(target, effort, user_effort)
         return False
     if apply:
-        metadata = target.stat()
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.bridge-', delete=False) as pending:
-            name = Path(pending.name)
-            try:
-                pending.write(updated)
-                pending.flush()
-                if (metadata.st_uid, metadata.st_gid) != (os.geteuid(), os.getegid()):
-                    os.fchown(pending.fileno(), metadata.st_uid, metadata.st_gid)
-                os.fchmod(pending.fileno(), stat.S_IMODE(metadata.st_mode))
-                os.replace(name, target)
-            finally:
-                name.unlink(missing_ok=True)
+        if updated != original:
+            metadata = target.stat()
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.bridge-', delete=False) as pending:
+                name = Path(pending.name)
+                try:
+                    pending.write(updated)
+                    pending.flush()
+                    if (metadata.st_uid, metadata.st_gid) != (os.geteuid(), os.getegid()):
+                        os.fchown(pending.fileno(), metadata.st_uid, metadata.st_gid)
+                    os.fchmod(pending.fileno(), stat.S_IMODE(metadata.st_mode))
+                    os.replace(name, target)
+                finally:
+                    name.unlink(missing_ok=True)
+        write_effort_marker(target, effort, user_effort)
     return True
 
 
@@ -333,6 +397,8 @@ def refresh(target, model=None, effort=None, *, apply=True):
             return False
         model = model or os.environ.get('PARTNER_BRIDGE_MODEL')
         effort = effort or os.environ.get('PARTNER_DEFAULT_EFFORT')
+        if effort is not None:
+            validate_effort(effort)
         selected = organization()
         runtime = json.loads(os.environ.get('WORKPARTNER_MODEL_CONFIG') or '{}')
         if not model or not effort:
@@ -346,6 +412,7 @@ def refresh(target, model=None, effort=None, *, apply=True):
                 defaults = selected['model']['defaults']
             model = model or os.environ.get('ANTHROPIC_MODEL') or defaults['claude']
             effort = effort or defaults['effort']
+        validate_effort(effort)
         # Keys without the organization's Claude models list and use only the fallback model.
         access = runpy.run_path(str(Path(__file__).with_name('wp-model-access.py')))
         fallback = access['active'](runtime) if runtime else None

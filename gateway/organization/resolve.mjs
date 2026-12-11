@@ -50,10 +50,11 @@ export function feishuCatalog(entries, slug) {
   const text = value => typeof value === 'string' && value.trim() && !/[\r\n]/.test(value);
   if (!Array.isArray(entries) || !entries.length || entries.some(entry => !entry || Object.getPrototypeOf(entry) !== Object.prototype
     || !text(entry.name) || !text(entry.key)
+    || (entry.fast !== undefined && typeof entry.fast !== 'boolean')
     || (entry.only !== undefined && (!Array.isArray(entry.only) || !entry.only.length || entry.only.some(value => !text(value)))))) {
     throw new Error('model.catalog.feishu must be a nonempty array of entries with name, key and an optional nonempty only array of user slugs');
   }
-  return entries.filter(entry => !entry.only || entry.only.includes(slug)).map(({ name, key }) => ({ name, key }));
+  return entries.filter(entry => !entry.only || entry.only.includes(slug)).map(({ name, key, fast }) => ({ name, key, ...(fast === true ? { fast: true } : {}) }));
 }
 
 /** Validate configured external OAuth MCP servers. */
@@ -291,8 +292,9 @@ export function nextModelConfig(data, environment = {}, slug) {
       const key = entry.default ? defaults[entry.default] : entry.key;
       const id = entry.id || key;
       if (typeof key !== 'string' || !key || typeof id !== 'string' || !id
+        || (entry.fast !== undefined && typeof entry.fast !== 'boolean')
         || (entry.also && (!Array.isArray(entry.also) || entry.also.some(value => typeof value !== 'string')))) throw new Error('Invalid model catalog entry');
-      return { id, key, name: entry.name || key.split('/').at(-1), also: entry.also || [] };
+      return { id, key, name: entry.name || key.split('/').at(-1), also: entry.also || [], ...(entry.fast === true ? { fast: true } : {}) };
     });
   }
   // An injected list is already this user's; otherwise keep entries open to everyone or listing this user.

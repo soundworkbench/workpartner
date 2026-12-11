@@ -10,6 +10,12 @@ import json, os, sys, time, tomllib, urllib.request
 BASE = sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:25808'
 ORDER = ('codex', 'claude')  # 显示顺序；第一个是默认
 FIRST_RUN = '/data/.wp-seed-v2'
+EFFORTS = {'low', 'medium', 'high'}
+
+
+def canonical_effort(value):
+    value = 'high' if value in ('xhigh', 'max') else value
+    return value if value in EFFORTS else None
 
 
 def call(method, path, body=None, base=BASE, headers=None):
@@ -64,14 +70,18 @@ def engine_efforts():
     """引擎自己的默认推理强度（对话没写推理强度时实际用的值），网页输入框下面的按钮按它显示。"""
     out = {}
     try:
-        out['claude'] = json.load(open('/data/.claude/settings.json')).get('effortLevel')
+        value = canonical_effort(json.load(open('/data/.claude/settings.json')).get('effortLevel'))
+        if value:
+            out['claude'] = value
     except Exception:
         pass
     try:
         for line in open(os.path.join(os.environ.get('CODEX_HOME', '/data/.codex'), 'config.toml')):
             k, _, v = line.partition('=')
             if k.strip() == 'model_reasoning_effort':
-                out['codex'] = v.strip().strip('"')
+                value = canonical_effort(v.strip().strip('"'))
+                if value:
+                    out['codex'] = value
                 break
     except OSError:
         pass

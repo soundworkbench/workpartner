@@ -280,7 +280,8 @@
     if (!value) try { value = localStorage.getItem('i18nextLng'); } catch (e) { /* Native startup will provide the language. */ }
     return value && /^en/i.test(value) ? 'en-US' : 'zh-CN';
   }
-  function t(key) { return COPY[locale()][key]; }
+  var COPY_FALLBACK = { model: '模型', effort: '推理强度', low: '快速', medium: '标准', high: '深度', xhigh: '深度', max: '深度' };
+  function t(key) { return (COPY[locale()] && COPY[locale()][key]) || COPY_FALLBACK[key] || key; }
   // ---------- 显示格式：只处理界面摘要，不改接口、消息正文或持久化数据 ----------
   function uploadEntries(entries) {
     if (!entries.some(function (entry) { return /^attach(?:-|$)/.test(entry.key); })) return entries;
@@ -368,8 +369,9 @@
       SAME_MODEL[backend]['default'] = SAME_MODEL[backend][model] || model;
     });
   }
-  var EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-  var keyModels = null, enabledOrder = null, agentMap = null, engineEffort = {}, engineModels = {};
+  var EFFORTS = ['low', 'medium', 'high'];
+  function canonicalEffort(value) { return value === 'xhigh' || value === 'max' ? 'high' : (EFFORTS.indexOf(value) >= 0 ? value : null); }
+  var keyModels = null, enabledOrder = null, agentMap = null, engineEffort = {}, engineModels = {}, effortFromApi = null;
   var modelSettingsReady = rawFetch.call(window, '/api/settings/client').then(function (r) { return r.json(); })
     .then(function (j) {
       var d = j.data || j;
@@ -379,13 +381,23 @@
         enabledOrder = d['assistants.enabledOrder'];
         if (enabledOrder.length) agentInfo();
       }
-      if (d['wp.effort'] && typeof d['wp.effort'] === 'object') engineEffort = d['wp.effort'];
+      if (!effortFromApi && d['wp.effort'] && typeof d['wp.effort'] === 'object') {
+        engineEffort = d['wp.effort'];
+        Object.keys(engineEffort).forEach(function (backend) { engineEffort[backend] = canonicalEffort(engineEffort[backend]) || 'medium'; });
+      }
       engineModels = d['wp.engineModels'] || {};
       ['codex', 'claude'].forEach(function (backend) {
         if (engineModels[backend]) SAME_MODEL[backend]['default'] = sameModel(backend, engineModels[backend]);
       });
       schedule();
     }).catch(function () {});
+  rawFetch.call(window, '/_wp/api/effort', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
+    var value = canonicalEffort(j && j.effort); if (!value) return;
+    effortFromApi = value;
+    engineEffort.codex = value; engineEffort.claude = value;
+    try { ['codex', 'claude'].forEach(function (backend) { var p = homeChosen(backend); p.effort = value; localStorage.setItem('wp_pick2_' + backend, JSON.stringify(p)); }); } catch (e) {}
+    schedule();
+  }).catch(function () {});
   function keyAllowsBackend(backend) {
     if (!Array.isArray(keyModels)) return true;
     var catalog = MODELS[backend] || [];
@@ -413,7 +425,7 @@
     (MODELS[backend] || []).forEach(function (m) {
       var value = values ? [m.id].concat(m.also || []).filter(function (v) { return values.indexOf(v) >= 0; })[0] : m.id;
       var usable = value && (!keyModels || keyModels.indexOf(m.key) >= 0);
-      var item = { id: m.id, value: value || m.id, name: m.name };
+      var item = { id: m.id, value: value || m.id, name: m.name, fast: m.fast === true };
       if (value || m.id === cur) available.push(item);
       if (usable) matched = true;
       if (usable || m.id === cur) list.push(item);
@@ -423,18 +435,15 @@
     if (cur && !list.some(function (m) { return m.id === cur; })) list.unshift({ id: cur, value: current, name: current });
     return list;
   }
-  // 首页的推理强度：对话页学到的档位按助手记在本浏览器（wp_efforts_<助手>）；还没学到时 ChatGPT 不列“最高”（Codex 只到 xhigh）。
-  function learnedEfforts(backend) {
-    try { var v = JSON.parse(localStorage.getItem('wp_efforts_' + backend) || 'null'); if (Array.isArray(v) && v.length) return v; } catch (e) {}
-    return backend === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : null;
-  }
+  // 首页的推理强度统一为快速、标准、深度三档。
+  function learnedEfforts(backend) { return EFFORTS; }
   function learnEfforts(backend, vals) { if (vals && vals.length) try { localStorage.setItem('wp_efforts_' + backend, JSON.stringify(vals)); } catch (e) {} }
-  function effortsFor(values) { return EFFORTS.filter(function (e) { return !values || values.indexOf(e) >= 0; }).map(function (e) { return [e, t(e)]; }); }
+  function effortsFor(values) { var allowed = values && values.length ? values.map(canonicalEffort).filter(Boolean) : EFFORTS; return EFFORTS.filter(function (e) { return allowed.indexOf(e) >= 0; }).map(function (e) { return [e, t(e)]; }); }
   function modelName(backend, id) {
     var m = (MODELS[backend] || []).filter(function (x) { return x.id === sameModel(backend, id); })[0];
     return m ? m.name : (id || '');
   }
-  function effortName(v) { return EFFORTS.indexOf(v) >= 0 ? t(v) : (v || ''); }
+  function effortName(v) { return t(canonicalEffort(v) || 'medium'); }
   // 首页的选择：{model, effort}。本人选过的项记在 wp_pick2_<助手>，没选过的用默认值。
   function homeChosen(backend) {
     try { return JSON.parse(localStorage.getItem('wp_pick2_' + backend) || '{}') || {}; } catch (e) { return {}; }
@@ -444,7 +453,7 @@
     p.model = sameModel(backend, p.model || engineModels[backend]);
     var ms = modelsFor(backend, null, p.model);
     if (!ms.some(function (m) { return m.id === p.model; })) p.model = ms.length ? ms[0].id : '';
-    p.effort = p.effort || engineEffort[backend] || 'medium';
+    p.effort = canonicalEffort(p.effort) || canonicalEffort(engineEffort[backend]) || 'medium';
     if (!effortsFor(learnedEfforts(backend)).some(function (e) { return e[0] === p.effort; })) p.effort = 'medium';
     return p;
   }
@@ -482,7 +491,7 @@
     if (c.modified_at) x.modified = c.modified_at;
     var b = (c.extra && c.extra.backend) || (c.assistant && c.assistant.backend);
     if (b) x.backend = b;
-    if (c.extra && c.extra.thought_level) x.effort = c.extra.thought_level;   // 新建时写进去的推理强度
+    if (c.extra && c.extra.thought_level) x.effort = canonicalEffort(c.extra.thought_level);   // 新建时写进去的推理强度
     if (c.extra && c.extra.current_model_id) x.model = c.extra.current_model_id;
   }
   function renamedResponse(r) {
@@ -1431,14 +1440,14 @@
         if (!c.backend) return null;
         // 引擎还在启动（对话久没打开、容器刚换过）、还没给出选项：先按新建对话时的值显示，选项到了再可选
         var cm = c.model || 'default';
-        return { conv: id, backend: c.backend, model: cm, effort: c.effort || engineEffort[c.backend] || 'medium', models: modelsFor(c.backend, null, cm), efforts: effortsFor(null), pending: true };
+        return { conv: id, backend: c.backend, model: cm, effort: canonicalEffort(c.effort) || canonicalEffort(engineEffort[c.backend]) || 'medium', models: modelsFor(c.backend, null, cm), efforts: effortsFor(null), pending: true };
       }
       var mo = option(c.options, 'model'), eo = option(c.options, 'reasoning_effort') || option(c.options, 'thought_level');
       // 对话里没改过的项，配置接口给的值为空：用新建时写进对话的值；再没有就是引擎自己的默认值
       // （Claude 设置文件、Codex config.toml，容器启动时读进 wp.effort）
       var model = currentValue(mo) || c.model || 'default';
       learnEfforts(c.backend, values(eo));
-      return { conv: id, backend: c.backend, model: model, effort: currentValue(eo) || c.effort || engineEffort[c.backend] || 'medium', modelOpt: mo, effortOpt: eo,
+      return { conv: id, backend: c.backend, model: model, effort: canonicalEffort(currentValue(eo)) || canonicalEffort(c.effort) || canonicalEffort(engineEffort[c.backend]) || 'medium', modelOpt: mo, effortOpt: eo,
         models: modelsFor(c.backend, values(mo), model), efforts: effortsFor(values(eo)) };
     }
     var sel = document.querySelector('[data-assistant-selected="true"]');
@@ -1540,8 +1549,9 @@
   function choose(st, kind, value, btn) {
     closeMenu();
     if (!st.conv) {
-      var p = homeChosen(st.backend); p[kind] = value;
+      var p = homeChosen(st.backend); p[kind] = kind === 'effort' ? (canonicalEffort(value) || 'medium') : value;
       try { localStorage.setItem('wp_pick2_' + st.backend, JSON.stringify(p)); } catch (e) {}
+      if (kind === 'effort') rawFetch.call(window, '/_wp/api/effort', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ effort: p.effort }) }).catch(function () {});
       schedule(); return;
     }
     var opt = kind === 'model' ? st.modelOpt : st.effortOpt;
@@ -1549,7 +1559,7 @@
     busyPick = true; btn.classList.add('wp-busy');
     api('POST', '/api/conversations/' + st.conv + '/runtime/ensure', {})
       .then(function () { return api('PUT', '/api/conversations/' + st.conv + '/config-options/' + encodeURIComponent(opt.id), { value: value }); })
-      .then(function (d) { if (d.config_options) conv(st.conv).options = d.config_options; btn.title = ''; })
+      .then(function (d) { if (d.config_options) conv(st.conv).options = d.config_options; if (kind === 'effort') rawFetch.call(window, '/_wp/api/effort', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ effort: canonicalEffort(value) || 'medium' }) }).catch(function () {}); btn.title = ''; })
       .catch(function () { btn.title = t('pickFailed'); btn.classList.add('wp-failed'); setTimeout(function () { btn.classList.remove('wp-failed'); }, 2000); })
       .then(function () { busyPick = false; btn.classList.remove('wp-busy'); schedule(); });
   }
@@ -1607,8 +1617,8 @@
         b.setAttribute('aria-checked', on ? 'true' : 'false');
         if (locked) { b.disabled = true; b.setAttribute('aria-disabled', 'true'); }
         else if (busyPick) b.disabled = true;
-        b.innerHTML = '<span class="wp-pick-check" aria-hidden="true">' + (on ? '✓' : '') + '</span><span class="wp-pick-item-label"></span>';
-        b.lastChild.textContent = x.name;
+        b.innerHTML = '<span class="wp-pick-check" aria-hidden="true">' + (on ? '✓' : '') + '</span><span class="wp-pick-item-label"></span>' + (x.fast ? '<span class="wp-pick-fast">快</span>' : '');
+        b.querySelector('.wp-pick-item-label').textContent = x.name;
         if (!locked) {
           b.addEventListener('click', function (e) {
             e.stopPropagation();
