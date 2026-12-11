@@ -144,7 +144,9 @@ export function createAionui(o) {
   }
 
   async function create(user, modelConfig) {
-    await runtime.create(user, { modelConfig });
+    const options = { modelConfig };
+    if (typeof o.desktopEnabled === 'function') options.desktopEnabled = o.desktopEnabled(user) === true;
+    await runtime.create(user, options);
     log(`新版工作伙伴容器已建 ${user.name || ""}（${user.slug}）`);
   }
 
@@ -193,6 +195,8 @@ export function createAionui(o) {
       stale = !!target && info.imageId !== target;
     }
     if (info.exists && modelConfig && !(info.env || []).includes(`WORKPARTNER_MODEL_CONFIG=${modelConfig}`)) stale = true;
+    const desktopEnabled = typeof user === 'object' && o.desktopEnabled?.(user) === true;
+    if (info.exists && desktopEnabled !== (info.env || []).includes('WP_DESKTOP_ENABLED=1')) stale = true;
     if (info.exists && o.sharedSkills && !(info.env || []).includes(`WORKPARTNER_SHARED_SKILLS=${o.sharedSkills.container}`)) stale = true;
     if (info.exists && o.sharedSkills && !(info.env || []).includes(`WORKPARTNER_MARKET_PREINSTALLED=${JSON.stringify(o.sharedSkills.preinstalled)}`)) stale = true;
     const orcaEnabled = o.orca?.enabled === true && (o.orca.users?.includes('*') || o.orca.users?.includes(slug));

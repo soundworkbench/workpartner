@@ -109,7 +109,7 @@ test('proxy is loopback only, rotates credentials, bounds requests, streams mult
   // Also cancel while the gateway is awaiting human confirmation (no response headers yet).
   const blocked = http.request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST', headers: { 'content-type': 'application/json' } }); blocked.on('error', () => {}); blocked.end('wait');
   await waiting; blocked.destroy(); await waitingClosed;
-  const source = fs.readFileSync('image/bin/wp-desktop-mcp-proxy.mjs', 'utf8'); assert.match(source, /setTimeout\(180000/); assert.match(source, /server.requestTimeout = 0/);
+  const source = fs.readFileSync('image/bin/wp-desktop-mcp-proxy.mjs', 'utf8'); assert.match(source, /setTimeout\(420000/); assert.match(source, /server.requestTimeout = 0/);
   for (const secret of ['fixture-token-one', 'fixture-token-two', 'private-input', 'private-response', 'private-upstream-error', 'aW1hZ2U=']) assert.ok(!proxy.logs().includes(secret));
   proxy.child.kill('SIGTERM'); await once(proxy.child, 'exit'); assert.equal(proxy.child.exitCode, 0);
   assert.equal(proxy.logs(), '');
@@ -193,6 +193,15 @@ test('disabled/invalid settings exit without listeners and never print supplied 
   }
   fs.writeFileSync(path.join(f.org, 'organization.json'), '{"desktop":{"enabled":false}}');
   const r = spawnSync(process.execPath, [path.join(f.root, 'bin/wp-desktop-mcp-proxy.mjs')], { env: f.env, timeout: 2000 }); assert.equal(r.status, 0);
+});
+
+test('WP_DESKTOP_ENABLED enables desktop MCP when organization has no desktop block', t => {
+  const f = fixture(t); fs.writeFileSync(path.join(f.org, 'organization.json'), '{}');
+  const check = spawnSync(process.execPath, [path.join(f.root, 'bin/wp-desktop-mcp-proxy.mjs'), '--check'], { env: { ...f.env, WP_DESKTOP_ENABLED: '1' }, encoding: 'utf8' });
+  assert.equal(check.status, 0); assert.match(check.stdout, /127\.0\.0\.1:18760\/mcp/);
+  fs.mkdirSync(path.join(f.home, '.codex')); fs.writeFileSync(path.join(f.home, '.codex/config.toml'), ''); fs.writeFileSync(path.join(f.home, '.claude.json'), '{}');
+  const start = spawnSync(process.execPath, [path.join(f.root, 'bin/wp-mcp-start.mjs')], { env: { ...f.env, WP_DESKTOP_ENABLED: '1', WP_ORCA: '0' }, encoding: 'utf8' });
+  assert.equal(start.status, 0, start.stderr); assert.match(fs.readFileSync(path.join(f.home, '.claude.json'), 'utf8'), /workpartner-desktop/);
 });
 
 test('assembled engine startup migrates both engines idempotently, preserves custom bytes and restores legacy headersHelper', t => {

@@ -40,7 +40,8 @@ function device(t, gateway, options = {}) {
   if (!options.auth) settings.bindAccount('account-a');
   relay = new DesktopRelay({
     origin: gateway.origin, appVersion: '0.3.0', loopbackTest: true, settings,
-    auth: options.auth || auth, run: options.run, status: s => { state.status = s; }
+    auth: options.auth || auth, run: options.run, commandRunning: options.commandRunning,
+    status: s => { state.status = s; }
   });
   t.after(async () => {
     await relay.stop('app_quit');
@@ -495,4 +496,42 @@ test('each preferred toggle sends a state_update over the existing connection', 
     await until(() => peer.preferred === preferred);
     assert.equal(gw.attempts.length, 1);
   }
+});
+
+test('desktop commands are single-flight and switch-off cancellation is race-free', async t => {
+  const gw = await mockGateway(t), states = [], releases = [], d = device(t, gw, {
+    commandRunning: running => states.push(running),
+    run: (_job, signal) => new Promise((resolve, reject) => {
+      releases.push(() => resolve({ exit_code: 0, command: '/bin/true', cwd: d.root }));
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    })
+  });
+  await d.settings.addDirectory(); d.settings.setDirectoryAccess(d.root, 'readwrite'); d.settings.setCommandExecEnabled(true);
+  await d.online();
+  const peer = gw.devices.get(d.settings.deviceId);
+  const complete = gw.request(peer, 'desktop_run_command', { cwd: d.root, command: '/bin/true', args: [] });
+  await until(() => states.length === 1);
+  assert.deepEqual(states, [true]);
+  assert.equal((await gw.request(peer, 'desktop_run_command', { cwd: d.root, command: '/bin/true', args: [] }).result).error.code, 'CONCURRENCY_LIMIT_EXCEEDED');
+  releases.shift()();
+  assert.equal((await complete.result).ok, true);
+  await until(() => states.length === 2);
+  assert.deepEqual(states, [true, false]);
+
+  states.length = 0;
+  const cancelled = gw.request(peer, 'desktop_run_command', { cwd: d.root, command: '/bin/true', args: [] });
+  await until(() => states[0] === true);
+  d.relay.emergencyStop();
+  assert.equal((await cancelled.result).error.code, 'CANCELLED');
+  await until(() => states.length === 2);
+  assert.deepEqual(states, [true, false]);
+  assert.equal(d.settings.snapshot().commandExecEnabled, false);
+
+  d.settings.setCommandExecEnabled(true); states.length = 0;
+  const disabled = gw.request(peer, 'desktop_run_command', { cwd: d.root, command: '/bin/true', args: [] });
+  await until(() => states[0] === true);
+  d.settings.setCommandExecEnabled(false);
+  assert.equal((await disabled.result).error.code, 'CANCELLED');
+  await until(() => states.length === 2);
+  assert.deepEqual(states, [true, false]);
 });

@@ -10,6 +10,7 @@ const capabilitiesValid = caps => Array.isArray(caps) && caps.length <= 32 && ca
 const writableValid = (roots, allowed) => rootsValid(roots) && roots.every(root => allowed.includes(root));
 const writeTools = new Set(['desktop_write_file', 'desktop_move_file', 'desktop_trash_file']);
 const controlTools = new Set(['desktop_list_windows', 'desktop_capture_screen', 'desktop_mouse_action', 'desktop_keyboard_action']);
+const commandTools = new Set(['desktop_run_command']);
 const nameValid = name => typeof name === 'string' && name.trim().length > 0 && name.length <= 128;
 const cleanName = name => name.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, 128) || 'WorkPartner Desktop';
 
@@ -21,7 +22,7 @@ export function createDesktopRelay({ desktopAuth, migration, allowedHost, now = 
   audit = record => console.log(JSON.stringify(record)), timing = {} }) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME, perMessageDeflate: false });
   const registry = new Map(), sessions = new Set();
-  const duration = { hello: 5000, ping: 25000, heartbeat: 60000, review: 60000, call: 15000, search: 20000, write: 120000, control: 30000, ...timing };
+  const duration = { hello: 5000, ping: 25000, heartbeat: 60000, review: 60000, call: 15000, search: 20000, write: 120000, control: 30000, commandMax: 390000, ...timing };
   function log(event, session, extra = {}) {
     audit({ at: new Date(now()).toISOString(), event, unionId: session.user.unionId, deviceId: session.deviceId, ...extra });
   }
@@ -147,6 +148,7 @@ export function createDesktopRelay({ desktopAuth, migration, allowedHost, now = 
       platform: s.platform, arch: s.arch, app_version: s.appVersion, preferred: s.preferred, capabilities: s.capabilities,
       allowed_roots: s.allowedRoots, allowed_roots_count: s.allowedRoots.length,
       writable_roots: s.writableRoots, writable_roots_count: s.writableRoots.length, desktop_control_enabled: s.capabilities.includes('desktop.control'),
+      command_exec_enabled: s.capabilities.includes('cmd.exec'),
       connected_at: new Date(s.connectedAt).toISOString(), last_active_at: new Date(s.lastActiveAt).toISOString() }));
   }
   async function call(user, params, signal) {
@@ -167,11 +169,16 @@ export function createDesktopRelay({ desktopAuth, migration, allowedHost, now = 
     const selected = args.device_id ? online.find(s => s.deviceId === args.device_id)
       : online.sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.lastActiveAt - a.lastActiveAt)[0];
     if (!selected) return failure(args.device_id ? 'DEVICE_NOT_FOUND' : 'DEVICE_OFFLINE', args.device_id ? { devices: list } : undefined);
-    const writing = writeTools.has(tool.name), controlling = controlTools.has(tool.name);
-    if (!selected.capabilities.includes(controlling ? 'desktop.control' : writing ? 'fs.write' : 'fs.read')) {
+    const writing = writeTools.has(tool.name), controlling = controlTools.has(tool.name), command = commandTools.has(tool.name);
+    if (command && !selected.capabilities.includes('cmd.exec')) return failure('COMMAND_EXEC_DISABLED');
+    if (command && [...selected.inFlight.values()].some(job => job.tool === 'desktop_run_command')) return failure('CONCURRENCY_LIMIT_EXCEEDED');
+    if (!command && !selected.capabilities.includes(controlling ? 'desktop.control' : writing ? 'fs.write' : 'fs.read')) {
       return failure(controlling ? 'DESKTOP_CONTROL_DISABLED' : 'TOOL_NOT_SUPPORTED');
     }
-    if (!controlling) {
+    if (command) {
+      const denied = precheck(args.cwd, selected.writableRoots, selected.platform);
+      if (denied) return failure(['PATH_NOT_ALLOWED', 'NO_ALLOWED_ROOTS'].includes(denied) ? 'WRITE_ACCESS_DISABLED' : denied);
+    } else if (!controlling) {
       const paths = tool.name === 'desktop_move_file' ? [args.source_path, args.destination_path] : [args.path];
       for (const target of paths) {
         const denied = precheck(target, selected.allowedRoots, selected.platform);
@@ -182,11 +189,13 @@ export function createDesktopRelay({ desktopAuth, migration, allowedHost, now = 
     if (selected.inFlight.size >= 4 || online.reduce((sum, s) => sum + s.inFlight.size, 0) >= 8) return failure('CONCURRENCY_LIMIT_EXCEEDED');
     if (signal?.aborted) return failure('INTERNAL_ERROR');
     const reqId = `req_${crypto.randomUUID()}`, started = now();
-    const timeoutMs = writing ? duration.write : controlling ? duration.control : tool.name === 'desktop_search_files' ? duration.search : duration.call;
+    const timeoutMs = command
+      ? Math.min(duration.commandMax, ((args.timeout_seconds ?? 60) + 90) * 1000)
+      : writing ? duration.write : controlling ? duration.control : tool.name === 'desktop_search_files' ? duration.search : duration.call;
     return new Promise(resolve => {
       let timer;
       const cancel = reason => send(selected, { type: 'rpc_cancel', reqId, reason });
-      const aborted = () => { cancel('caller_aborted'); finish(failure('INTERNAL_ERROR'), 'INTERNAL_ERROR'); };
+      const aborted = () => { cancel('caller_aborted'); finish(failure(command ? 'CANCELLED' : 'INTERNAL_ERROR'), command ? 'CANCELLED' : 'INTERNAL_ERROR'); };
       const finish = (result, code) => {
         if (!selected.inFlight.delete(reqId)) return;
         clearTimeout(timer); signal?.removeEventListener('abort', aborted);
@@ -201,6 +210,7 @@ export function createDesktopRelay({ desktopAuth, migration, allowedHost, now = 
     });
   }
   return { upgrade, call, review, registry,
+    admitted(user) { try { return desktopAuth.admitted(user); } catch { return false; } },
     revoke(unionId) { for (const s of sessions) if (s.user.unionId === unionId) drop(s, 4001, 'token_revoked'); },
     close() {
       clearInterval(ping); clearInterval(check);

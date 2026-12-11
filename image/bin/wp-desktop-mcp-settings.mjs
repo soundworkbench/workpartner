@@ -1,7 +1,7 @@
 import { organizationData } from '../organization/resolve.mjs';
 
 export function desktopOrigin() {
-  if (organizationData().desktop?.enabled !== true) return null;
+  if (process.env.WP_DESKTOP_ENABLED !== '1' && organizationData().desktop?.enabled !== true) return null;
   const origin = new URL(process.env.PARTNER_INTERNAL_ORIGIN);
   if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password
       || origin.search || origin.hash || origin.pathname !== '/') throw new Error('Invalid origin');

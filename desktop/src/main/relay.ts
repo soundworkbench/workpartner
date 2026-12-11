@@ -9,6 +9,7 @@ import { mutationTools } from './helper-tools.js';
 import { createAudit } from './helper-audit.js';
 import { errorCode, wireError, ToolError, type ErrorCode } from './helper-errors.js';
 import type { ToolData } from './helper-tools.js';
+import path from 'node:path';
 
 const maxBytes = 4194304;
 const maxBufferedBytes = maxBytes + 14;
@@ -16,7 +17,7 @@ const slowRetryMs = 600000;
 const deviceLimitStatus = '在线桌面设备已达上限（5 台），稍后重试';
 type Auth = { token(): string | undefined; refresh(): Promise<boolean>; markRevoked(): void };
 type Options = { origin: string; appVersion: string; settings: HelperSettings; auth: Auth;
-  status: (text: string, connection: Connection) => void; loopbackTest?: boolean; run?: RunTool; platform?: NodeJS.Platform };
+  status: (text: string, connection: Connection) => void; commandRunning?: (running: boolean) => void; loopbackTest?: boolean; run?: RunTool; platform?: NodeJS.Platform };
 type Incoming = Record<string, unknown>;
 function object(v: unknown): v is Incoming { return v !== null && typeof v === 'object' && !Array.isArray(v); }
 function positive(v: unknown): v is number { return typeof v === 'number' && Number.isSafeInteger(v) && v > 0; }
@@ -41,7 +42,7 @@ export class DesktopRelay {
   private lastActive = -Infinity;
   private frameLimit = maxBytes;
   private concurrency = 4;
-  private inflight = new Map<string, AbortController>();
+  private inflight = new Map<string, { controller: AbortController; name: string }>();
   private roots: string[] = [];
   private writable: string[] = [];
   private run: RunTool;
@@ -49,6 +50,7 @@ export class DesktopRelay {
   state = '尚未登录';
   connection: Connection = 'offline';
   get canRetry() { return !!this.waiting && !this.slowRetry; }
+  get commandRunning() { return [...this.inflight.values()].some(job => job.name === 'desktop_run_command'); }
   constructor(private opts: Options) {
     this.url = new URL('/_wp/desktop/ws', opts.origin);
     if (this.url.protocol === 'https:') this.url.protocol = 'wss:';
@@ -63,15 +65,29 @@ export class DesktopRelay {
     this.opts.status(text, connection);
   }
   private abortAll() {
-    for (const job of this.inflight.values()) job.abort();
-    this.inflight.clear();
+    for (const job of this.inflight.values()) job.controller.abort('CANCELLED');
+  }
+  emergencyStop() {
+    this.abortAll();
+    // Emergency stop is a durable safety action: a reconnect must not
+    // silently re-enable command execution.
+    try {
+      if (this.opts.settings.snapshot().commandExecEnabled) this.opts.settings.setCommandExecEnabled(false);
+    } catch { /* The caller reports persistence failures in the UI. */ }
+  }
+  private runningChanged(previous: boolean) {
+    const current = this.commandRunning;
+    if (current !== previous) this.opts.commandRunning?.(current);
   }
   private resetConnection() {
     this.ws = undefined;
     this.ready = false;
     clearTimeout(this.watchdog);
     clearTimeout(this.healthy);
-    this.abortAll();
+    for (const [reqId, job] of this.inflight) {
+      job.controller.abort('CANCELLED');
+      if (job.name !== 'desktop_run_command') this.inflight.delete(reqId);
+    }
   }
   stop(reason: 'user_logout' | 'helper_paused' | 'app_quit') {
     this.epoch++;
@@ -229,7 +245,7 @@ export class DesktopRelay {
         this.healthy = setTimeout(() => { this.attempt = 0; this.attemptedRefresh = false; }, 10000);
         this.settingsChanged();
       } else if (msg.type === 'rpc_req') void this.request(ws, msg);
-      else if (msg.type === 'rpc_cancel' && typeof msg.reqId === 'string') this.inflight.get(msg.reqId)?.abort();
+      else if (msg.type === 'rpc_cancel' && typeof msg.reqId === 'string') this.inflight.get(msg.reqId)?.controller.abort();
       watch(65000);
     });
   }
@@ -244,8 +260,9 @@ export class DesktopRelay {
     else ws.pong(frame);
   }
   private accessState() {
-    const { desktopControlEnabled, paused } = this.opts.settings.snapshot();
+    const { desktopControlEnabled, commandExecEnabled, paused } = this.opts.settings.snapshot();
     return { writableRoots: this.opts.settings.writableRoots(), capabilities: ['fs.read', 'fs.write',
+      ...(commandExecEnabled && !paused ? ['cmd.exec'] : []),
       ...(desktopControlEnabled && !paused && (this.opts.platform ?? process.platform) === 'darwin' ? ['desktop.control'] : [])] };
   }
   settingsChanged() {
@@ -254,7 +271,10 @@ export class DesktopRelay {
     if (this.ready) this.send(this.ws, JSON.stringify({ type: 'state_update', deviceName, allowedRoots, preferred, ...access }));
     if (paused) { this.stop('helper_paused'); return; }
     if (this.roots.some(root => !allowedRoots.includes(root)) || this.writable.some(root => !access.writableRoots.includes(root))) {
-      for (const job of this.inflight.values()) job.abort('PATH_NOT_ALLOWED');
+      for (const job of this.inflight.values()) job.controller.abort('PATH_NOT_ALLOWED');
+    }
+    if (!access.capabilities.includes('cmd.exec')) {
+      for (const job of this.inflight.values()) if (job.name === 'desktop_run_command') job.controller.abort('CANCELLED');
     }
     this.roots = allowedRoots;
     this.writable = access.writableRoots;
@@ -278,39 +298,52 @@ export class DesktopRelay {
     let code: ErrorCode | undefined, data: ToolData | undefined, returnedBytes = 0;
     let controller: AbortController | undefined;
     let timer: NodeJS.Timeout | undefined;
+    const wasRunning = this.commandRunning;
     try {
       if (this.inflight.size >= this.concurrency) code = 'CONCURRENCY_LIMIT_EXCEEDED';
+      else if (name === 'desktop_run_command' && this.commandRunning) code = 'CONCURRENCY_LIMIT_EXCEEDED';
       else if (msg.method !== 'tools/call' || !positive(msg.timeoutMs) || !name || !object(params.arguments)) code = 'INVALID_PARAMS';
       else {
         controller = new AbortController();
-        this.inflight.set(reqId, controller);
-        const timeout = Math.min(mutationTools.includes(name) ? 120000 : desktopTools.includes(name) ? 30000 : 10000, msg.timeoutMs);
+        this.inflight.set(reqId, { controller, name });
+        this.runningChanged(wasRunning);
+        const timeout = Math.min(mutationTools.includes(name) ? 120000 : name === 'desktop_run_command' ? 390000 : desktopTools.includes(name) ? 30000 : 10000, msg.timeoutMs);
         const current = controller;
         // Read workers own their deadlines so searches can return partial results.
-        if (mutationTools.includes(name) || desktopTools.includes(name))
+        if (mutationTools.includes(name) || desktopTools.includes(name) || name === 'desktop_run_command')
           timer = setTimeout(() => current.abort(new ToolError('TOOL_TIMEOUT')), timeout);
         data = await this.run({ name, args, roots: this.opts.settings.grants(), userData: this.opts.settings.userData, timeout }, controller.signal);
       }
     } catch (e) { code = errorCode(e); }
     finally {
       clearTimeout(timer);
-      if (controller && this.inflight.get(reqId) === controller) this.inflight.delete(reqId);
+      const runningBeforeDelete = this.commandRunning;
+      if (controller && this.inflight.get(reqId)?.controller === controller) this.inflight.delete(reqId);
+      this.runningChanged(runningBeforeDelete);
     }
     const removedRoot = controller?.signal.reason === 'PATH_NOT_ALLOWED';
     if (removedRoot) code = 'PATH_NOT_ALLOWED';
     const timedOut = controller?.signal.reason instanceof ToolError;
     if (timedOut) code = errorCode(controller!.signal.reason);
     const cancelled = (controller?.signal.aborted && !removedRoot && !timedOut) || this.ws !== ws || ws.readyState !== WebSocket.OPEN;
-    if (cancelled) code = 'TOOL_TIMEOUT';
+    if (cancelled) code = name === 'desktop_run_command' ? 'CANCELLED' : 'TOOL_TIMEOUT';
     let frame = '';
     if (!code && data) {
       frame = JSON.stringify({ type: 'rpc_res', reqId, ok: true, data });
       if (Buffer.byteLength(frame) > this.frameLimit) code = 'PAYLOAD_TOO_LARGE';
       else returnedBytes = typeof data.returned_bytes === 'number' ? data.returned_bytes : Buffer.byteLength(JSON.stringify(data));
     }
-    try { this.audit({ reqId, tool: name, args, code, durationMs: Date.now() - start, returnedBytes, truncated: !code && data?.truncated === true }); }
+    const command = name === 'desktop_run_command' ? {
+      basename: typeof data?.command === 'string' ? path.basename(data.command.replaceAll('\\', '/'))
+        : typeof args.command === 'string' ? path.basename(args.command.replaceAll('\\', '/')) : undefined,
+      cwd: typeof data?.cwd === 'string' ? data.cwd : (typeof args.cwd === 'string' ? args.cwd : undefined),
+      timeout_seconds: typeof args.timeout_seconds === 'number' ? args.timeout_seconds : 60,
+      exit_code: data && (typeof data.exit_code === 'number' || data.exit_code === null) ? data.exit_code : undefined,
+      timed_out: data?.timed_out === true || code === 'TOOL_TIMEOUT', cancelled: data?.cancelled === true || code === 'CANCELLED',
+    } : undefined;
+    try { this.audit({ reqId, tool: name, args, code, durationMs: Date.now() - start, returnedBytes, truncated: !code && data?.truncated === true, command }); }
     catch { code = 'INTERNAL_ERROR'; }
-    if (cancelled) return;
+    if (cancelled && name !== 'desktop_run_command') return;
     if (code) frame = JSON.stringify({ type: 'rpc_res', reqId, ok: false, error: wireError(code) });
     if (Buffer.byteLength(frame) <= this.frameLimit) this.send(ws, frame);
     else ws.close(1009, 'message_too_big');

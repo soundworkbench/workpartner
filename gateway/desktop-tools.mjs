@@ -3,6 +3,16 @@ import path from 'node:path';
 
 export const desktopTools = JSON.parse(fs.readFileSync(new URL('./desktop-tools.json', import.meta.url), 'utf8'));
 export const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const executableSuffixes = ['.exe', '.com', '.bat', '.cmd', '.ps1', '.psm1', '.sh', '.py', '.pl', '.rb', '.php', '.lua'];
+function programName(value) {
+  let name = path.basename(value.replaceAll('\\', '/')).toLowerCase();
+  let previous;
+  do {
+    previous = name;
+    for (const suffix of executableSuffixes) if (name.endsWith(suffix)) { name = name.slice(0, -suffix.length); break; }
+  } while (name !== previous);
+  return name;
+}
 export const errors = {
   UNAUTHORIZED: '认证凭据无效或已过期。',
   TOKEN_REVOKED: '桌面登录凭据已被撤销，请重新登录。',
@@ -24,6 +34,7 @@ export const errors = {
   INVALID_PARAMS: '参数缺失、类型无效或超出允许范围。',
   TOOL_NOT_SUPPORTED: '当前设备或协议阶段不支持该工具，请升级桌面端。',
   TOOL_TIMEOUT: '等待本机响应超时（已自动取消），请缩小范围或稍后重试。',
+  CONFIRM_TIMEOUT: '等待本机确认超时，请稍后重试。',
   CONCURRENCY_LIMIT_EXCEEDED: '本机并发请求数已达上限，请等待当前操作完成后再试。',
   INTERNAL_ERROR: '执行过程中发生内部错误（不回传敏感详情）。',
   WRITE_ACCESS_DISABLED: '该授权目录目前为只读模式，请在桌面端本机访问设置中将该目录切换为「可读写」后再试。',
@@ -33,6 +44,8 @@ export const errors = {
   USER_STOPPED: '用户已触发桌面操控一键急停，操控已立即中断，请停止后续桌面操作并告知用户。',
   FILE_EXISTS: '目标文件已存在且当前调用禁止覆盖。',
   UNSUPPORTED_PLATFORM: '当前桌面设备操作系统暂不支持此操作。',
+  COMMAND_EXEC_DISABLED: '桌面端尚未开启本机命令执行，请在设置中手动开启后再试。',
+  CANCELLED: '本机命令已取消。',
 };
 export function failure(code, details) {
   if (!Object.hasOwn(errors, code)) code = 'INTERNAL_ERROR';
@@ -65,6 +78,14 @@ export function validArguments(schema, args) {
     if (!validValue(schema.properties[key], value)) return false;
   }
   if (args.content !== undefined && Buffer.byteLength(args.content, 'utf8') > 2097152) return false;
+  if (schema.properties?.command) {
+    if (/\0|[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(args.command)) return false;
+    if (args.args?.some(value => /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value))) return false;
+    if (args.reason && /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(args.reason)) return false;
+    const executable = programName(args.command);
+    if (['cmd','powershell','pwsh','bash','sh','zsh','fish','dash','ksh','csh','tcsh','wscript','cscript','mshta','osascript','env','rundll32','regsvr32','node','python','python3','py','perl','ruby','php','lua'].includes(executable)
+      || /^python(?:3)?(?:\.\d+)*$/.test(executable)) return false;
+  }
   if (['move', 'click', 'double_click', 'right_click', 'drag'].includes(args.action)
     && !['x', 'y', ...(args.action === 'drag' ? ['to_x', 'to_y'] : [])].every(key => Number.isFinite(args[key]))) return false;
   if (args.action === 'scroll' && (!(args.delta_x || args.delta_y) || (args.x === undefined) !== (args.y === undefined))) return false;

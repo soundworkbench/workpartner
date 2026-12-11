@@ -11,6 +11,7 @@ export const connectionLabels: Record<Connection, string> = {
 export type SettingsView = ReturnType<HelperSettings['snapshot']> & {
   connection: Connection; connectionLabel: string; detail: string; canRetry: boolean; canRevoke: boolean;
   platform: string; version: string; notice: string; permissions: Permissions; controlling: boolean;
+  commandRunning: boolean;
 };
 
 export type ControlActions = { setEnabled(enabled: boolean): void; emergencyStop(): void; openPermission(kind: 'accessibility' | 'screen'): Promise<void> };
@@ -35,6 +36,9 @@ export function settingsHandler(owner: WebContents, page: string, settings: Help
         break;
       case 'setDesktopControlEnabled':
         if (control && args.length === 1 && typeof value === 'boolean') return control.setEnabled(value);
+        break;
+      case 'setCommandExecEnabled':
+        if (args.length === 1 && typeof value === 'boolean') return settings.setCommandExecEnabled(value);
         break;
       case 'openPermission':
         if (control && args.length === 1 && (value === 'accessibility' || value === 'screen')) return control.openPermission(value);

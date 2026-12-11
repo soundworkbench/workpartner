@@ -241,7 +241,7 @@ export function createK8sRuntime(o = {}) {
           limits: { memory: String(o.memory ?? 3221225472), cpu: String((o.nanoCpus ?? 2000000000) / 1e9) } }, volumeMounts: mounts }], volumes,
     };
   }
-  function create(user, { modelConfig } = {}) {
+  function create(user, { modelConfig, desktopEnabled = o.desktopEnabled === true || o.desktopEnabledFor?.(user) === true } = {}) {
     const quickModel = modelConfig && JSON.parse(modelConfig).quickLineModel;
     return exclusive(user.slug, async c => {
       const slug = user.slug, n = names(slug);
@@ -274,6 +274,7 @@ export function createK8sRuntime(o = {}) {
       spec.containers[0].env = [
         { name: o.modelBaseEnvironment ?? 'MODEL_BASE_URL', value: String(o.modelBaseUrl) },
         { name: 'PARTNER_USER_NAME', value: user.name || '' },
+        ...(desktopEnabled ? [{ name: 'WP_DESKTOP_ENABLED', value: '1' }] : []),
         ...(sleepEnabled ? [
           { name: 'WP_SLEEP_ENABLED', value: '1' },
           { name: 'WP_IDLE_REAP_MINUTES', value: String(o.sleep.idleReapMinutes) },

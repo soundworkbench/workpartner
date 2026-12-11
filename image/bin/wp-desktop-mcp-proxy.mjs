@@ -77,14 +77,14 @@ function start(settings) {
       active.add(upstream);
       upstream.on('close', () => active.delete(upstream));
       upstream.on('error', () => fail(res, 502, 'desktop_upstream_unavailable'));
-      upstream.setTimeout(180000, () => upstream.destroy());
+      upstream.setTimeout(420000, () => upstream.destroy());
       upstream.end(Buffer.concat(chunks, size));
     } catch {
       cancel();
       fail(res, 502, 'desktop_upstream_unavailable');
     }
   });
-  // Human confirmation may take 120 seconds. No short downstream read/write timers.
+  // Human confirmation may take 90 seconds plus up to 300 seconds of execution. No short downstream read/write timers.
   server.requestTimeout = 0;
   server.headersTimeout = 0;
   server.timeout = 0;
