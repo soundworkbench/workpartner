@@ -34,9 +34,9 @@ class InputsTest(unittest.TestCase):
     def test_orca_and_bridge_inputs_are_pinned_to_offline_fixtures(self):
         lock = json.loads((ROOT / 'third-party.lock.json').read_text())
         entries = {entry['destination']: entry for entry in lock['artifacts']}
-        self.assertEqual(entries['cc-connect']['version'], '2.4.0')
-        self.assertEqual(entries['cc-connect']['sha256'], '16c7e4073fd91773a1744f7ae2ae8a4bb3dae51b9ab1cd4cce54a2ce087948d9')
-        self.assertEqual(entries['cc-connect']['bytes'], 57340088)
+        self.assertEqual(entries['cc-connect']['version'], '2.4.1')
+        self.assertEqual(entries['cc-connect']['sha256'], 'cc8d41ca0c6aa3da2ca0b490ab962f58dbd458d7b27a08e8d9f2dcc47716e010')
+        self.assertEqual(entries['cc-connect']['bytes'], 55615648)
         orca = entries['orca']
         self.assertEqual((orca['version'], orca['format'], orca['stripComponents']), ('1.4.281', 'tar', 1))
         self.assertEqual(orca['sha256'], '5076e46d55d4221e55d2b3eec307be37c1f55a645b6535bb4b2fef378a759620')
@@ -46,7 +46,7 @@ class InputsTest(unittest.TestCase):
         self.assertEqual(web['sha256'], '5155625ba9320909b43092e764c5e0b7fd6d2f175b55d1b458590e5bd116742d')
         self.assertEqual(web['bytes'], 225495568)
         self.assertEqual(web['manifestSha256'], '3c8cb4680065f23ccbacd5ee26b6cec962af943133b97caa8e9cbf5e0506001f')
-        for path, digest in ((Path('/tmp/orca-inputs/cc-connect-v2.4.0-linux-amd64'), entries['cc-connect']['sha256']),
+        for path, digest in ((Path('/tmp/orca-inputs/cc-connect-v2.4.1-linux-amd64'), entries['cc-connect']['sha256']),
                              (Path('/tmp/orca-inputs/orca-server-linux-x64.tar.gz'), orca['sha256'])):
             if path.is_file():
                 import hashlib
