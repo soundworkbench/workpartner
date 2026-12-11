@@ -20,12 +20,24 @@ import { DesktopRelay } from './relay.js';
 import { logoutDesktop } from './logout.js';
 import { DesktopAuth } from './auth.js';
 import { authorize, permissions } from './session.js';
+import { createStartupGuard } from './startup-guard.js';
 
-const brand: Brand = JSON.parse(readFileSync(join(app.getAppPath(), 'brand/default/brand.json'), 'utf8'));
-const origin = new URL(brand.defaultGatewayUrl).origin;
-if (origin !== brand.defaultGatewayUrl.replace(/\/$/, '') || !origin.startsWith('https://') ||
-    !/^[a-z][a-z0-9+.-]+$/.test(brand.protocol)) throw new Error('桌面品牌配置无效');
-app.setName(brand.productName);
+const startupGuard = createStartupGuard({ app, dialog, productName: '工作伙伴', testMode });
+if (!testMode) startupGuard.install();
+let brand: Brand;
+let origin: string;
+try {
+  brand = JSON.parse(readFileSync(join(app.getAppPath(), 'brand/default/brand.json'), 'utf8'));
+  if (!brand || typeof brand !== 'object') throw new Error('品牌配置为空');
+  startupGuard.setProductName(brand.productName);
+  origin = new URL(brand.defaultGatewayUrl).origin;
+  if (origin !== brand.defaultGatewayUrl.replace(/\/$/, '') || !origin.startsWith('https://') ||
+      !/^[a-z][a-z0-9+.-]+$/.test(brand.protocol)) throw new Error('桌面品牌配置无效');
+  app.setName(brand.productName);
+} catch (error) {
+  startupGuard.handle(error);
+  throw error;
+}
 app.commandLine.appendSwitch('lang', 'zh-CN');
 if (testMode) {
   app.setPath('userData', mkdtempSync(join(tmpdir(), 'wp-desktop-test-')));
@@ -51,7 +63,7 @@ else {
   receive(fromArgs(process.argv));
   app.on('before-quit', () => { quitting = true; });
   app.on('activate', () => open?.());
-  void app.whenReady().then(start);
+  void app.whenReady().then(start).catch(error => startupGuard.handle(error));
 }
 
 function start() {
@@ -116,6 +128,9 @@ function start() {
     if (!owner.isDestroyed() && !canceled && filePaths.length === 1) return filePaths[0];
   }, () => { control.sync(); relay.settingsChanged(); changed(); });
   function emergencyStop() {
+    relay.emergencyStop();
+    try { settings.setCommandExecEnabled(false); }
+    catch { notice = '命令已急停，但设置保存失败，请检查磁盘空间。'; changed(); }
     try { control.emergencyStop(); }
     catch { notice = '操控已急停，但设置保存失败，请检查磁盘空间。'; changed(); }
   }
@@ -154,7 +169,7 @@ function start() {
     changed();
   }, () => settings.snapshot().deviceName);
   const relay: DesktopRelay = new DesktopRelay({ origin, settings, auth, appVersion: app.getVersion(),
-    run: createMainToolRunner(settings, { control, ...(testMode ? { confirm: async () => false } : {}) }), status: (text, connection) => {
+    run: createMainToolRunner(settings, { control, ...(testMode ? { confirm: async () => false } : {}) }), commandRunning: () => changed(), status: (text, connection) => {
     if (connection === 'revoked') authDetail = text;
     testLog(text); changed();
   } });
@@ -163,9 +178,9 @@ function start() {
     const connection = config.paused && relay.connection !== 'revoked' ? 'paused' : relay.connection;
     const detail = connection === 'paused' ? '已保留授权目录，恢复后可重新连接' :
       (relay.state === '尚未登录' || connection === 'revoked') ? authDetail : relay.state;
-    return { ...config, connection, connectionLabel: connectionLabels[connection], detail, canRetry: relay.canRetry, canRevoke: !!auth.token(),
+    return { ...config, commandExecEnabled: config.commandExecEnabled, connection, connectionLabel: connectionLabels[connection], detail, canRetry: relay.canRetry, canRevoke: !!auth.token(),
       notice, platform: process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux',
-      version: app.getVersion(), permissions: control.permissions(), controlling: control.controlling };
+      version: app.getVersion(), permissions: control.permissions(), controlling: control.controlling, commandRunning: relay.commandRunning };
   }
   const access = settingsWindow('本机访问 · ' + brand.displayName, settings, view, logout, {
     setEnabled: value => control.setEnabled(value), emergencyStop,
@@ -246,5 +261,6 @@ function start() {
   navigate(pending || origin + '/');
   if (!testMode && (pending || (!process.argv.includes('--hidden') && !app.getLoginItemSettings().wasOpenedAtLogin))) win.show();
   if (testMode) testLog(win.isVisible() ? '窗口可见' : '无界面运行');
+  startupGuard.markReady();
   void auth.sync();
 }

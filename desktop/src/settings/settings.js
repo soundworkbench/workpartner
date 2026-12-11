@@ -53,7 +53,7 @@ function showRoots(next) {
 
 function updateControls() {
   for (const control of document.querySelectorAll('button, input, select')) control.disabled = busy || !state;
-  byId('emergencyStop').disabled = !state?.controlling;
+  byId('emergencyStop').disabled = !state?.controlling && !state?.commandRunning;
   if (!state || busy) return;
   byId('add').disabled = !state.canRevoke || state.allowedRoots.length >= 32;
   byId('addFirst').disabled = byId('add').disabled;
@@ -62,6 +62,7 @@ function updateControls() {
   byId('pause').disabled = state.connection === 'revoked';
   byId('desktopControl').disabled = !state.permissions.supported || !state.canRevoke ||
     (!state.desktopControlEnabled && (state.paused || !state.permissions.accessibility || !state.permissions.screen));
+  byId('commandExec').disabled = !state.canRevoke || (!state.commandExecEnabled && (state.paused || state.writableRoots.length === 0));
   byId('accessibilityGrant').disabled = state.permissions.accessibility;
   byId('screenGrant').disabled = state.permissions.screen;
 }
@@ -85,6 +86,8 @@ async function refresh() {
   byId('empty').hidden = state.allowedRoots.length > 0;
   byId('notice').textContent = state.notice;
   byId('desktopControl').checked = state.desktopControlEnabled;
+  byId('commandExec').checked = state.commandExecEnabled;
+  byId('commandStatus').textContent = state.commandRunning ? '正在执行本机命令 · 点击急停' : state.commandExecEnabled ? '已开启' : '已关闭（默认）';
   byId('controlStatus').textContent = state.controlling ? '正在操控中' : state.desktopControlEnabled ? '已开启待命' : '已关闭（默认）';
   byId('controlStatus').dataset.active = String(state.controlling);
   byId('macPermissions').hidden = !state.permissions.supported;
@@ -95,7 +98,7 @@ async function refresh() {
     byId(kind + 'Status').textContent = state.permissions[kind] ? '已授权' : '待授权';
     byId(kind + 'Status').dataset.granted = String(state.permissions[kind]);
   }
-  byId('emergencyStop').hidden = !state.controlling;
+  byId('emergencyStop').hidden = !state.controlling && !state.commandRunning;
   updateControls();
 }
 
@@ -111,7 +114,7 @@ async function run(action, failure) {
     return true;
   } catch {
     byId('feedback').textContent = failure;
-    if (state) { byId('preferred').checked = state.preferred; byId('desktopControl').checked = state.desktopControlEnabled; }
+    if (state) { byId('preferred').checked = state.preferred; byId('desktopControl').checked = state.desktopControlEnabled; byId('commandExec').checked = state.commandExecEnabled; }
     return false;
   } finally {
     busy = false;
@@ -160,6 +163,10 @@ byId('logoutAll').onclick = () => run(() => api.logoutAll(), '退出所有桌面
 byId('desktopControl').onchange = event => {
   const enabled = event.target.checked;
   void run(() => api.setDesktopControlEnabled(enabled), '无法开启操控。请检查系统权限、暂停状态及急停快捷键是否可用。');
+};
+byId('commandExec').onchange = event => {
+  const enabled = event.target.checked;
+  void run(() => api.setCommandExecEnabled(enabled), '无法保存命令执行设置，请重试。');
 };
 for (const kind of ['accessibility', 'screen']) byId(kind + 'Grant').onclick = () =>
   run(() => api.openPermission(kind), '无法打开系统设置，请手动前往隐私与安全性设置。');

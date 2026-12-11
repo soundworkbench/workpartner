@@ -11,7 +11,7 @@ try {
 } catch { console.warn('MCP hub discovery unavailable; managed tools disabled for this start.'); }
 const configs = enabled ? [config] : [];
 try {
-  if (organizationData().desktop?.enabled === true) {
+  if (process.env.WP_DESKTOP_ENABLED === '1' || organizationData().desktop?.enabled === true) {
     const origin = new URL(process.env.PARTNER_INTERNAL_ORIGIN);
     if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password || origin.search || origin.hash) throw new Error('Invalid origin');
     configs.push(process.env.WP_ORCA === '1'

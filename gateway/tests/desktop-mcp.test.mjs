@@ -49,11 +49,11 @@ test('MCP request limit counts UTF-8 bytes rather than characters', async t => {
   const rejected = await f.request([body, '文']); assert.equal(rejected.status, 413);
 });
 
-test('MCP lists all eleven tools offline and exposes complete stage 3 schemas', async t => {
+test('MCP lists all desktop tools offline and exposes complete stage 3 schemas', async t => {
   const f = await fixture(t);
   const response = await f.request([JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })]);
   const tools = response.body.result.tools;
-  assert.equal(tools.length, 11); assert.equal(f.calls.length, 0);
+  assert.equal(tools.length, 12); assert.equal(f.calls.length, 0);
   const keyboard = tools.find(tool => tool.name === 'desktop_keyboard_action').inputSchema;
   assert.equal(keyboard.properties.modifiers.type, 'array');
   assert.deepEqual(keyboard.properties.modifiers.items.enum, ['command', 'control', 'alt', 'shift']);

@@ -13,6 +13,10 @@ export function createDesktopMcp({ authenticate, desktopRelay }) {
     let user;
     try { user = authenticate(req); } catch { /* Invalid identity state fails closed. */ }
     if (!user) return reply(401, { error: 'unauthorized' });
+    // Keep every MCP method behind the live desktop admission policy.  This
+    // prevents initialize/list operations from revealing desktop capability
+    // while the organization switch is disabled or the user is not allowed.
+    if (typeof desktopRelay.admitted === 'function' && !desktopRelay.admitted(user)) return reply(403, { error: 'desktop_not_admitted' });
     let message;
     try {
       const body = await new Promise((resolve, reject) => {

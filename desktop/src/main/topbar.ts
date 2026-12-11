@@ -16,9 +16,11 @@ export type TopbarActions = {
 
 // Only display data crosses into the toolbar; directory paths and credentials stay in main.
 export function topbarState(view: Pick<SettingsView, 'connection' | 'canRevoke' | 'allowedRoots' |
-  'desktopControlEnabled' | 'controlling' | 'platform'>, brand: string): TopbarView {
+  'desktopControlEnabled' | 'controlling' | 'commandRunning' | 'platform'>, brand: string): TopbarView {
   const shortcut = view.platform === 'macOS' ? '⌘,' : 'Ctrl+,';
   const base = { brand, title: `点击管理授权文件夹与本机桌面操控（${shortcut}）`, action: 'openSettings' as const };
+  if (view.commandRunning) return { ...base, state: 'controlling', label: '正在执行本机命令 · 点击急停',
+    title: '立即停止本机命令并关闭命令执行授权', action: 'emergencyStop' };
   if (view.controlling) return { ...base, state: 'controlling', label: '正在操控桌面 · 点击急停',
     title: '立即停止桌面操控并关闭桌面操控授权', action: 'emergencyStop' };
   if (view.connection === 'revoked') return { ...base, state: 'revoked', label: '本机访问 · 需重新登录' };

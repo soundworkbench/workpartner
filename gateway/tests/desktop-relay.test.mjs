@@ -16,7 +16,7 @@ import { createDesktopRelay, rejectUpgrade } from '../desktop-relay.mjs';
 import { createGatewayServices } from '../services.mjs';
 import { createMigration } from '../migration.mjs';
 import { issueToken } from '../market-auth.mjs';
-import { organizationData } from '../organization/resolve.mjs';
+import { organizationData, desktopPolicy } from '../organization/resolve.mjs';
 
 const key = 'relay-test-signing-key';
 const person = { unionId: 'test-union-a', slug: 'person-a', backend: 'aionui' };
@@ -80,7 +80,8 @@ async function rejected(url, headers = {}, createConnection) {
 const upgradeSource = fs.readFileSync(new URL('../gateway.mjs', import.meta.url), 'utf8').match(/server\.on\("upgrade",[\s\S]*?\n\}\);/)[0];
 function gatewayUpgrade(desktopRelay, migration, context = {}) {
   let listener;
-  runInNewContext(upgradeSource, { URL, desktopRelay, migration, rejectUpgrade, preview: undefined,
+  runInNewContext(upgradeSource, { URL, desktopRelay, migration, rejectUpgrade, desktopPolicy,
+    organizationData: context.organizationData || (() => ({ desktop: { enabled: true, allow: ['*'] } })), preview: undefined,
     server: { on(event, handler) { assert.equal(event, 'upgrade'); listener = handler; } }, ...context });
   return listener;
 }
@@ -94,7 +95,7 @@ function memoryGateway(t, kind, owner = kind) {
     organizationData: () => ({ desktop: { enabled: true, allow: ['*'] } }), users: () => [person, other], sessionKey: key });
   const relay = createDesktopRelay({ desktopAuth: auth, migration, allowedHost: host => host === 'gateway.example.test', audit() {} });
   const server = http.createServer();
-  server.on('upgrade', gatewayUpgrade(relay, migration));
+  server.on('upgrade', gatewayUpgrade(relay, migration, { organizationData: () => ({ desktop: { enabled: true, allow: ['*'] } }) }));
   const sockets = new Set();
   // Real HTTP parsing and ws frames over paired streams; no listening socket is needed.
   function createConnection() {
@@ -113,7 +114,7 @@ function memoryGateway(t, kind, owner = kind) {
 }
 
 async function fixture(t, options = {}) {
-  const dir = directory(t), config = { desktop: { enabled: true, allow: ['*'] } }, users = [person, other], audit = [], published = [];
+  const dir = directory(t), config = { desktop: { enabled: options.desktopEnabled !== false, allow: ['*'] } }, users = [person, other], audit = [], published = [];
   const organization = { features: {}, model: {}, runtime: { stateDirectory: dir, secureDirectory: dir, internalPort: 0, uid: 1001 }, server: { publicHost: '127.0.0.1', publicOrigin: 'http://127.0.0.1' } };
   let relay;
   const auth = createDesktopAuth({ organization, organizationData: () => config, users: () => users, sessionKey: key, onRevoke: id => relay.revoke(id) });
@@ -122,7 +123,7 @@ async function fixture(t, options = {}) {
     if (await auth(req, res, new URL(req.url, 'http://gateway'))) return;
     res.writeHead(404); res.end();
   });
-  server.on('upgrade', gatewayUpgrade(relay, options.migration ?? createMigration({ runtime: {} })));
+  server.on('upgrade', gatewayUpgrade(relay, options.migration ?? createMigration({ runtime: {} }), { organizationData: () => config }));
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const services = await createGatewayServices({ organization, organizationData: () => config, desktopRelay: relay,
     runtime: { putFiles: async (...args) => published.push(args) }, SESSION_KEY: key, users: () => users, userFor: () => ({}), aionui: {} });
@@ -152,6 +153,28 @@ test('handshake accepts only valid desktop bearer; validates host, protocol, UUI
   }
   for (const id of ['invalid', crypto.randomUUID().toUpperCase(), '']) assert.equal((await rejected(f.wsUrl, { 'x-wp-device-id': id })).status, 400);
   assert.equal((await rejected(f.wsUrl, { host: 'untrusted.example.test' })).status, 403);
+});
+
+test('live desktop policy closes and reopens WS and internal MCP from disabled startup', async t => {
+  const f = await fixture(t, { desktopEnabled: false, timing: { review: 20 } });
+  const authHeaders = { authorization: `Bearer ${token()}`, 'x-wp-protocol-version': '1' };
+  assert.equal((await rejected(f.wsUrl, authHeaders)).status, 404);
+  const denied = await f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_list_devices', arguments: {} } });
+  assert.equal(denied.status, 403); assert.equal((await denied.json()).error, 'desktop_not_admitted');
+
+  f.config.desktop = { enabled: true, allow: [person.slug] };
+  const client = await connect(f.wsUrl); assert.equal(client.ack.type, 'hello_ack');
+  const call = f.mcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'desktop_list_dir', arguments: { path: '/documents' } } });
+  const request = await client.next();
+  client.send({ type: 'rpc_res', reqId: request.reqId, ok: true, data: { entries: [] } });
+  const response = await call; assert.equal(response.status, 200);
+  const body = await response.json(); assert.equal(body.result.isError, false);
+
+  delete f.config.desktop;
+  assert.equal((await client.closed).code, 4003);
+  assert.equal((await rejected(f.wsUrl, authHeaders)).status, 404);
+  const closed = await f.mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'desktop_list_devices', arguments: {} } });
+  assert.equal(closed.status, 403); assert.equal((await closed.json()).error, 'desktop_not_admitted');
 });
 
 test('hello deadline, unsupported version, malformed and binary frames close 4004', async t => {
@@ -409,8 +432,9 @@ test('revoke-all immediately closes every user session 4001 and fails outstandin
 
 test('admission changes kick 4003 before calls and on periodic review; expiry/generation kick 4001', async t => {
   const f = await fixture(t, { timing: { review: 25 } });
-  for (const change of [() => f.config.desktop.allow = [], () => f.config.desktop.enabled = false, () => f.users.splice(0, 1)]) {
-    f.config.desktop.enabled = true; f.config.desktop.allow = ['*']; f.users.splice(0, f.users.length, person, other);
+  for (const change of [() => f.config.desktop.allow = [], () => f.config.desktop.enabled = false,
+    () => { delete f.config.desktop; }, () => f.users.splice(0, 1)]) {
+    f.config.desktop = { enabled: true, allow: ['*'] }; f.users.splice(0, f.users.length, person, other);
     const c = await connect(f.wsUrl); change(); code(await f.call(), 'DESKTOP_NOT_ADMITTED'); assert.equal((await c.closed).code, 4003);
   }
   f.users.splice(0, f.users.length, person, other); f.config.desktop.allow = ['*']; f.config.desktop.enabled = true;
@@ -460,7 +484,7 @@ test('concurrency limits are four per device and eight per user; 4 MiB frames fa
 
 test('offline MCP handshake, notifications, schemas, auth isolation, errors, HTTP limits and Docker token fallback', async t => {
   const f = await fixture(t);
-  for (const [method, check] of [['initialize', r => assert.equal(r.protocolVersion, '2025-03-26')], ['ping', r => assert.deepEqual(r, {})], ['tools/list', r => { assert.equal(r.tools.length, 11); assert.equal(r.tools[2].inputSchema.properties.max_bytes.maximum, 262144); }]]) {
+  for (const [method, check] of [['initialize', r => assert.equal(r.protocolVersion, '2025-03-26')], ['ping', r => assert.deepEqual(r, {})], ['tools/list', r => { assert.equal(r.tools.length, 12); assert.equal(r.tools[2].inputSchema.properties.max_bytes.maximum, 262144); }]]) {
     const response = await f.mcp({ jsonrpc: '2.0', id: 1, method }); assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'no-store'); assert.equal(response.headers.get('x-content-type-options'), 'nosniff'); check((await response.json()).result);
   }
   for (const method of ['notifications/initialized', 'notifications/test']) { const response = await f.mcp({ jsonrpc: '2.0', method }); assert.equal(response.status, 202); assert.equal(await response.text(), ''); }
@@ -469,7 +493,8 @@ test('offline MCP handshake, notifications, schemas, auth isolation, errors, HTT
   for (const [body, expected] of [['{bad', -32700], [{ method: 'ping' }, -32600], [{ jsonrpc: '2.0', method: 'absent', id: 1 }, -32601]]) assert.equal((await (await f.mcp(body)).json()).error.code, expected);
   assert.equal((await f.mcp('x'.repeat(3145729))).status, 413);
   f.config.desktop.enabled = false;
-  code((await (await f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_list_devices' } })).json()).result, 'DESKTOP_NOT_ADMITTED');
+  const disabled = await f.mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_list_devices' } });
+  assert.equal(disabled.status, 403); assert.equal((await disabled.json()).error, 'desktop_not_admitted');
   assert.equal(f.published.length, 2);
   for (const [, files] of f.published) { assert.equal(files[0].path, '.zp-market-token'); assert.equal(files[0].mode, 0o600); assert.ok(files[0].content.startsWith('zpd.')); }
 });
@@ -514,7 +539,10 @@ const server = servers.get(3090);
 let status;
 await server.listeners('request')[0]({ method: 'POST', url: '/desktop-mcp', headers: { host: 'workspace.example.test' } }, { writeHead(code) { status = code; }, end() {} });
 assert.equal(status, 404);
-assert.equal(servers.has(3091), ${enabled});
+// The internal listener is mounted for the gateway lifetime so a live policy
+// reload can enable desktop MCP after a disabled startup. Requests still fail
+// closed while the policy is disabled.
+assert.equal(servers.has(3091), true);
 const upgrade = server.listeners('upgrade')[0];
 for (const [headers, expected] of [
   [{}, ${enabled ? 400 : 404}],
@@ -565,6 +593,25 @@ async function updateState(client, fields) {
   const pong = once(client.ws, 'pong'); client.ws.ping(); await pong;
 }
 const stage3 = { capabilities: ['fs.read', 'fs.write', 'desktop.control'], allowedRoots: ['/documents', '/readonly', '/other'], writableRoots: ['/documents', '/other'] };
+
+test('desktop command routing enforces capability, writable cwd, single-flight and deadline', async t => {
+  const f = await fixture(t), commandHello = { ...stage3, capabilities: [...stage3.capabilities, 'cmd.exec'] };
+  const c = await connect(f.wsUrl, { hello: commandHello });
+  const devices = async () => data(await f.call({}, person, 'desktop_list_devices')).devices[0];
+  assert.equal((await devices()).command_exec_enabled, true);
+  const args = { cwd: '/documents', command: 'cmake', args: [], timeout_seconds: 3 };
+  const first = f.call(args, person, 'desktop_run_command');
+  const req = await c.next(); assert.equal(req.timeoutMs, 93000); assert.deepEqual(req.params, { name: 'desktop_run_command', arguments: args });
+  code(await f.call(args, person, 'desktop_run_command'), 'CONCURRENCY_LIMIT_EXCEEDED');
+  c.send({ type: 'rpc_res', reqId: req.reqId, ok: true, data: { exit_code: 0, command: '/usr/bin/cmake', cwd: '/documents' } });
+  assert.equal((await first).isError, false);
+
+  await updateState(c, { capabilities: stage3.capabilities });
+  code(await f.call(args, person, 'desktop_run_command'), 'COMMAND_EXEC_DISABLED');
+  await updateState(c, commandHello);
+  code(await f.call({ ...args, cwd: '/readonly' }, person, 'desktop_run_command'), 'WRITE_ACCESS_DISABLED');
+  assert.equal((await devices()).command_exec_enabled, true);
+});
 
 test('stage 2 compatibility and runtime capability/root updates take effect without reconnecting', async t => {
   const f = await fixture(t), c = await connect(f.wsUrl);

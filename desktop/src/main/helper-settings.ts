@@ -20,8 +20,8 @@ function atomic(file: string, value: string) {
 function cleanName(name: string) {
   return name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, 128).replace(/[\uD800-\uDBFF]$/, '') || 'WorkPartner Desktop';
 }
-type Config = { deviceName: string; allowedRoots: string[]; writableRoots: string[]; grants: RootGrant[]; preferred: boolean; paused: boolean; desktopControlEnabled: boolean };
-export type AccountSettings = { grants: RootGrant[]; preferred: boolean; desktopControlEnabled: boolean };
+type Config = { deviceName: string; allowedRoots: string[]; writableRoots: string[]; grants: RootGrant[]; preferred: boolean; paused: boolean; desktopControlEnabled: boolean; commandExecEnabled: boolean };
+export type AccountSettings = { grants: RootGrant[]; preferred: boolean; desktopControlEnabled: boolean; commandExecEnabled: boolean };
 type StoredSettings = { deviceName: string; paused: boolean; accounts: Record<string, AccountSettings> };
 export class HelperSettings {
   readonly deviceId: string;
@@ -57,7 +57,8 @@ export class HelperSettings {
             } catch { /* Ignore malformed grants. */ }
           }
           this.config.accounts[key] = { grants, preferred: 'preferred' in profile && profile.preferred === true,
-            desktopControlEnabled: 'desktopControlEnabled' in profile && profile.desktopControlEnabled === true };
+            desktopControlEnabled: 'desktopControlEnabled' in profile && profile.desktopControlEnabled === true,
+            commandExecEnabled: 'commandExecEnabled' in profile && profile.commandExecEnabled === true };
         }
       } catch { /* Fail closed on malformed configuration. */ }
     } else atomic(this.file, JSON.stringify(this.config));
@@ -67,18 +68,18 @@ export class HelperSettings {
     if (key !== this.account) {
       this.accountEpoch++;
       // Logging out / switching accounts never silently re-arms desktop input.
-      for (const profile of Object.values(this.config.accounts)) profile.desktopControlEnabled = false;
+      for (const profile of Object.values(this.config.accounts)) { profile.desktopControlEnabled = false; profile.commandExecEnabled = false; }
     }
     this.account = key;
   }
   private profile(): AccountSettings {
-    return (this.account && this.config.accounts[this.account]) || { grants: [], preferred: false, desktopControlEnabled: false };
+    return (this.account && this.config.accounts[this.account]) || { grants: [], preferred: false, desktopControlEnabled: false, commandExecEnabled: false };
   }
   grants() { return this.profile().grants.map(grant => ({ ...grant })); }
   snapshot(): Config {
     const { deviceName, paused } = this.config;
-    const { grants, preferred, desktopControlEnabled } = this.profile();
-    return { deviceName, paused, preferred, desktopControlEnabled, grants: this.grants(), allowedRoots: grants.map(g => g.path), writableRoots: this.writableRoots() };
+    const { grants, preferred, desktopControlEnabled, commandExecEnabled } = this.profile();
+    return { deviceName, paused, preferred, desktopControlEnabled, commandExecEnabled, grants: this.grants(), allowedRoots: grants.map(g => g.path), writableRoots: this.writableRoots() };
   }
   private saveProfile(change: Partial<AccountSettings>) {
     if (!this.account) fail('PATH_NOT_ALLOWED');
@@ -112,6 +113,14 @@ export class HelperSettings {
     try { this.saveProfile({ desktopControlEnabled: enabled }); }
     catch (error) {
       if (!enabled && this.account) { this.config.accounts[this.account] = { ...this.profile(), desktopControlEnabled: false }; this.changed(); }
+      throw error;
+    }
+  }
+  setCommandExecEnabled(enabled: boolean) {
+    if (typeof enabled !== 'boolean') fail('INVALID_PARAMS');
+    try { this.saveProfile({ commandExecEnabled: enabled }); }
+    catch (error) {
+      if (!enabled && this.account) { this.config.accounts[this.account] = { ...this.profile(), commandExecEnabled: false }; this.changed(); }
       throw error;
     }
   }

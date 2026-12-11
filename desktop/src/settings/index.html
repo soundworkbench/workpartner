@@ -52,6 +52,14 @@
       <p id="unsupportedControl" class="padded" hidden>Windows 桌面操控即将支持，当前授权文件夹读写删已可用。</p>
       <div class="stop-hint split"><p><strong>随时急停：<kbd>Option + Shift + Esc</kbd></strong><br>立即中断操控并关闭总开关，重新开启需由本人操作。</p><button id="emergencyStop" class="stop-button" hidden>一键急停</button></div>
     </section>
+    <section class="card" aria-labelledby="commandTitle">
+      <div class="section-head split">
+        <div><div class="row"><h2 id="commandTitle">本机命令执行</h2><span id="commandStatus" class="badge" role="status">已关闭（默认）</span></div>
+        <p id="commandHint">允许在可读写授权目录内运行本机程序。每次执行都会弹出系统确认框。</p></div>
+        <input id="commandExec" type="checkbox" role="switch" aria-labelledby="commandTitle" aria-describedby="commandHint">
+      </div>
+      <p class="guardrail">命令不会经过 Shell；请只开启你信任的工作目录和构建工具。命令执行可访问本机命令行可达路径，建议仅在信任任务时临时开启。</p>
+    </section>
     <section class="card padded split">
       <div><label for="preferred"><strong>设为首选设备</strong></label>
       <p id="preferenceHint">多台电脑同时在线时，AI 优先访问首选设备。未设置首选时，使用最近活跃的设备。</p></div>
