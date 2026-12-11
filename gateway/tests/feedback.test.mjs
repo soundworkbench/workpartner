@@ -47,6 +47,7 @@ test('serial atomic storage, seq, persistence and rollback after failed rename',
   const f = fixture(t);
   const items = await Promise.all([f.create(), f.create()]);
   assert.deepEqual(items.map(i => i.no), [1, 2]);
+  assert.equal(items[0].url, `${origin}/?wp-feedback=${items[0].id}`);
   assert.deepEqual(items.map(i => i.seq), [1, 2]);
   const route = `${base}/items/${items[0].id}/comments`;
   const comment = await f.request(route, { method: 'POST', body: { text: '补充' } });
