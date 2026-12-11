@@ -153,7 +153,7 @@ const desktopAuth = createDesktopAuth({ organization, organizationData, users, s
   keyFor: modelKeyFor, keyFile: modelKeyFile, sessionKey: SESSION_KEY, onRevoke: unionId => desktopRelay?.revoke(unionId) });
 const desktopRelay = organizationData().desktop?.enabled === true
   ? createDesktopRelay({ desktopAuth, migration, allowedHost: allowedGatewayHost }) : undefined;
-let feedback, myKey, voice, feishuBot, aiScore; // Preview callbacks run per request after feature initialization.
+let feedback, myKey, voice, feishuBot, aiScore, effort; // Preview callbacks run per request after feature initialization.
 const services = await createGatewayServices({ extraClient: user => (user ? guidHideGuardClient() : '') + (feedback?.clientFor(user) || '') + (myKey?.clientFor(user) || '')
   + (voice?.clientFor(user) || '')
   + (feishuBot?.clientFor(user) || '') + (aiScore?.clientFor(user) || ''), dataTools, desktopRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
@@ -171,6 +171,7 @@ import { createDesktopAuth } from './desktop-auth.mjs';
 import { createVoice } from './voice.mjs';
 import { createFeishuBot } from './feishu-bot.mjs';
 import { createFeishuModel } from './feishu-model.mjs';
+import { createEffort } from './effort.mjs';
 voice = createVoice({ organization, organizationData, authenticate: req => userFor(req).user });
 feedback = organization.features.feedback ? createFeedback({ organization, organizationData,
   authenticate: req => userFor(req).user, tokenAuthenticate: req => tokenUser(req, SESSION_KEY, users()),
@@ -200,6 +201,7 @@ aiScore?.startScheduler();
 const feishuModel = createFeishuModel({ organization, organizationData,
   authenticate: req => userFor(req).user, keyFor: modelKeyFor, runtime,
 });
+effort = createEffort({ organization, authenticate: req => userFor(req).user, runtime });
 
 function sessionOf(req) {
   const [data, mac] = String(cookieOf(req, "wp_sid") || legacy?.sessionCookieNames?.map(name => cookieOf(req, name)).find(Boolean) || "").split(".");
@@ -420,6 +422,7 @@ const server = http.createServer(async (req, res) => {
     if (await voice(req, res, url)) return;
     if (await feishuBot(req, res, url)) return;
     if (await feishuModel(req, res, url)) return;
+    if (await effort(req, res, url)) return;
     if (aiScore && await aiScore(req, res, url)) return;
     if (url.pathname === "/_wp/logout") {
       res.setHeader("set-cookie", [...new Set(["wp_sid", ...(legacy?.sessionCookieNames || [])])].map(name => `${name}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`));

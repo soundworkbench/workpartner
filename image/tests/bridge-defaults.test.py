@@ -90,6 +90,60 @@ class BridgeDefaultsTest(unittest.TestCase):
             self.assertEqual(list(bridge.template_upgrades(config, template, upgrades)),
                              [(('projects', 0, 'agent', 'options'), 'other', 'new')])
 
+    def test_effort_marker_follows_default_once_then_preserves_user_choice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / 'config.toml'
+            target.write_bytes(self.old_config())
+            # A config without a marker still follows the organization's new default.
+            self.assertTrue(bridge.migrate(target, ENV['PARTNER_BRIDGE_MODEL'], 'medium'))
+            self.assertEqual(tomllib.loads(target.read_text())['projects'][0]['agent']['options']['reasoning_effort'], 'medium')
+            marker = root / bridge.EFFORT_MARKER
+            self.assertEqual(json.loads(marker.read_text()), {'effort': 'medium'})
+
+            # The bridge command records an explicit low choice in the marker.
+            env = dict(os.environ, WP_CC_CONNECT_DIR=str(root))
+            result = subprocess.run(['python3', '-I', str(ROOT / 'bin/wp-bridge-model.py'), 'effort-set', 'low'],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(tomllib.loads(target.read_text())['projects'][0]['agent']['options']['reasoning_effort'], 'low')
+            # A later organization default change must not bounce the user back.
+            self.assertFalse(bridge.migrate(target, ENV['PARTNER_BRIDGE_MODEL'], 'high'))
+            self.assertEqual(tomllib.loads(target.read_text())['projects'][0]['agent']['options']['reasoning_effort'], 'low')
+            self.assertEqual(json.loads(marker.read_text())['user_effort'], 'low')
+
+            # Organization defaults are restricted to the three supported options.
+            with self.assertRaises(ValueError):
+                bridge.migrate(target, ENV['PARTNER_BRIDGE_MODEL'], 'xhigh')
+
+    def test_marker_only_update_does_not_report_a_configuration_migration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'config.toml'
+            target.write_bytes(self.template().replace(b'__CLAUDE_MODEL__', b'fixture-claude').replace(b'__EFFORT__', b'high'))
+            self.assertTrue(bridge.migrate(target, 'fixture-claude', 'high'))
+            (Path(directory) / bridge.EFFORT_MARKER).write_text(json.dumps({'effort': 'low'}))
+            self.assertFalse(bridge.migrate(target, 'fixture-claude', 'high'))
+            self.assertEqual(json.loads((Path(directory) / bridge.EFFORT_MARKER).read_text()), {'effort': 'high'})
+
+    def test_bridge_effort_set_rejects_legacy_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); (root / 'data' / 'run').mkdir(parents=True)
+            (root / 'config.toml').write_bytes(self.template().replace(b'__CLAUDE_MODEL__', b'fixture-claude').replace(b'__EFFORT__', b'medium'))
+            result = subprocess.run(['python3', '-I', str(ROOT / 'bin/wp-bridge-model.py'), 'effort-set', 'xhigh'],
+                                    env=dict(os.environ, WP_CC_CONNECT_DIR=str(root)), capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(tomllib.loads((root / 'config.toml').read_text())['projects'][0]['agent']['options']['reasoning_effort'], 'medium')
+
+    def test_administrator_migration_rejects_effort_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'config.toml'
+            config.write_bytes(self.old_config())
+            result = subprocess.run(['python3', '-I', '-B', str(ROOT.parent / 'tools/migrate-bridge.py'), str(config),
+                                     '--model', ENV['PARTNER_BRIDGE_MODEL'], '--effort', 'xhigh'],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(config.read_bytes(), self.old_config())
+
     def template(self):
         return (ROOT / 'home/cc-connect-feishu.toml').read_bytes()
 

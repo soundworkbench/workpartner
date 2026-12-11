@@ -13,7 +13,7 @@ import { PROFILE } from '../my-key.mjs';
 
 const ORIGIN = 'https://workspace.example.test', API = '/_wp/api/model';
 const feishu = [
-  { name: 'Large', key: 'vendor/large' },
+  { name: 'Large', key: 'vendor/large', fast: true },
   { name: 'Other', key: 'other/model' },
   { name: 'Trial', key: 'trial/deep/model', only: ['tang'] },
 ];
@@ -28,7 +28,7 @@ function organization(t, model) {
 
 test('each person receives the entries open to them, and the image keeps the injected list as is', t => {
   const org = organization(t, { catalog: { feishu } });
-  const open = [{ name: 'Large', key: 'vendor/large' }, { name: 'Other', key: 'other/model' }];
+  const open = [{ name: 'Large', key: 'vendor/large', fast: true }, { name: 'Other', key: 'other/model' }];
   assert.deepEqual(nextModelConfig(org.data(), {}, 'other').catalog.feishu, open);
   const tang = nextModelConfig(org.data(), {}, 'tang');
   assert.deepEqual(tang.catalog.feishu, [...open, { name: 'Trial', key: 'trial/deep/model' }]);
@@ -63,8 +63,8 @@ test('key ids match exactly or by a trailing wildcard', () => {
   assert.equal(keyAllows(['mp-q/vendor/large'], 'other/large'), false);
 });
 
-async function fixture(t) {
-  const state = { models: [{ id: 'other/*' }, { id: 'trial/deep/model' }], current: 'other/model', profile: true, calls: [] };
+async function fixture(t, { legacyEffort = false, effort = 'medium' } = {}) {
+  const state = { models: [{ id: 'vendor/large' }, { id: 'other/*' }, { id: 'trial/deep/model' }], current: 'other/model', effort, legacyEffort, profile: true, calls: [] };
   const upstream = http.createServer((req, res) => {
     state.authorization = req.headers.authorization;
     if (req.url !== '/v1' + PROFILE || !state.profile) { res.writeHead(500); return res.end('{}'); }
@@ -80,7 +80,8 @@ async function fixture(t) {
     keyFor: user => `key-${user.slug}\n`,
     runtime: { exec: async (slug, command, options) => {
       state.calls.push({ slug, command, options });
-      if (command[2] === 'get') return { exitCode: 0, stdout: JSON.stringify({ ok: true, model: state.current }) };
+      if (command[2] === 'get') return { exitCode: 0, stdout: JSON.stringify({ ok: true, model: state.current, ...(state.legacyEffort ? {} : { effort: state.effort }) }) };
+      if (command[2] === 'effort-set') { state.effort = command[3]; return { exitCode: 0, stdout: JSON.stringify({ ok: true, effort: state.effort }) }; }
       state.current = command[3];
       return { exitCode: 0, stdout: '{"ok":true}' };
     } },
@@ -101,10 +102,10 @@ const post = model => ({ method: 'POST', headers: { origin: ORIGIN, 'content-typ
 
 test('the list keeps entries open to the person and allowed by their key, with the current model', async t => {
   const f = await fixture(t);
-  assert.deepEqual((await f.request(API)).data, { models: [{ name: 'Other', key: 'other/model' }, { name: 'Trial', key: 'trial/deep/model' }], current: 'other/model' });
+  assert.deepEqual((await f.request(API)).data, { models: [{ name: 'Large', key: 'vendor/large', fast: true }, { name: 'Other', key: 'other/model' }, { name: 'Trial', key: 'trial/deep/model' }], current: 'other/model', effort: 'medium' });
   assert.equal(f.state.authorization, 'Bearer key-tang');
   assert.deepEqual(f.state.calls[0], { slug: 'tang', command: ['python3', '/opt/workpartner/bin/wp-bridge-model.py', 'get'], options: { user: '1001', timeout: 10000, maxOutputBytes: 65536 } });
-  assert.deepEqual((await f.request(API, { who: 'other' })).data.models, [{ name: 'Other', key: 'other/model' }]);
+  assert.deepEqual((await f.request(API, { who: 'other' })).data.models, [{ name: 'Large', key: 'vendor/large', fast: true }, { name: 'Other', key: 'other/model' }]);
   // Editing the organization file takes effect on the next request.
   f.org.write({ catalog: { feishu: [feishu[1]] } });
   assert.deepEqual((await f.request(API)).data.models, [{ name: 'Other', key: 'other/model' }]);
@@ -117,7 +118,7 @@ test('the list keeps entries open to the person and allowed by their key, with t
 
 test('switching accepts only a visible model from the same origin and goes through the bridge', async t => {
   const f = await fixture(t);
-  assert.equal((await f.request(API, { ...post('vendor/large') })).status, 400);
+  assert.equal((await f.request(API, { ...post('vendor/hidden') })).status, 400);
   assert.equal((await f.request(API, { ...post('trial/deep/model'), who: 'other' })).status, 400);
   assert.equal((await f.request(API, { ...post('trial/deep/model'), headers: { origin: 'https://evil.example.test', 'content-type': 'application/json' } })).status, 403);
   assert.equal((await f.request(API, { ...post('trial/deep/model'), who: 'nobody' })).status, 401);
@@ -125,6 +126,18 @@ test('switching accepts only a visible model from the same origin and goes throu
   assert.deepEqual((await f.request(API, post('trial/deep/model'))).data, { current: 'trial/deep/model' });
   assert.deepEqual(f.state.calls.at(-1).command, ['python3', '/opt/workpartner/bin/wp-bridge-model.py', 'set', 'trial/deep/model']);
   assert.equal((await f.request(API)).data.current, 'trial/deep/model');
+});
+
+test('effort GET/POST is supported and legacy bridge output degrades without a selected option', async t => {
+  const f = await fixture(t, { effort: 'high' });
+  assert.deepEqual((await f.request(API)).data, { models: [{ name: 'Large', key: 'vendor/large', fast: true }, { name: 'Other', key: 'other/model' }, { name: 'Trial', key: 'trial/deep/model' }], current: 'other/model', effort: 'high' });
+  assert.deepEqual((await f.request(API, { method: 'POST', headers: { origin: ORIGIN, 'content-type': 'application/json' }, body: JSON.stringify({ effort: 'low' }) })).data, { effort: 'low' });
+  assert.equal(f.state.effort, 'low');
+  assert.equal((await f.request(API, { method: 'POST', headers: { origin: ORIGIN, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'x', effort: 'low' }) })).status, 400);
+  for (const effort of ['xhigh', '', 1]) assert.equal((await f.request(API, { method: 'POST', headers: { origin: ORIGIN, 'content-type': 'application/json' }, body: JSON.stringify({ effort }) })).status, 400);
+  const old = await fixture(t, { legacyEffort: true });
+  const response = await old.request(API);
+  assert.deepEqual(response.data, { models: [{ name: 'Large', key: 'vendor/large', fast: true }, { name: 'Other', key: 'other/model' }, { name: 'Trial', key: 'trial/deep/model' }], current: 'other/model' });
 });
 
 test('the page asks for login first and is served to listed people', async t => {
@@ -137,6 +150,9 @@ test('the page asks for login first and is served to listed people', async t => 
   assert.match(page.headers['content-type'], /^text\/html/);
   assert.match(page.raw, /<h1>模型<\/h1>/);
   assert.match(page.raw, /width=device-width/);
+  // The initial page marks only catalog entries explicitly flagged as fast.
+  assert.match(page.raw, />Large  快<\/button>/);
+  assert.doesNotMatch(page.raw, />Other  快<\/button>/);
   assert.equal(await createFeishuModel({ organization: { server: { publicOrigin: ORIGIN }, model: {} },
     organizationData: () => ({}), authenticate: () => null })({}, {}, new URL('/_wp/other', ORIGIN)), false);
 });

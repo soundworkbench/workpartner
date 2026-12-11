@@ -24,13 +24,13 @@ const suite = createSuite('model-picker', async s => {
   s.main = await s.harness.startGateway('model-picker', { feedback: false });
 });
 
-async function setupPicker(page, { hasClaude = true, convBackend = 'codex', mobile = false, dark = false } = {}) {
+async function setupPicker(page, { hasClaude = true, convBackend = 'codex', initialEffort = 'medium', mobile = false, dark = false } = {}) {
   const puts = [];
   const models = hasClaude
     ? ['codex/gpt-6.2-sol', 'codex/gpt-6.1-sol', 'codex/gpt-6.2-astra', 'claude/claude-opus-5-5', 'claude/claude-sonnet-5-5', 'claude/claude-haiku-5-5']
     : ['codex/gpt-6.2-sol', 'codex/gpt-6.1-sol', 'codex/gpt-6.2-astra'];
   let convModel = convBackend === 'claude' ? 'claude-opus-5-5' : 'gpt-6.1-sol';
-  let convEffort = 'medium';
+  let convEffort = initialEffort;
   const convOptions = () => [
     { id: 'model', category: 'model', current_value: convModel,
       options: MODEL_CONFIG.catalog[convBackend].map(m => ({ value: m.id, name: m.name })) },
@@ -148,8 +148,10 @@ test('home hides top backend bar, shows grouped menu, and switches backend and e
     assert.match(afterSwitch.text, /Sonnet 5\.5/);
 
     await page.click('.wp-pick-btn');
-    await page.click('.wp-pick-eff-opt:has-text("高")');
-    await page.waitForFunction(() => (document.querySelector('.wp-pick-btn .wp-pick-effort')?.textContent || '') === '高');
+    const efforts = await page.locator('.wp-pick-eff-opt').allTextContents();
+    assert.deepEqual(efforts.map(s => s.trim()), ['快速', '标准', '深度']);
+    await page.click('.wp-pick-eff-opt:has-text("深度")');
+    await page.waitForFunction(() => (document.querySelector('.wp-pick-btn .wp-pick-effort')?.textContent || '') === '深度');
     assert.deepEqual(log.pageErrors, []);
   });
 });
@@ -157,10 +159,13 @@ test('home hides top backend bar, shows grouped menu, and switches backend and e
 test('conversation locks other backend with new-chat hint and updates current model via API', LONG, async () => {
   suite.harness.use(suite.main);
   await suite.session('conv-desktop', { viewport: DESKTOP, route: null }, async ({ page, log }) => {
-    const { puts } = await setupPicker(page, { hasClaude: true, convBackend: 'codex' });
+    const { puts } = await setupPicker(page, { hasClaude: true, convBackend: 'codex', initialEffort: 'xhigh' });
     await mountAndWait(page, '#/conversation/c1');
     await page.click('.wp-pick-btn');
     await page.waitForSelector('.wp-pick-model-menu');
+    const effortOptions = await page.locator('.wp-pick-eff-opt').allTextContents();
+    assert.deepEqual(effortOptions.map(s => s.trim()), ['快速', '标准', '深度']);
+    assert.equal(await page.locator('.wp-pick-eff-opt.is-selected').textContent(), '深度');
     const locked = await page.evaluate(() => {
       const grp = document.querySelector('.wp-pick-group[data-backend="claude"]');
       const items = [...grp.querySelectorAll('.wp-pick-item')];
@@ -183,6 +188,19 @@ test('conversation locks other backend with new-chat hint and updates current mo
     await page.click('.wp-pick-group[data-backend="claude"] .wp-pick-lock-hint');
     await page.waitForFunction(() => location.hash === '#/guid' && document.querySelector('[data-assistant-selected="true"]')?.dataset.assistantBackend === 'claude');
     assert.equal(await page.locator('.wp-pick-btn img.wp-pick-icon').getAttribute('src'), '/assets/wp-agents/claude.svg');
+    assert.deepEqual(log.pageErrors, []);
+  });
+});
+
+test('legacy Claude max effort is displayed as deep in the three-option menu', LONG, async () => {
+  suite.harness.use(suite.main);
+  await suite.session('legacy-max', { viewport: DESKTOP, route: null }, async ({ page, log }) => {
+    await setupPicker(page, { hasClaude: true, convBackend: 'claude', initialEffort: 'max' });
+    await mountAndWait(page, '#/conversation/c1');
+    await page.click('.wp-pick-btn');
+    await page.waitForSelector('.wp-pick-model-menu');
+    assert.deepEqual((await page.locator('.wp-pick-eff-opt').allTextContents()).map(s => s.trim()), ['快速', '标准', '深度']);
+    assert.equal(await page.locator('.wp-pick-eff-opt.is-selected').textContent(), '深度');
     assert.deepEqual(log.pageErrors, []);
   });
 });
