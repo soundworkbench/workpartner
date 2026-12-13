@@ -355,17 +355,18 @@
   // 免确认模式按智能体取 AionUi 自己登记的值（Claude Code 是 bypassPermissions，Codex 是 agent-full-access）。
   var WORKDIR = '__WP_WORKDIR__', PERM = '__WP_PERMISSION__';
   var rawFetch = window.fetch;
-  var MODELS = {}, SAME_MODEL = {};
+  var MODELS = {}, SAME_MODEL = { codex: {}, claude: {} }, modelSettingsLoaded = false, modelConfigLoaded = false;
   function sameModel(backend, id) { return (SAME_MODEL[backend] || {})[id] || id; }
   function applyModelConfig(config) {
-    MODELS = config.catalog;
+    modelConfigLoaded = true;
+    MODELS = config.catalog || {};
     SAME_MODEL = { codex: {}, claude: {} };
     ['codex', 'claude'].forEach(function (backend) {
       (MODELS[backend] || []).forEach(function (m) {
         SAME_MODEL[backend][m.key] = m.id;
         (m.also || []).forEach(function (alias) { SAME_MODEL[backend][alias] = m.id; });
       });
-      var model = config.defaults[backend];
+      var model = (config.defaults || {})[backend];
       SAME_MODEL[backend]['default'] = SAME_MODEL[backend][model] || model;
     });
   }
@@ -379,7 +380,6 @@
       if (Array.isArray(d['wp.models'])) keyModels = d['wp.models'];
       if (Array.isArray(d['assistants.enabledOrder'])) {
         enabledOrder = d['assistants.enabledOrder'];
-        if (enabledOrder.length) agentInfo();
       }
       if (!effortFromApi && d['wp.effort'] && typeof d['wp.effort'] === 'object') {
         engineEffort = d['wp.effort'];
@@ -389,8 +389,8 @@
       ['codex', 'claude'].forEach(function (backend) {
         if (engineModels[backend]) SAME_MODEL[backend]['default'] = sameModel(backend, engineModels[backend]);
       });
-      schedule();
-    }).catch(function () {});
+      if (enabledOrder && enabledOrder.length) return agentInfoWithTimeout();
+    }).catch(function () {}).then(function () { modelSettingsLoaded = true; schedule(); });
   rawFetch.call(window, '/_wp/api/effort', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
     var value = canonicalEffort(j && j.effort); if (!value) return;
     effortFromApi = value;
@@ -398,40 +398,52 @@
     try { ['codex', 'claude'].forEach(function (backend) { var p = homeChosen(backend); p.effort = value; localStorage.setItem('wp_pick2_' + backend, JSON.stringify(p)); }); } catch (e) {}
     schedule();
   }).catch(function () {});
-  function keyAllowsBackend(backend) {
-    if (!Array.isArray(keyModels)) return true;
-    var catalog = MODELS[backend] || [];
-    if (catalog.some(function (m) { return keyModels.indexOf(m.key) >= 0; })) return true;
-    return backend === 'claude' && keyModels.some(function (k) { return /^claude(?:[\/-]|$)/i.test(String(k)); });
+  function modelNames(id, backend) {
+    // Only bare family names gain a canonical prefix; explicit provider paths
+    // must not acquire permissions from another provider with the same basename.
+    if (id.indexOf('/') >= 0) return [id];
+    var names = [id];
+    if (id.indexOf('claude-') === 0) names.push('claude/' + id);
+    if (id.indexOf('gpt-') === 0) names.push('codex/' + id);
+    if (backend) names.push(backend + '/' + id);
+    return names;
   }
-  function enabledOrderAllowsClaude() {
-    if (!Array.isArray(enabledOrder) || !enabledOrder.length) return true;
-    if (enabledOrder.some(function (id) { return /claude/i.test(String(id)); })) return true;
+  function keyPatterns(id) {
+    var match = /^mp-([^/]+)\/\*$/.exec(id);
+    return match ? [id, match[1] + '/*'] : [id];
+  }
+  function keyAllowsModel(model, backend) {
+    return !Array.isArray(keyModels) || keyPatterns(model.key).some(function (pattern) {
+      return modelNames(pattern, backend).some(function (name) {
+        return keyModels.some(function (id) { return id === name || (id.slice(-1) === '*' && name.indexOf(id.slice(0, -1)) === 0); });
+      });
+    });
+  }
+  function enabledOrderAllows(backend) {
+    if (!Array.isArray(enabledOrder)) return true;
+    if (!enabledOrder.length) return false;
     if (!agentMap) return null;
     var known = enabledOrder.filter(function (id) { return !!agentMap[String(id).replace(/^bare:/, '')]; });
     if (!known.length) return null;
-    return known.some(function (id) { return agentMap[String(id).replace(/^bare:/, '')].backend === 'claude'; });
+    return known.some(function (id) { return agentMap[String(id).replace(/^bare:/, '')].backend === backend; });
   }
-  function hasClaudeAccess() {
-    if (!(MODELS.claude && MODELS.claude.length)) return false;
+  function hasBackendAccess(backend) {
+    if (backend !== 'codex' && backend !== 'claude') return false;
+    if (modelConfigLoaded && !(MODELS[backend] || []).some(function (m) { return keyAllowsModel(m, backend); })) return false;
+    if (enabledOrderAllows(backend) === false) return false;
     var homeBtns = document.querySelectorAll('[data-assistant-backend]');
-    if (homeBtns.length) return !!document.querySelector('[data-assistant-backend="claude"]');
-    if (enabledOrderAllowsClaude() === false) return false;
-    return keyAllowsBackend('claude');
+    return !homeBtns.length || !!document.querySelector('[data-assistant-backend="' + backend + '"]');
   }
+  function availableBackends() { return ['codex', 'claude'].filter(hasBackendAccess); }
   // 菜单里的模型：[{id: 显示和打勾用的模型, value: 切换时发给对话的值, name}]。当前模型始终在列表里。
   function modelsFor(backend, values, current) {
-    var cur = current ? sameModel(backend, current) : null, list = [], available = [], matched = false;
+    var cur = current ? sameModel(backend, current) : null, list = [];
     (MODELS[backend] || []).forEach(function (m) {
       var value = values ? [m.id].concat(m.also || []).filter(function (v) { return values.indexOf(v) >= 0; })[0] : m.id;
-      var usable = value && (!keyModels || keyModels.indexOf(m.key) >= 0);
+      var usable = value && keyAllowsModel(m, backend);
       var item = { id: m.id, value: value || m.id, name: m.name, fast: m.fast === true };
-      if (value || m.id === cur) available.push(item);
-      if (usable) matched = true;
       if (usable || m.id === cur) list.push(item);
     });
-    // An unmatched permission list must not erase the engine's available catalog.
-    if (!matched) list = available;
     if (cur && !list.some(function (m) { return m.id === cur; })) list.unshift({ id: cur, value: current, name: current });
     return list;
   }
@@ -492,7 +504,7 @@
     var b = (c.extra && c.extra.backend) || (c.assistant && c.assistant.backend);
     if (b) x.backend = b;
     if (c.extra && c.extra.thought_level) x.effort = canonicalEffort(c.extra.thought_level);   // 新建时写进去的推理强度
-    if (c.extra && c.extra.current_model_id) x.model = c.extra.current_model_id;
+    if (c.extra && (c.extra.current_model_id || c.extra.model)) x.model = c.extra.current_model_id || c.extra.model;
   }
   function renamedResponse(r) {
     if (!/json/.test(r.headers.get('content-type') || '')) return r;
@@ -514,6 +526,20 @@
     }).catch(function () { agents = null; return {}; });
     return agents;
   }
+  function agentInfoWithTimeout() {
+    var timer;
+    var pending = agentInfo();
+    var timeout = new Promise(function (resolve) {
+      timer = setTimeout(function () { resolve({}); }, 5000);
+    });
+    return Promise.race([pending, timeout]).then(function (value) {
+      clearTimeout(timer);
+      return value;
+    }, function (error) {
+      clearTimeout(timer);
+      throw error;
+    });
+  }
   function remembered(id) {   // AionUi 自己唤起对话时返回的当前选项也记下来
     return function (r) {
       r.clone().json().then(function (j) { var d = j.data || j; if (d && d.config_options) { conv(id).options = d.config_options; schedule(); } }).catch(function () {});
@@ -533,7 +559,7 @@
     if (ens) return rawFetch.call(this, input, init).then(remembered(ens[1]));
     // 定时任务由服务端起对话，不经过下面新建对话的改写：在任务的 agent_config 里写工作目录，免确认模式没有时补上
     if ((method === 'POST' || method === 'PUT') && /\/api\/cron\/jobs(\/[\w-]+)?(\?|$)/.test(url) && init && typeof init.body === 'string') {
-      return agentInfo().then(function (ids) {
+      return agentInfoWithTimeout().then(function (ids) {
         try {
           var b = JSON.parse(init.body), c = b.agent_config;
           if (c) {
@@ -548,7 +574,7 @@
     if (!(method === 'POST' && /\/api\/conversations(\?|$)/.test(url) && init && typeof init.body === 'string')) return rawFetch.call(this, input, init);
     var projectDraft = document.querySelector('[data-testid="guid-input"]')?.value || '';
     ghostPosted = true;
-    return modelSettingsReady.then(agentInfo).then(function (ids) {
+    return modelSettingsReady.then(agentInfoWithTimeout).then(function (ids) {
       try {
         var b = JSON.parse(init.body);
         b.extra = b.extra || {};
@@ -562,8 +588,10 @@
         if (o) {
           var rawId = String(b.assistant.id || '');
           var a = ids[rawId.replace(/^bare:/, '')] || {};
-          if (wantedBackend && Date.now() - wantedBackendAt < 2000 && a.backend && a.backend !== wantedBackend) {
-            var matchedId = Object.keys(ids).filter(function (k) { return ids[k] && ids[k].backend === wantedBackend; })[0];
+          var targetBackend = wantedBackend && Date.now() - wantedBackendAt < 2000 && hasBackendAccess(wantedBackend)
+            ? wantedBackend : (hasBackendAccess(a.backend) ? a.backend : availableBackends()[0]);
+          if (targetBackend && a.backend && a.backend !== targetBackend) {
+            var matchedId = Object.keys(ids).filter(function (k) { return ids[k] && ids[k].backend === targetBackend; })[0];
             if (matchedId) {
               b.assistant.id = (rawId.indexOf('bare:') === 0 ? 'bare:' : '') + matchedId;
               a = ids[matchedId];
@@ -1388,10 +1416,19 @@
   var asked = {}, busyPick = false;
   function ensure(id) {
     if (asked[id]) return; asked[id] = true;
+    if (!conv(id).backend) {
+      api('GET', '/api/conversations/' + id).then(function (d) {
+        remember(d);
+        if (conv(id).backend) { asked[id] = false; ensure(id); }
+        schedule();
+      })
+        .catch(function () { setTimeout(function () { asked[id] = false; schedule(); }, 5000); });
+      return;
+    }
+    if (!hasBackendAccess(conv(id).backend)) return;
     api('POST', '/api/conversations/' + id + '/runtime/ensure', {}).then(function (d) {
       if (d.config_options) { conv(id).options = d.config_options; schedule(); } else { conv(id).waiting = false; setTimeout(function () { asked[id] = false; schedule(); }, 5000); }
     }).catch(function () { conv(id).waiting = false; setTimeout(function () { asked[id] = false; schedule(); }, 5000); });
-    if (!conv(id).backend) api('GET', '/api/conversations/' + id).then(function (d) { remember(d); schedule(); }).catch(function () {});
   }
   var BACKEND_META = {
     codex: { name: 'ChatGPT', icon: CHATGPT_ICON, cls: 'wp-pick-icon wp-chatgpt' },
@@ -1417,10 +1454,15 @@
     return true;
   }
   function syncHomeBackend() {
-    if (convId()) return;
+    if (convId() || !modelSettingsLoaded) return;
     var now = Date.now(), target = null;
     if (pendingHomeBackend && now < pendingHomeUntil) target = pendingHomeBackend;
     else { pendingHomeBackend = null; if (wantedBackend && now - wantedBackendAt < 2000) target = wantedBackend; else wantedBackend = null; }
+    if (!target || !hasBackendAccess(target)) {
+      var selected = document.querySelector('[data-assistant-selected="true"]');
+      if (selected && hasBackendAccess(selected.dataset.assistantBackend)) return;
+      target = availableBackends()[0];
+    }
     if (!target) return;
     var btn = document.querySelector('[data-assistant-backend="' + target + '"]');
     if (!btn) return;
@@ -1432,9 +1474,17 @@
     if (now - lastBackendClickAt > 120) clickHomeBackend(target);
   }
   function pickerState() {
+    if (!modelSettingsLoaded) return null;
     var id = convId();
     if (id) {
       var c = conv(id);
+      if (c.backend && !hasBackendAccess(c.backend)) {
+        var historicalModel = currentValue(option(c.options, 'model')) || c.model || 'default';
+        return { conv: id, backend: c.backend, model: historicalModel,
+          effort: canonicalEffort(c.effort) || canonicalEffort(engineEffort[c.backend]) || 'medium',
+          models: [{ id: sameModel(c.backend, historicalModel), value: historicalModel, name: modelName(c.backend, historicalModel) }],
+          efforts: [], readOnly: true };
+      }
       if (!c.options || !c.backend) {
         if (!c.waiting) { c.waiting = true; setTimeout(function () { c.waiting = false; if (convId() === id) ensure(id); }, 2500); }
         if (!c.backend) return null;
@@ -1453,7 +1503,9 @@
     var sel = document.querySelector('[data-assistant-selected="true"]');
     var domBackend = sel && sel.dataset && sel.dataset.assistantBackend;
     if (wantedBackend && (domBackend === wantedBackend || Date.now() - wantedBackendAt >= 2000)) wantedBackend = null;
-    var backend = wantedBackend || domBackend || 'codex';
+    var backend = wantedBackend || domBackend;
+    if (!hasBackendAccess(backend)) backend = availableBackends()[0];
+    if (!backend) return null;
     var p = homePick(backend);
     return { backend: backend, model: p.model, effort: p.effort, models: modelsFor(backend, null, p.model), efforts: effortsFor(learnedEfforts(backend)) };
   }
@@ -1580,7 +1632,9 @@
     closeMenu();
     var m = document.createElement('div');
     m.className = 'wp-pick-menu wp-pick-model-menu'; m.setAttribute('role', 'menu');
-    var groups = (st.backend === 'claude' || hasClaudeAccess() ? ['codex', 'claude'] : ['codex']).map(function (bId) {
+    var groups = ['codex', 'claude'].filter(function (backend) {
+      return hasBackendAccess(backend) || (st.conv && backend === st.backend);
+    }).map(function (bId) {
       return { id: bId, list: bId === st.backend ? st.models : modelsFor(bId, null, homePick(bId).model) };
     }).filter(function (g) { return g.list.length > 0; });
     var showGroupHeads = groups.length > 1;
@@ -1616,7 +1670,7 @@
         b.className = 'wp-pick-item' + (on ? ' is-selected' : '');
         b.setAttribute('aria-checked', on ? 'true' : 'false');
         if (locked) { b.disabled = true; b.setAttribute('aria-disabled', 'true'); }
-        else if (busyPick) b.disabled = true;
+        else if (busyPick || st.readOnly) b.disabled = true;
         b.innerHTML = '<span class="wp-pick-check" aria-hidden="true">' + (on ? '✓' : '') + '</span><span class="wp-pick-item-label"></span>' + (x.fast ? '<span class="wp-pick-fast">快</span>' : '');
         b.querySelector('.wp-pick-item-label').textContent = x.name;
         if (!locked) {
