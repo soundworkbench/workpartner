@@ -4,9 +4,9 @@ import { desktopTools, validArguments, success, failure, errors, precheck } from
 
 const valid = (name, args) => validArguments(desktopTools.find(tool => tool.name === `desktop_${name}`).inputSchema, args);
 
-test('eleven tools have closed schemas and stage 3 defaults', () => {
-  assert.equal(desktopTools.length, 11);
-  assert.equal(new Set(desktopTools.map(tool => tool.name)).size, 11);
+test('desktop tools have closed schemas and stage 3 defaults', () => {
+  assert.equal(desktopTools.length, 12);
+  assert.equal(new Set(desktopTools.map(tool => tool.name)).size, 12);
   for (const tool of desktopTools) {
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal(validArguments(tool.inputSchema, { unknown: true }), false);
@@ -18,6 +18,16 @@ test('eleven tools have closed schemas and stage 3 defaults', () => {
   assert.equal(properties('list_windows').include_minimized.default, false);
   assert.equal(properties('capture_screen').max_dimension.default, 1440);
   assert.equal(properties('capture_screen').quality.default, 75);
+  assert.equal(properties('run_command').timeout_seconds.default, 60);
+  assert.equal(properties('run_command').args.maxItems, 64);
+});
+
+test('command arguments reject shell control characters and invalid bounds', () => {
+  assert.ok(valid('run_command', { cwd: '/documents', command: 'cmake', args: ['--build', '.'], timeout_seconds: 60, reason: 'build' }));
+  for (const args of [{ cwd: '/documents', command: 'cmake\n' }, { cwd: '/documents', command: 'cmake', args: ['x\0'] },
+    { cwd: '/documents', command: 'cmake', timeout_seconds: 301 }, { cwd: '/documents', command: 'cmake', args: Array(65).fill('x') }]) assert.equal(valid('run_command', args), false);
+  for (const command of ['cmd.exe', 'cmd.exe.bat', 'C:\\Windows\\System32\\powershell.COM', 'powershell.EXE.CMD', 'bash', 'python3.exe.exe'])
+    assert.equal(valid('run_command', { cwd: '/documents', command }), false);
 });
 
 test('write arguments enforce required fields, modes, booleans and UTF-8 byte limit', () => {

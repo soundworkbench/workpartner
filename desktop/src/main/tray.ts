@@ -43,22 +43,22 @@ type Actions = {
   logout(all: boolean): void; login(): void; emergencyStop(): void;
 };
 export function createTray(brand: Brand, view: () => SettingsView, actions: Actions) {
-  let iconState: Connection | 'controlling' = view().controlling ? 'controlling' : view().connection;
+  let iconState: Connection | 'controlling' = view().controlling || view().commandRunning ? 'controlling' : view().connection;
   const tray = new Tray(trayImage(iconState));
   const args = process.platform === 'win32' ? ['--hidden'] : [];
   function render() {
     const state = view();
-    const visual = state.controlling ? 'controlling' : state.connection;
+    const visual = state.controlling || state.commandRunning ? 'controlling' : state.connection;
     if (visual !== iconState) {
       iconState = visual;
       tray.setImage(trayImage(iconState));
     }
     const status = state.connection === 'paused' ? state.connectionLabel : '本机助手 · ' + state.connectionLabel;
     const count = state.allowedRoots.length;
-    tray.setToolTip(state.controlling ? '正在操控桌面 · 点击急停' : brand.displayName + ' · ' + state.connectionLabel);
+    tray.setToolTip(state.commandRunning ? '正在执行本机命令 · 点击急停' : state.controlling ? '正在操控桌面 · 点击急停' : brand.displayName + ' · ' + state.connectionLabel);
     const menu: Electron.MenuItemConstructorOptions[] = [{ label: status, enabled: false }];
-    if (state.desktopControlEnabled || state.controlling) menu.unshift(
-      { label: '🔴 立即急停桌面操控（Option+Shift+Esc）', click: actions.emergencyStop }, { type: 'separator' });
+    if (state.desktopControlEnabled || state.controlling || state.commandRunning) menu.unshift(
+      { label: state.commandRunning ? '🔴 立即急停本机命令' : '🔴 立即急停桌面操控（Option+Shift+Esc）', click: actions.emergencyStop }, { type: 'separator' });
     if (state.connection === 'connected') {
       menu.push({ label: state.deviceName + (state.preferred ? '（首选）' : ''), enabled: false },
         { label: count ? '已授权 ' + count + ' 个目录（' + state.writableRoots.length + ' 个可读写）' : '尚未添加授权目录', enabled: false });
@@ -80,7 +80,7 @@ export function createTray(brand: Brand, view: () => SettingsView, actions: Acti
   render();
   tray.on('double-click', actions.show);
   tray.on('click', () => {
-    if (view().controlling) actions.emergencyStop();
+    if (view().controlling || view().commandRunning) actions.emergencyStop();
     else if (process.platform === 'win32') actions.show();
   });
   return { tray, render };

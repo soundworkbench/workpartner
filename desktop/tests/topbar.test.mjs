@@ -37,6 +37,10 @@ test('all access states map to their label, style and action without exposing di
     assert.equal(view.action, 'emergencyStop');
     assert.match(view.title, /立即停止/);
   }
+  const command = state({ commandRunning: true, controlling: false });
+  assert.equal(command.state, 'controlling');
+  assert.equal(command.label, '正在执行本机命令 · 点击急停');
+  assert.equal(command.action, 'emergencyStop');
   for (const platform of ['Windows', 'Linux']) assert.match(state({ platform }).title, /Ctrl\+,/);
 });
 

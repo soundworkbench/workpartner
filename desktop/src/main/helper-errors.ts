@@ -1,6 +1,8 @@
 const messages = {
   WRITE_ACCESS_DISABLED: '该目录未开启读写权限。',
   DESKTOP_CONTROL_DISABLED: '本机桌面操控尚未开启。',
+  COMMAND_EXEC_DISABLED: '本机命令执行尚未开启。',
+  CANCELLED: '本机命令已取消。',
   PERMISSION_REQUIRED: '请先授予辅助功能与屏幕录制权限。',
   USER_REJECTED: '用户拒绝了本次操作。',
   USER_STOPPED: '用户已停止本次操作。',
@@ -18,6 +20,7 @@ const messages = {
   INVALID_PARAMS: '参数缺失、类型无效或超出允许范围。',
   TOOL_NOT_SUPPORTED: '此设备不支持该工具。',
   TOOL_TIMEOUT: '本机响应超时，请缩小范围后重试。',
+  CONFIRM_TIMEOUT: '等待本机确认超时。',
   CONCURRENCY_LIMIT_EXCEEDED: '本机并发请求已达上限。',
   LIMIT_EXCEEDED: '本机打开的文件数量已达上限。',
   INTERNAL_ERROR: '执行过程中发生内部错误。'
@@ -28,7 +31,7 @@ export class ToolError extends Error {
 }
 export function fail(code: ErrorCode): never { throw new ToolError(code); }
 export function wireError(code: ErrorCode) {
-  return { code, message: messages[code], retryable: ['TOOL_TIMEOUT', 'LIMIT_EXCEEDED', 'CONCURRENCY_LIMIT_EXCEEDED', 'INTERNAL_ERROR'].includes(code) };
+  return { code, message: messages[code], retryable: ['TOOL_TIMEOUT', 'CONFIRM_TIMEOUT', 'LIMIT_EXCEEDED', 'CONCURRENCY_LIMIT_EXCEEDED', 'INTERNAL_ERROR'].includes(code) };
 }
 export function errorCode(e: unknown): ErrorCode {
   if (e instanceof ToolError) return e.code;

@@ -1,6 +1,7 @@
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import { createK8sRuntime } from './k8s.mjs';
+import { organizationData, desktopEnabledFor } from '../organization/resolve.mjs';
 
 // Keep the runtime factory synchronous while loading Docker only when selected (Node 24 require(ESM)).
 const require = createRequire(import.meta.url);
@@ -32,13 +33,16 @@ export function createRuntime(organization, overrides = {}) {
   } : undefined;
   const oauthMcp = organization.oauthMcp?.length ? organization.oauthMcp : undefined;
   const sleep = organization.features?.sleep;
+  const desktopAdmission = user => {
+    return desktopEnabledFor(organizationData, user);
+  };
   if (kind === 'k8s') return createK8sRuntime({
     ...r.k8s, sharedSkills, orca, oauthMcp, image: r.nextImage, containerPrefix: r.nextContainerPrefix, userLabel: r.nextUserLabel,
     modelKeyFile: r.nextModelKeyFile, port: r.nextPort, uid: r.uid,
     secureDir: r.secureDirectory, keyPrefix: model.keyPrefix,
     organizationFile: organization.organizationFile,
     modelBaseUrl: model.baseUrl ? new URL(model.baseUrl).href : undefined, modelBaseEnvironment: model.baseEnvironment, sleep,
-    memory: r.nextMemory, nanoCpus: r.nanoCpus, ...overrides,
+    memory: r.nextMemory, nanoCpus: r.nanoCpus, desktopEnabledFor: desktopAdmission, ...overrides,
   });
   if (kind !== 'docker') throw new Error(`Unsupported runtime kind: ${kind}`);
   const { createDockerRuntime } = require('./docker.mjs');
@@ -50,7 +54,7 @@ export function createRuntime(organization, overrides = {}) {
     usersDir: r.usersDirectory, hostUsers: `${r.hostData}/users`, secureDir: r.secureDirectory,
     hostSecure: r.hostSecure, keyPrefix: model.keyPrefix,
     memory: r.nextMemory, nanoCpus: r.nanoCpus, pidsLimit: r.nextPidsLimit,
-    ...overrides,
+    desktopEnabledFor: desktopAdmission, ...overrides,
   });
 }
 

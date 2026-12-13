@@ -49,7 +49,7 @@ test('identity and private settings survive restart and directory changes', asyn
   const next = settings();
   assert.equal(next.deviceId, config.deviceId);
   assert.deepEqual(next.snapshot(), { deviceName: '桌面' + 'a'.repeat(126), allowedRoots: [root], paused: true, preferred: true,
-    grants: next.grants(), writableRoots: [], desktopControlEnabled: false });
+    grants: next.grants(), writableRoots: [], desktopControlEnabled: false, commandExecEnabled: false });
   next.setDeviceName(' \n ');
   assert.equal(next.snapshot().deviceName, 'WorkPartner Desktop');
   next.removeDirectory(root);

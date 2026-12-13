@@ -124,6 +124,21 @@ export function sleepEnabledFor(sleepConfig, user) {
     && !(Array.isArray(sleepConfig.exclude) && sleepConfig.exclude.includes(slug));
 }
 
+// Desktop admission is deliberately read from the live organization source.
+// Callers that started with a desktop-enabled configuration must still close
+// access when a live reload removes or disables the desktop section.
+export function desktopPolicy(read = organizationData) {
+  let data;
+  try { data = typeof read === 'function' ? read() : read; } catch { return { enabled: false, allow: [] }; }
+  const desktop = data?.desktop;
+  const allow = desktop?.allow;
+  return { enabled: desktop?.enabled === true, allow: Array.isArray(allow) ? allow : [] };
+}
+export function desktopEnabledFor(read, user) {
+  const policy = desktopPolicy(read);
+  return policy.enabled && policy.allow.some(item => item === '*' || item === user?.slug || item === user?.unionId);
+}
+
 /** Whether the AI daily score feature applies to a user. */
 export function aiScoreEnabledFor(config, user) {
   const value = config?.features?.aiScore ?? config?.aiScore ?? config;

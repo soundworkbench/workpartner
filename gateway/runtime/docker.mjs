@@ -96,7 +96,7 @@ export function createDockerRuntime(o = {}) {
     }
   }
 
-  async function create(user, { modelConfig } = {}) {
+  async function create(user, { modelConfig, desktopEnabled = o.desktopEnabled === true || o.desktopEnabledFor?.(user) === true } = {}) {
     const quickModel = modelConfig && JSON.parse(modelConfig).quickLineModel;
     const { slug } = user;
     const { container, network } = names(slug);
@@ -115,7 +115,7 @@ export function createDockerRuntime(o = {}) {
     const sleepEnv = sleepEnabled ? [`WP_SLEEP_ENABLED=1`, `WP_IDLE_REAP_MINUTES=${o.sleep.idleReapMinutes}`, `WP_WEB_SLEEP_MINUTES=${o.sleep.webSleepMinutes}`] : [];
     const r = await transport("POST", `/containers/create?name=${container}`, {
       Image: o.image, User: `${uid}:${uid}`, Hostname: container,
-      Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`, ...sleepEnv, ...orcaEnv,
+      Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`, ...(desktopEnabled ? ['WP_DESKTOP_ENABLED=1'] : []), ...sleepEnv, ...orcaEnv,
         ...(oauthMcpValue ? [`WP_OAUTH_MCP_SERVERS=${oauthMcpValue}`] : []),
         ...(o.sharedSkills ? [`WORKPARTNER_SHARED_SKILLS=${o.sharedSkills.container}`, `WORKPARTNER_MARKET_PREINSTALLED=${JSON.stringify(o.sharedSkills.preinstalled)}`] : []),
         ...(modelConfig ? [`WORKPARTNER_MODEL_CONFIG=${modelConfig}`] : []),

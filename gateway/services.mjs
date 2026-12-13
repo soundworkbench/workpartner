@@ -18,7 +18,10 @@ import { createPreview, writeRelayKey } from '../preview/gateway.mjs';
 export async function createGatewayServices({ organization, runtime: personalRuntime, legacyRuntime = personalRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, dataTools, extraClient, organizationData = () => organization, desktopRelay, migration = createMigration(organization) }) {
   const { features, runtime, server } = organization;
   const authenticate = req => tokenUser(req, SESSION_KEY, users());
-  const desktopMcp = desktopRelay && createDesktopMcp({ authenticate, desktopRelay });
+  // The relay is always constructed by the gateway.  Keep the internal route
+  // mounted even when the live policy is currently disabled; desktopAuth and
+  // the relay perform the per-request admission check and fail closed.
+  const desktopMcp = desktopRelay ? createDesktopMcp({ authenticate, desktopRelay }) : undefined;
   const oauthMcpServers = () => organizationData().oauthMcp || [];
   const oauthMcpAuth = oauthMcpServers().length > 0 ? createOAuthMcpAuth({
     stateDir: path.join(runtime.stateDirectory, 'oauth-mcp'),

@@ -63,7 +63,7 @@ test('sandbox preload exposes named actions in the main frame and forwards neith
   assert.equal(api, undefined);
   run(true);
   assert.deepEqual(Object.keys(api).sort(), ['addDirectory', 'emergencyStop', 'logout', 'logoutAll', 'onChanged', 'openPermission', 'read',
-    'removeDirectory', 'setDesktopControlEnabled', 'setDeviceName', 'setDirectoryAccess', 'setPaused', 'setPreferred']);
+    'removeDirectory', 'setCommandExecEnabled', 'setDesktopControlEnabled', 'setDeviceName', 'setDirectoryAccess', 'setPaused', 'setPreferred']);
   await api.addDirectory('unselected');
   assert.deepEqual(messages, [['local-access', 'addDirectory']]);
   let received;

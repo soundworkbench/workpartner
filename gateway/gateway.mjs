@@ -4,7 +4,7 @@
 import { gatewayExtension } from './optional-modules.mjs';
 import { createGatewayServices } from './services.mjs';
 import { createDesktopRelay, rejectUpgrade } from './desktop-relay.mjs';
-import { resolveOrganization, organizationData, nextModelConfig } from "./organization/resolve.mjs";
+import { resolveOrganization, organizationData, desktopPolicy, desktopEnabledFor, nextModelConfig } from "./organization/resolve.mjs";
 import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";
@@ -54,6 +54,9 @@ const orca = createOrcaGateway({
 const legacyRuntime = migration.kind === 'k8s' ? undefined : migration.guardRuntime(createLegacyRuntime(organization), users);
 const aionui = createAionui({
   runtime, owns: migration.owns, kind: migration.kind, sleep: organization.features.sleep, sleepActivity,
+  desktopEnabled: user => {
+    return desktopEnabledFor(organizationData, user);
+  },
   modelConfig: slug => nextModelConfig(organizationData(), {}, slug), image: organization.runtime.nextImage,
   orca: organization.features.orca, oauthMcp: organization.oauthMcp, publicHost: PUBLIC_HOST,
   userImages: migration.kind === 'k8s' ? organization.runtime.k8s?.userImages : undefined,
@@ -151,8 +154,11 @@ const allowedGatewayHost = host => host === PUBLIC_HOST || host === `${PUBLIC_HO
   || (Boolean(legacy) && organization.server.legacyHosts.includes(host)) || host === new URL(organization.runtime.gatewayOrigin).host;
 const desktopAuth = createDesktopAuth({ organization, organizationData, users, sessionAuthenticate: sessionOf,
   keyFor: modelKeyFor, keyFile: modelKeyFile, sessionKey: SESSION_KEY, onRevoke: unionId => desktopRelay?.revoke(unionId) });
-const desktopRelay = organizationData().desktop?.enabled === true
-  ? createDesktopRelay({ desktopAuth, migration, allowedHost: allowedGatewayHost }) : undefined;
+// Keep the relay and its internal MCP route mounted for the lifetime of the
+// gateway.  Admission is evaluated by desktopAuth against organizationData()
+// on every request, so a live policy reload can enable or disable desktop
+// access without recreating listeners (and without a startup-time 404).
+const desktopRelay = createDesktopRelay({ desktopAuth, migration, allowedHost: allowedGatewayHost });
 let feedback, myKey, voice, feishuBot, aiScore, effort; // Preview callbacks run per request after feature initialization.
 const services = await createGatewayServices({ extraClient: user => (user ? guidHideGuardClient() : '') + (feedback?.clientFor(user) || '') + (myKey?.clientFor(user) || '')
   + (voice?.clientFor(user) || '')
@@ -499,7 +505,8 @@ server.on("upgrade", async (req, socket, head) => {
     // Desktop ownership is resolved only after authenticating its wpd. bearer.
     if (new URL(req.url, 'http://gateway').pathname === '/_wp/desktop/ws') {
       if (req.headers.origin && preview?.isPreviewHost(new URL(req.headers.origin).host)) return socket.destroy();
-      if (!desktopRelay) return rejectUpgrade(socket, 404);
+      const desktopEnabled = desktopPolicy(organizationData).enabled;
+      if (!desktopEnabled) return rejectUpgrade(socket, 404);
       return desktopRelay.upgrade(req, socket, head);
     }
     if (preview?.isPreviewHost(String(req.headers.host || '').toLowerCase())
