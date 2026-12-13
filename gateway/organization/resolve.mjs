@@ -295,15 +295,19 @@ export function nextModelConfig(data, environment = {}, slug) {
     if (environment[variable]) defaults[field] = environment[variable];
   }
   for (const name of ['codex', 'claude', 'opus', 'sonnet', 'haiku', 'effort', 'language', 'claudePrefix']) {
+    if (name === 'codex' && (defaults[name] === undefined || defaults[name] === '')) continue;
     if (typeof defaults?.[name] !== 'string' || !defaults[name] || /[\r\n]/.test(defaults[name])) throw new Error(`Invalid model.defaults.${name}`);
   }
   // An injected configuration already carries the user's entries.
   const added = environment.WORKPARTNER_MODEL_CONFIG || slug === undefined ? undefined : data.model.userCatalog?.[slug];
   const catalog = {};
   for (const backend of ['codex', 'claude']) {
-    const entries = selected.catalog?.[backend] || [{ default: backend, also: ['default'] }];
-    if (!Array.isArray(entries) || !entries.length) throw new Error(`Invalid model.catalog.${backend}`);
-    catalog[backend] = [...entries, ...(added?.[backend] || [])].map(entry => {
+    const entries = selected.catalog?.[backend] ?? (defaults[backend] ? [{ default: backend, also: ['default'] }] : []);
+    if (!Array.isArray(entries)) throw new Error(`Invalid model.catalog.${backend}`);
+    if (backend === 'claude' && !entries.length) throw new Error('Invalid model.catalog.claude');
+    catalog[backend] = [...entries, ...(added?.[backend] || [])].filter(entry =>
+      !(backend === 'codex' && entry?.default === 'codex' && !defaults.codex)
+    ).map(entry => {
       const key = entry.default ? defaults[entry.default] : entry.key;
       const id = entry.id || key;
       if (typeof key !== 'string' || !key || typeof id !== 'string' || !id
@@ -312,6 +316,8 @@ export function nextModelConfig(data, environment = {}, slug) {
       return { id, key, name: entry.name || key.split('/').at(-1), also: entry.also || [], ...(entry.fast === true ? { fast: true } : {}) };
     });
   }
+  // An explicit catalog can stand on its own without a legacy Codex default.
+  if (!defaults.codex) defaults.codex = catalog.codex[0]?.key || '';
   // An injected list is already this user's; otherwise keep entries open to everyone or listing this user.
   const feishu = feishuCatalog(selected.catalog?.feishu, slug);
   if (feishu?.length) catalog.feishu = feishu;
@@ -334,7 +340,7 @@ export function nextEnvironment(data, environment = {}) {
     ...(quickModel ? { QUICK_LINE_MODEL: quickModel } : {}),
     PARTNER_GATEWAY_ORIGIN: data.runtime.gatewayOrigin,
     PARTNER_INTERNAL_ORIGIN: data.runtime.internalOrigin,
-    PARTNER_CODEX_MODEL: defaults.codex,
+    PARTNER_CODEX_MODEL: defaults.codex || '',
     PARTNER_BRIDGE_MODEL: defaults.claude,
     CLAUDE_CODE_SUBAGENT_MODEL: environment.CLAUDE_CODE_SUBAGENT_MODEL || defaults.haiku,
     PARTNER_MEMORY_BYTES: String(data.runtime.nextMemory),

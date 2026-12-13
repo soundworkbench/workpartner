@@ -146,7 +146,7 @@ supervise_bridge() {
 supervise_bridge &
 bridge_supervisor_pid=$!
 
-# 每次启动校正助手（只开 ChatGPT 和 Claude，ChatGPT 排第一；没有 Claude 权限就只开 ChatGPT），第一次还写中文和默认助手。
+# 每次启动按目录和钥匙权限对称校正 Codex、Claude 入口（Codex 排第一）；查询失败时按目录保留入口，第一次还写中文和默认助手。
 # 失败不影响启动，下次启动重试。
 for _ in $(seq 60); do curl -sf -o /dev/null "http://127.0.0.1:$AIONUI_PORT/api/assistants" && break; sleep 1; done
 mark web-answered

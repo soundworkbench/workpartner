@@ -67,7 +67,7 @@ export function materializeNext(context, environment = process.env) {
   const history = JSON.parse(readFileSync(new URL('../../image/bin/legacy-instructions.json', import.meta.url), 'utf8'));
   if (data.image.legacyInstructions) history.push(...JSON.parse(readFileSync(resolve(data.directory, data.image.legacyInstructions), 'utf8')));
   writeFileSync(join(context, 'image/bin/legacy-instructions.json'), JSON.stringify(history, null, 2) + '\n');
-  const slots = { __CODEX_MODEL__: data.model.defaults.codex, __CLAUDE_MODEL__: data.model.defaults.claude,
+  const slots = { __CODEX_MODEL__: data.model.defaults.codex || '', __CLAUDE_MODEL__: data.model.defaults.claude,
     __EFFORT__: data.model.defaults.effort, __MODEL_KEY_ENV__: data.model.keyEnvironment };
   for (const name of ['codex-config.toml', 'claude-settings.json', 'cc-connect-feishu.toml']) {
     const file = join(home, name);

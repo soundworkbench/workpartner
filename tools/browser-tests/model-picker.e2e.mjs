@@ -24,11 +24,12 @@ const suite = createSuite('model-picker', async s => {
   s.main = await s.harness.startGateway('model-picker', { feedback: false });
 });
 
-async function setupPicker(page, { hasClaude = true, convBackend = 'codex', initialEffort = 'medium', mobile = false, dark = false } = {}) {
+async function setupPicker(page, { hasClaude = true, hasCodex = true, emptyCodexCatalog = false, staleCodex = false, convBackend = 'codex', initialEffort = 'medium', mobile = false, dark = false } = {}) {
   const puts = [];
-  const models = hasClaude
-    ? ['codex/gpt-6.2-sol', 'codex/gpt-6.1-sol', 'codex/gpt-6.2-astra', 'claude/claude-opus-5-5', 'claude/claude-sonnet-5-5', 'claude/claude-haiku-5-5']
-    : ['codex/gpt-6.2-sol', 'codex/gpt-6.1-sol', 'codex/gpt-6.2-astra'];
+  const config = structuredClone(MODEL_CONFIG);
+  if (emptyCodexCatalog) { config.catalog.codex = []; delete config.defaults.codex; }
+  const codexAvailable = hasCodex && !emptyCodexCatalog;
+  const models = [...(hasCodex ? MODEL_CONFIG.catalog.codex : []), ...(hasClaude ? MODEL_CONFIG.catalog.claude : [])].map(m => m.key);
   let convModel = convBackend === 'claude' ? 'claude-opus-5-5' : 'gpt-6.1-sol';
   let convEffort = initialEffort;
   const convOptions = () => [
@@ -47,10 +48,10 @@ async function setupPicker(page, { hasClaude = true, convBackend = 'codex', init
   await page.route('**/api/settings/client', route => route.fulfill({
     status: 200, contentType: 'application/json',
     body: JSON.stringify({ success: true, data: {
-      'wp.modelConfig': MODEL_CONFIG, 'wp.models': models,
+      'wp.modelConfig': config, 'wp.models': models,
       'wp.engineModels': { codex: 'gpt-6.1-sol', claude: 'claude-opus-5-5' },
       'wp.effort': { codex: 'medium', claude: 'medium' },
-      'assistants.enabledOrder': hasClaude ? ['bare:8e1acf31', 'bare:2d23ff1c'] : ['bare:8e1acf31'],
+      'assistants.enabledOrder': [...(codexAvailable ? ['bare:8e1acf31'] : []), ...(hasClaude ? ['bare:2d23ff1c'] : [])],
     } }),
   }));
   await page.route('**/api/conversations/c1/runtime/ensure', route => route.fulfill({
@@ -68,7 +69,7 @@ async function setupPicker(page, { hasClaude = true, convBackend = 'codex', init
     if (id === 'thought_level') convEffort = body.value;
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data: { config_options: convOptions() } }) });
   });
-  await page.addInitScript(({ hasClaude, mobile, dark }) => {
+  await page.addInitScript(({ hasClaude, codexAvailable, staleCodex, mobile, dark }) => {
     window.__mountPickerDom = function () {
       if (dark) document.documentElement.setAttribute('data-theme', 'dark');
       if (mobile) {
@@ -88,8 +89,9 @@ async function setupPicker(page, { hasClaude = true, convBackend = 'codex', init
           ? '<div class="sendbox-panel" style="display:flex;flex-direction:column;padding:10px;border:1px solid #ccc;border-radius:16px;background:var(--wp-card,#fff)"><div style="display:flex;align-items:center;gap:6px"><div class="sendbox-tools sendbox-tools-mobile-compact"><button type="button">+</button></div><textarea data-testid="sendbox-input" style="flex:1;min-width:0;height:36px"></textarea><button type="button" data-testid="sendbox-send-btn" style="width:32px;height:32px;flex:none">↑</button></div></div>'
           : '<div class="sendbox-panel" style="padding:12px;border:1px solid #ccc;border-radius:16px;background:var(--wp-card,#fff)"><textarea data-testid="sendbox-input" style="width:100%;height:48px"></textarea><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px"><button type="button">+</button><div class="sendbox-actions" style="display:flex;align-items:center;gap:6px;margin-left:auto"><button type="button" data-testid="sendbox-send-btn" style="width:32px;height:32px;flex:none">↑</button></div></div></div>';
       } else {
-        const claudeBtn = hasClaude ? '<button type="button" data-assistant-backend="claude" data-assistant-selected="false">Claude</button>' : '';
-        stage.innerHTML = '<div class="_guidContainer_1"><div class="_guidLayout_1"><div class="_heroHeader_1"><span>AionUi</span></div><div class="mt-18px mb-16px w-full"><div class="flex"><button type="button" data-assistant-backend="codex" data-assistant-selected="true">ChatGPT</button>' + claudeBtn + '</div></div><div class="_guidInputCardWrap_1"><div class="_guidInputInner_1" style="padding:12px;border:1px solid #ccc;border-radius:16px;background:var(--wp-card,#fff)"><textarea data-testid="guid-input" style="width:100%;height:48px;box-sizing:border-box"></textarea><div class="_actionRow_1" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px"><div class="_actionTools_1"><button type="button" style="width:32px;height:32px">+</button></div><div class="_actionSubmit_1" style="display:flex;align-items:center;gap:6px;margin-left:auto"><button type="button" data-testid="guid-send-btn" style="width:32px;height:32px;flex:none">↑</button></div></div></div></div></div></div>';
+        const codexBtn = codexAvailable || staleCodex ? '<button type="button" data-assistant-backend="codex" data-assistant-selected="true">ChatGPT</button>' : '';
+        const claudeBtn = hasClaude ? '<button type="button" data-assistant-backend="claude" data-assistant-selected="' + (!codexAvailable && !staleCodex) + '">Claude</button>' : '';
+        stage.innerHTML = '<div class="_guidContainer_1"><div class="_guidLayout_1"><div class="_heroHeader_1"><span>AionUi</span></div><div class="mt-18px mb-16px w-full"><div class="flex">' + codexBtn + claudeBtn + '</div></div><div class="_guidInputCardWrap_1"><div class="_guidInputInner_1" style="padding:12px;border:1px solid #ccc;border-radius:16px;background:var(--wp-card,#fff)"><textarea data-testid="guid-input" style="width:100%;height:48px;box-sizing:border-box"></textarea><div class="_actionRow_1" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px"><div class="_actionTools_1"><button type="button" style="width:32px;height:32px">+</button></div><div class="_actionSubmit_1" style="display:flex;align-items:center;gap:6px;margin-left:auto"><button type="button" data-testid="guid-send-btn" style="width:32px;height:32px;flex:none">↑</button></div></div></div></div></div></div>';
         stage.querySelectorAll('[data-assistant-backend]').forEach(btn => {
           btn.addEventListener('click', () => {
             stage.querySelectorAll('[data-assistant-backend]').forEach(b => { b.dataset.assistantSelected = b === btn ? 'true' : 'false'; });
@@ -99,7 +101,7 @@ async function setupPicker(page, { hasClaude = true, convBackend = 'codex', init
       main.appendChild(stage);
     };
     window.addEventListener('hashchange', () => window.__mountPickerDom());
-  }, { hasClaude, mobile, dark });
+  }, { hasClaude, codexAvailable, staleCodex, mobile, dark });
   return { puts };
 }
 
@@ -256,6 +258,37 @@ for (const width of [390, 360]) {
         await suite.shot(page, `mobile-${width}-${route.includes('guid') ? 'home' : 'conv'}-menu`);
         await page.keyboard.press('Escape');
       }
+      assert.deepEqual(log.pageErrors, []);
+    });
+  });
+}
+
+
+for (const emptyCodexCatalog of [false, true]) {
+  test(`Codex ${emptyCodexCatalog ? 'empty catalog' : 'permission revoked'} selects Claude and keeps historical chats readable`, LONG, async () => {
+    suite.harness.use(suite.main);
+    await suite.session(`retired-codex-${emptyCodexCatalog}`, { viewport: DESKTOP, route: null }, async ({ page, log }) => {
+      await setupPicker(page, { hasCodex: emptyCodexCatalog, emptyCodexCatalog, staleCodex: !emptyCodexCatalog });
+      await mountAndWait(page, '#/guid');
+      await page.waitForFunction(() => document.querySelector('[data-assistant-selected="true"]')?.dataset.assistantBackend === 'claude');
+      assert.equal(await page.locator('.wp-pick-btn img').getAttribute('src'), '/assets/wp-agents/claude.svg');
+      await page.click('.wp-pick-btn');
+      assert.deepEqual(await page.locator('.wp-pick-group').evaluateAll(groups => groups.map(g => g.dataset.backend)), ['claude']);
+      assert.doesNotMatch(await page.locator('.wp-pick-model-menu').textContent(), /ChatGPT|GPT-6/);
+      await page.keyboard.press('Escape');
+
+      await mountAndWait(page, '#/conversation/c1');
+      await page.waitForFunction(() => document.querySelector('.wp-pick-btn .wp-pick-name')?.textContent.includes('6.1'));
+      assert.equal(await page.locator('.wp-pick-btn img').getAttribute('src'), '/assets/wp-agents/chatgpt.svg');
+      await page.click('.wp-pick-btn');
+      const historical = page.locator('.wp-pick-group[data-backend="codex"] .wp-pick-item');
+      assert.equal(await historical.count(), 1);
+      assert.equal(await historical.isDisabled(), true);
+      assert.equal(await historical.getAttribute('aria-checked'), 'true');
+      await page.waitForTimeout(2800);
+      assert.equal(log.requests.filter(r => r.includes('/runtime/ensure')).length, 0, 'no retry loop for a retired engine');
+      await page.click('.wp-pick-group[data-backend="claude"] .wp-pick-lock-hint');
+      await page.waitForFunction(() => location.hash === '#/guid' && document.querySelector('[data-assistant-selected="true"]')?.dataset.assistantBackend === 'claude');
       assert.deepEqual(log.pageErrors, []);
     });
   });

@@ -1,6 +1,6 @@
-"""每次启动校正助手：只开 ChatGPT（Codex）和 Claude（Claude Code），其余官方助手、Aion CLI 全部关闭，ChatGPT 排第一。
-本人的模型钥匙没有 Claude 权限（模型服务的模型列表里没有 claude/*）时关掉 Claude，开通后下次启动自动出现。
-第一次运行（没有 /data/.wp-seed-v2）还把界面设为中文、默认选中 ChatGPT；之后不再改本人的选择。
+"""每次启动校正助手：只开目录与钥匙允许的 ChatGPT（Codex）和 Claude，ChatGPT 排第一。
+没有可用模型的助手关闭，开通后下次启动自动出现；查询失败时按组织目录保留入口。
+第一次运行还把界面设为中文；保留可用的个人选择，否则选第一个可用助手。
 容器内运行：python3 -I wp-seed.py http://127.0.0.1:25808 。后端是本地模式，接口不需要登录。
 显示名 ChatGPT、Claude 和图标由网页的 wp-overlay.js 换，AionUi 里登记的名字仍是 Codex CLI、Claude Code。
 本人钥匙能用的模型清单每次启动写进 AionUi 的客户端设置 wp.models，网页输入框下面的模型选择只列这些；
@@ -44,10 +44,22 @@ def model_names(model_id):
     """model 多实例入口的模型名带实例前缀（mp-q/claude/claude-opus-5-5、mp-codex/gpt-6.1-sol），
     路由组和自动路由写成 group/claude-…、auto/claude-…。保留原名，同时补齐公司目录的 claude/…、codex/… 名字和中性目录的裸名。"""
     parts = model_id.split('/')
+    scope = None
     if len(parts) > 1 and parts[0].startswith('mp-'):
+        scope = parts[0]
         parts = parts[1:]
     base = parts[-1]
-    names = {model_id, '/'.join(parts), base}
+    names = {model_id}
+    normalized = '/'.join(parts)
+    # Only the unscoped wildcard itself grants every model.  A scoped wildcard
+    # such as mp-codex/* must not collapse into permission for '*'.
+    if normalized != '*' or model_id == '*':
+        names.add(normalized)
+    elif scope:
+        names.add(scope[3:] + '/*')
+    # A scoped wildcard such as codex/* must never become permission for *.
+    if base != '*':
+        names.add(base)
     if base.startswith('claude-'):
         names.add('claude/' + base)
     elif base.startswith('gpt-'):
@@ -56,14 +68,39 @@ def model_names(model_id):
 
 
 def key_models():
-    """模型服务的模型列表按钥匙权限过滤；查不到时返回 None（Claude 保持打开，网页列出全部已知模型）。"""
+    """模型服务的模型列表按钥匙权限过滤；查不到时返回 None（按组织目录保留入口）。"""
     try:
         models = call('GET', '/v1/models', base=os.environ['ANTHROPIC_BASE_URL'],
                       headers={'x-api-key': os.environ['ANTHROPIC_API_KEY'], 'anthropic-version': '2023-06-01'})
         return sorted({n for m in models.get('data', []) for n in model_names(str(m.get('id', '')))})
     except Exception as e:
-        print(f'查不到模型权限（{type(e).__name__}），Claude 保持打开', file=sys.stderr)
+        print(f'查不到模型权限（{type(e).__name__}），按组织目录保留助手', file=sys.stderr)
         return None
+
+
+def backend_allowed(backend, models, config):
+    """An explicit empty catalog disables an engine even when key discovery fails."""
+    permissions = None if models is None else {
+        name for model in models for name in model_names(str(model))
+    }
+
+    def matches(names):
+        return permissions is None or any(
+            name in permissions or any(p.endswith('*') and name.startswith(p[:-1]) for p in permissions)
+            for name in names
+        )
+
+    catalog = config.get('catalog', {})
+    if backend in catalog:
+        entries = catalog[backend]
+        return any(matches(
+            (model_names(entry['key']) | {f'{backend}/{entry["key"]}'})
+            if '/' not in entry['key'] else {entry['key']}
+        ) for entry in entries)
+    # Older containers did not inject a catalog. Keep their discovery behavior,
+    # symmetrically recognizing normalized Codex and Claude names.
+    prefixes = ('codex/', 'gpt-', 'mp-codex/') if backend == 'codex' else (os.environ.get('PARTNER_CLAUDE_MODEL_PREFIX', 'claude'),)
+    return permissions is None or any(m.startswith(prefixes) or m == '*' for m in permissions)
 
 
 def engine_efforts():
@@ -114,9 +151,11 @@ for _ in range(30):
 if not found:
     sys.exit('找不到 Codex 和 Claude Code 助手')
 models = key_models()
-if 'claude' in found and models is not None and not any(m.startswith(os.environ.get('PARTNER_CLAUDE_MODEL_PREFIX', 'claude')) for m in models):
-    found.pop('claude')
-    print('模型钥匙没有 Claude 权限，Claude 助手关闭')
+config = json.loads(os.environ.get('WORKPARTNER_MODEL_CONFIG') or '{}')
+for backend in ORDER:
+    if backend in found and not backend_allowed(backend, models, config):
+        found.pop(backend)
+        print(f'目录或模型钥匙没有可用 {backend} 模型，助手关闭')
 keep = [found[b]['id'] for b in ORDER if b in found]
 
 for a in call('GET', '/api/assistants'):
@@ -129,14 +168,14 @@ for a in call('GET', '/api/assistants'):
 client = call('GET', '/api/settings/client') or {}
 update = {'assistants.enabledOrder': keep}
 if os.environ.get('WORKPARTNER_MODEL_CONFIG'):
-    update['wp.modelConfig'] = json.loads(os.environ['WORKPARTNER_MODEL_CONFIG'])
-if models is not None:
-    update['wp.models'] = models
+    update['wp.modelConfig'] = config
+# Clear stale permission data after a failed lookup as well.
+update['wp.models'] = models
 update['wp.effort'] = engine_efforts()
 update['wp.engineModels'] = engine_models()
 first = not os.path.exists(FIRST_RUN)
 if first or client.get('guid.lastAssistantId') not in keep:
-    update['guid.lastAssistantId'] = keep[0]
+    update['guid.lastAssistantId'] = keep[0] if keep else None
 if first:
     call('PATCH', '/api/settings', {'language': os.environ.get('PARTNER_DEFAULT_LANGUAGE', 'zh-CN')})
 call('PUT', '/api/settings/client', update)

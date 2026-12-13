@@ -26,12 +26,23 @@ VARIABLES = ('ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAU
 def model_names(model_id):
     """Route names plus provider-qualified and bare names, as the web picker matches them."""
     parts = model_id.split('/')
+    scope = None
     if len(parts) > 1 and parts[0].startswith('mp-'):
+        scope = parts[0]
         parts = parts[1:]
     base = parts[-1]
-    names = {model_id, '/'.join(parts), base}
+    normalized = '/'.join(parts)
+    names = {model_id}
+    if normalized != '*' or model_id == '*':
+        names.add(normalized)
+    elif scope:
+        names.add(scope[3:] + '/*')
+    if base != '*':
+        names.add(base)
     if base.startswith('claude-'):
         names.add('claude/' + base)
+    elif base.startswith('gpt-'):
+        names.add('codex/' + base)
     return names
 
 

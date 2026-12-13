@@ -44,6 +44,22 @@ class ModelDefaultsTest(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), before)
                 self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
+    def test_retired_codex_without_default_preserves_history_and_seeds_valid_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / 'config.toml'
+            template = ROOT / 'home/codex-config.toml'
+            defaults.sync('codex', template, target, '', 'medium', 'https://models.example.test/v1')
+            self.assertNotIn('model', tomllib.loads(target.read_text()))
+            defaults.sync('codex', template, target, 'historical-model', 'medium')
+            before = target.read_bytes()
+            marker = target.with_name('.wp-organization-model.json').read_bytes()
+            for _ in range(2):
+                self.assertEqual(defaults.sync('codex', template, target, '', 'medium'), 'historical-model')
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(target.with_name('.wp-organization-model.json').read_bytes(), marker)
+            defaults.sync('codex', template, target, 'restored-model', 'medium')
+            self.assertEqual(tomllib.loads(target.read_text())['model'], 'restored-model')
+
     def test_first_start_and_changed_organization_default_for_both_engines(self):
         for engine in ('claude', 'codex'):
             with self.subTest(engine=engine):

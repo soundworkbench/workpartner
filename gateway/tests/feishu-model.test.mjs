@@ -156,3 +156,16 @@ test('the page asks for login first and is served to listed people', async t => 
   assert.equal(await createFeishuModel({ organization: { server: { publicOrigin: ORIGIN }, model: {} },
     organizationData: () => ({}), authenticate: () => null })({}, {}, new URL('/_wp/other', ORIGIN)), false);
 });
+
+
+test('messaging model list and bridge switching work with an empty Codex catalog and no default', async t => {
+  const f = await fixture(t);
+  f.org.write({ defaults: { codex: '' }, catalog: { codex: [], feishu } });
+  const resolved = nextModelConfig(f.org.data());
+  assert.deepEqual(resolved.catalog.codex, []);
+  assert.equal(resolved.defaults.codex, '');
+  assert.equal((await f.request('/_wp/model')).status, 200);
+  assert.equal((await f.request(API)).status, 200);
+  assert.equal((await f.request(API, post('vendor/large'))).status, 200);
+  assert.equal((await f.request(API)).data.current, 'vendor/large');
+});

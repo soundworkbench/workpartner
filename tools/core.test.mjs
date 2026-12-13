@@ -41,8 +41,11 @@ async function modelPicker(t, permissions, config, engineModels = {}, saved = {}
   const store = new Map();
   const fetch = async (url, init) => {
     if (String(url).includes('/api/settings/client')) {
-      return { json: async () => ({ data: { 'wp.models': permissions, 'wp.modelConfig': config || nextModelConfig(org),
-        'wp.engineModels': engineModels, ...(extra.enabledOrder !== undefined ? { 'assistants.enabledOrder': extra.enabledOrder } : {}) } }) };
+      if (extra.clientFailure) throw new Error('fixture settings failure');
+      const settings = { 'wp.models': permissions, 'wp.engineModels': engineModels,
+        ...(extra.enabledOrder !== undefined ? { 'assistants.enabledOrder': extra.enabledOrder } : {}) };
+      if (!extra.omitModelConfig) settings['wp.modelConfig'] = config || nextModelConfig(org);
+      return { json: async () => ({ data: settings }) };
     }
     if (String(url).includes('/api/agents/management')) {
       return { json: async () => ({ data: [
@@ -77,7 +80,7 @@ async function modelPicker(t, permissions, config, engineModels = {}, saved = {}
     MutationObserver: class { observe() {} }, requestAnimationFrame() {}, setTimeout() {}, clearTimeout() {}, setInterval() {} });
   const end = overlay.lastIndexOf('})();');
   assert.ok(end > 0);
-  vm.runInContext(overlay.slice(0, end) + 'window.picker = { modelsFor, homePick, sameModel, hasClaudeAccess, chooseHomeModel, pickerState, get MODELS() { return MODELS; } };' + overlay.slice(end), context);
+  vm.runInContext(overlay.slice(0, end) + 'window.picker = { modelsFor, homePick, sameModel, hasBackendAccess, availableBackends, chooseHomeModel, pickerState, syncHomeBackend, remember, ensure, get MODELS() { return MODELS; } };' + overlay.slice(end), context);
   await new Promise(resolve => setImmediate(resolve));
   return Object.assign(window.picker, { window, posted, homeBtns });
 }
@@ -98,17 +101,41 @@ test('prefixed model permissions retain both default models and exclude unavaila
   });
 });
 
-test('empty permission matches restore the available catalog even with a current model', async t => {
+test('scoped wildcard permissions never become global or open Claude', async t => {
+  assert.equal(seedModels(['mp-codex/*']).includes('*'), false);
+  assert.equal(seedModels(['codex/*']).includes('*'), false);
+  assert.equal(seedModels(['*']).includes('*'), true);
+  const codexOnly = await modelPicker(t, seedModels(['mp-codex/*']));
+  assert.equal(codexOnly.hasBackendAccess('codex'), true);
+  assert.equal(codexOnly.hasBackendAccess('claude'), false);
+  const both = await modelPicker(t, seedModels(['mp-codex/*', 'claude/*']));
+  assert.equal(both.hasBackendAccess('codex'), true);
+  assert.equal(both.hasBackendAccess('claude'), true);
+  const global = await modelPicker(t, seedModels(['*']));
+  assert.equal(global.hasBackendAccess('codex'), true);
+  assert.equal(global.hasBackendAccess('claude'), true);
+});
+
+test('missing or failed model configuration keeps backend access unknown', async t => {
+  const failed = await modelPicker(t, [], null, {}, {}, { clientFailure: true });
+  assert.equal(failed.hasBackendAccess('claude'), true);
+  assert.equal(failed.hasBackendAccess('codex'), true);
+  const missing = await modelPicker(t, [], null, {}, {}, { omitModelConfig: true });
+  assert.equal(missing.hasBackendAccess('claude'), true);
+  assert.equal(missing.hasBackendAccess('codex'), true);
+});
+
+test('unmatched permissions retain only the current historical model', async t => {
   for (const permissions of [[], ['provider/unknown-model']]) {
     const picker = await modelPicker(t, permissions);
-    assert.deepEqual(Array.from(picker.modelsFor('codex', null, 'gpt-6.1-terra'), m => m.id), ['gpt-6.1-sol', 'gpt-6.1-terra']);
-    assert.deepEqual(Array.from(picker.modelsFor('claude', null, 'claude-haiku-5-5'), m => m.id), ['claude-opus-5-5', 'sonnet', 'haiku']);
-    assert.deepEqual(Array.from(picker.modelsFor('codex', ['default'], 'custom-current'), m => m.value), ['custom-current', 'default']);
+    assert.deepEqual(Array.from(picker.modelsFor('codex', null, 'gpt-6.1-terra'), m => m.id), ['gpt-6.1-terra']);
+    assert.deepEqual(Array.from(picker.modelsFor('claude', null, 'claude-haiku-5-5'), m => m.id), ['haiku']);
+    assert.deepEqual(Array.from(picker.modelsFor('codex', ['default'], 'custom-current'), m => m.value), ['custom-current']);
   }
 });
 
 test('runtime picker updates defaults and preserves saved personal choices without rebaking JavaScript', async t => {
-  const data = organizationData({});
+  const data = structuredClone(organizationData({}));
   data.model.defaults.codex = 'runtime-codex';
   data.model.defaults.claude = 'claude-runtime';
   const config = nextModelConfig(data);
@@ -123,23 +150,76 @@ test('runtime picker updates defaults and preserves saved personal choices witho
   assert.ok(engine.modelsFor('codex', null, engine.homePick('codex').model).some(m => m.id === 'runtime-codex'));
 });
 
-test('hasClaudeAccess respects home buttons, enabledOrder, and wp.models in conversations', async t => {
+test('backend access requires catalog, key permissions, and enabled assistants', async t => {
   const homeBoth = await modelPicker(t, seedModels(['codex/gpt-6.1-sol']), null, {}, {}, { homeBackends: ['codex', 'claude'] });
-  assert.equal(homeBoth.hasClaudeAccess(), true);
+  assert.equal(homeBoth.hasBackendAccess('claude'), false);
   const homeOnlyCodex = await modelPicker(t, seedModels(['codex/gpt-6.1-sol', 'claude/claude-opus-5-5']), null, {}, {}, { homeBackends: ['codex'] });
-  assert.equal(homeOnlyCodex.hasClaudeAccess(), false);
+  assert.equal(homeOnlyCodex.hasBackendAccess('claude'), false);
   const convOrderOnlyCodex = await modelPicker(t, seedModels(['codex/gpt-6.1-sol', 'claude/claude-opus-5-5']), null, {}, {}, { hash: '#/conversation/c1', enabledOrder: ['bare:codex-cli'] });
-  assert.equal(convOrderOnlyCodex.hasClaudeAccess(), false);
+  assert.equal(convOrderOnlyCodex.hasBackendAccess('claude'), false);
   const convKeyOnlyCodex = await modelPicker(t, seedModels(['codex/gpt-6.1-sol']), null, {}, {}, { hash: '#/conversation/c1' });
-  assert.equal(convKeyOnlyCodex.hasClaudeAccess(), false);
+  assert.equal(convKeyOnlyCodex.hasBackendAccess('claude'), false);
   const convAllowed = await modelPicker(t, seedModels(['codex/gpt-6.1-sol', 'claude/claude-opus-5-5']), null, {}, {}, { hash: '#/conversation/c1', enabledOrder: ['bare:codex-cli', 'bare:claude-code'] });
-  assert.equal(convAllowed.hasClaudeAccess(), true);
+  assert.equal(convAllowed.hasBackendAccess('claude'), true);
   const convHexBoth = await modelPicker(t, seedModels(['codex/gpt-6.1-sol', 'claude/claude-opus-5-5']), null, {}, {}, { hash: '#/conversation/c1', enabledOrder: ['bare:8e1acf31', 'bare:2d23ff1c'] });
-  assert.equal(convHexBoth.hasClaudeAccess(), true);
+  assert.equal(convHexBoth.hasBackendAccess('claude'), true);
   const convHexOnlyCodex = await modelPicker(t, seedModels(['codex/gpt-6.1-sol', 'claude/claude-opus-5-5']), null, {}, {}, { hash: '#/conversation/c1', enabledOrder: ['bare:8e1acf31'] });
-  assert.equal(convHexOnlyCodex.hasClaudeAccess(), false);
+  assert.equal(convHexOnlyCodex.hasBackendAccess('claude'), false);
   const convUnknownKey = await modelPicker(t, null, null, {}, {}, { hash: '#/conversation/c1' });
-  assert.equal(convUnknownKey.hasClaudeAccess(), true);
+  assert.equal(convUnknownKey.hasBackendAccess('claude'), true);
+});
+
+test('Codex retirement defaults home to Claude, including stale native selection and immediate send', async t => {
+  const config = nextModelConfig(organizationData({}));
+  for (const emptyCatalog of [false, true]) {
+    const retired = structuredClone(config);
+    if (emptyCatalog) { retired.catalog.codex = []; delete retired.defaults.codex; }
+    const picker = await modelPicker(t, emptyCatalog ? null : seedModels(['claude/claude-opus-5-5']), retired,
+      {}, {}, { homeBackends: ['codex', 'claude'], selected: 'codex' });
+    assert.deepEqual(Array.from(picker.availableBackends()), ['claude']);
+    assert.equal(picker.pickerState().backend, 'claude');
+    picker.syncHomeBackend();
+    assert.equal(picker.homeBtns.find(b => b.dataset.assistantBackend === 'claude').clicks, 1);
+    await picker.window.fetch('/api/conversations', { method: 'POST', body: JSON.stringify({
+      assistant: { id: 'bare:codex-cli', conversation_overrides: {} }, extra: { backend: 'codex' },
+    }) });
+    assert.equal(picker.posted[0].assistant.id, 'bare:claude-code');
+    assert.equal(picker.posted[0].extra.backend, 'claude');
+  }
+});
+
+test('historical retired backend keeps a read-only model without runtime options', async t => {
+  const config = nextModelConfig(organizationData({}));
+  config.catalog.codex = [];
+  delete config.defaults.codex;
+  const picker = await modelPicker(t, ['claude/claude-opus-5-5'], config, {}, {}, { hash: '#/conversation/c1' });
+  picker.remember({ id: 'c1', extra: { backend: 'codex', current_model_id: 'retired-model' } });
+  const state = picker.pickerState();
+  assert.equal(state.backend, 'codex');
+  assert.equal(state.model, 'retired-model');
+  assert.equal(state.readOnly, true);
+  assert.equal(state.models[0].id, 'retired-model');
+  assert.equal(state.pending, undefined);
+  picker.ensure('c1');
+  assert.equal(picker.posted.length, 0, 'retired engine must not be started');
+  assert.deepEqual(Array.from(picker.availableBackends()), ['claude']);
+});
+
+test('neither backend available has no home picker; unknown permissions preserve catalog order', async t => {
+  const none = await modelPicker(t, []);
+  assert.deepEqual(Array.from(none.availableBackends()), []);
+  assert.equal(none.pickerState(), null);
+  const unknown = await modelPicker(t, null);
+  assert.deepEqual(Array.from(unknown.availableBackends()), ['codex', 'claude']);
+  assert.equal(unknown.pickerState().backend, 'codex');
+  const disabled = await modelPicker(t, null, null, {}, {}, { enabledOrder: [] });
+  assert.equal(disabled.pickerState(), null);
+  const wildcard = await modelPicker(t, seedModels(['mp-provider/claude/*']));
+  assert.equal(wildcard.pickerState().backend, 'claude');
+  const explicit = nextModelConfig(organizationData({}));
+  explicit.catalog.codex = [{ id: 'gpt-fixture', key: 'other/gpt-fixture', name: 'Other' }];
+  const otherProvider = await modelPicker(t, seedModels(['vendor/gpt-fixture', 'claude/claude-opus-5-5']), explicit);
+  assert.deepEqual(Array.from(otherProvider.availableBackends()), ['claude']);
 });
 
 test('cross-backend home switch clicks native backend and guards immediate conversation creation', async t => {
@@ -287,7 +367,7 @@ test('neutral image inputs assemble without a private organization', async t => 
 test('Orca skin uses the selected organization default bot name', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workpartner-orca-skin-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const data = organizationData({});
+  const data = structuredClone(organizationData({}));
   materializeAppearance(dir, { ...data, features: { ...data.features, orca: { defaultBot: { name: '示例助手' } } } });
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'skin.json'))).orcaDefaultBotName, '示例助手');
 });
@@ -318,6 +398,24 @@ test('selected model defaults reach both engine templates and the browser catalo
     { encoding: 'utf8', env: { PATH: process.env.PATH, WORKPARTNER_ORG_DIR: path.join(context, 'organization/selected'), MODEL_BASE_URL: 'https://models.example.test/v1' } });
   assert.equal(runtime.status, 0, runtime.stderr);
   assert.match(runtime.stdout, /export ANTHROPIC_MODEL='claude-custom'/);
+});
+
+test('Claude-only image templates materialize with an empty Codex default', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workpartner-claude-only-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const orgDir = path.join(dir, 'org');
+  fs.cpSync(path.join(root, 'org/default'), orgDir, { recursive: true });
+  fs.writeFileSync(path.join(orgDir, 'organization.json'), JSON.stringify({ model: { defaults: { codex: '' }, catalog: { codex: [] } } }));
+  const context = path.join(dir, 'context');
+  fs.cpSync(path.join(root, 'image'), path.join(context, 'image'), { recursive: true });
+  const built = spawnSync(process.execPath, [path.join(root, 'gateway/organization/materialize-next.mjs'), context],
+    { encoding: 'utf8', env: { PATH: process.env.PATH, WORKPARTNER_ORG_DIR: orgDir } });
+  assert.equal(built.status, 0, built.stderr);
+  assert.doesNotMatch(fs.readFileSync(path.join(context, 'image/home/codex-config.toml'), 'utf8'), /undefined|__CODEX_MODEL__/);
+  const runtime = spawnSync(process.execPath, [path.join(context, 'organization/resolve.mjs'), 'next-env'],
+    { encoding: 'utf8', env: { PATH: process.env.PATH, WORKPARTNER_ORG_DIR: path.join(context, 'organization/selected'), MODEL_BASE_URL: 'https://models.example.test/v1' } });
+  assert.equal(runtime.status, 0, runtime.stderr);
+  assert.match(runtime.stdout, /export PARTNER_CODEX_MODEL=''/);
 });
 
 test('gateway login, session isolation, personal routing, caching and logout', async t => {

@@ -366,10 +366,19 @@ def key_models():
 def model_names(model_id):
     """Names a listed model id answers to: as listed, without an `mp-*/` instance prefix, bare, and as `claude/…` or `codex/…`."""
     parts = model_id.split('/')
+    scope = None
     if len(parts) > 1 and parts[0].startswith('mp-'):
+        scope = parts[0]
         parts = parts[1:]
     base = parts[-1]
-    names = {model_id, '/'.join(parts), base}
+    normalized = '/'.join(parts)
+    names = {model_id}
+    if normalized != '*' or model_id == '*':
+        names.add(normalized)
+    elif scope:
+        names.add(scope[3:] + '/*')
+    if base != '*':
+        names.add(base)
     if base.startswith('claude-'):
         names.add('claude/' + base)
     elif base.startswith('gpt-'):
@@ -379,7 +388,8 @@ def model_names(model_id):
 
 def allowed(ids, model):
     """A listed model under any of its names, or a trailing `*` opening every model with that prefix."""
-    return any((i.endswith('*') and model.startswith(i[:-1])) or model in model_names(i) for i in ids)
+    permissions = {name for identifier in ids for name in model_names(str(identifier))}
+    return model in permissions or any(i.endswith('*') and model.startswith(i[:-1]) for i in permissions)
 
 
 def feishu_catalog(entries, ids, fallback=None):

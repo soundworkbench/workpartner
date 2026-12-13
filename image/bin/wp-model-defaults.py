@@ -75,6 +75,13 @@ def sync(engine, template, target, default, effort, base_url=''):
                             lambda _: 'model_reasoning_effort = ' + json.dumps(effort), source, count=1)
         config = tomllib.loads(source)
         current = config.get('model') if exists else None
+        if not default:
+            # Retirement must not overwrite the model needed by existing chats.
+            # A fresh profile can use the engine's implicit default.
+            if not exists:
+                source = re.sub(r'(?m)^model = ""\n', '', source)
+                atomic_write(target, source.encode())
+            return current
     else:
         raise ValueError('Unknown engine')
     legacy = {'claude': 'claude/claude-opus-5-5', 'codex': 'gpt-6.1-sol'}[engine]

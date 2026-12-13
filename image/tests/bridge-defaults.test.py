@@ -27,6 +27,12 @@ ENV = {'PARTNER_BRIDGE_MODEL': 'fixture-claude', 'PARTNER_DEFAULT_EFFORT': 'high
 
 
 class BridgeDefaultsTest(unittest.TestCase):
+    def test_scoped_wildcard_matches_only_its_provider(self):
+        self.assertEqual(bridge.model_names('mp-codex/*'), {'mp-codex/*', 'codex/*'})
+        self.assertNotIn('*', bridge.model_names('mp-codex/*'))
+        self.assertTrue(bridge.allowed(['mp-codex/*'], 'codex/gpt-6.1-sol'))
+        self.assertFalse(bridge.allowed(['mp-codex/*'], 'claude/claude-opus-5-5'))
+
     def test_orca_bridge_conditions_and_disabled_bytes(self):
         source = self.template().replace(b'__CLAUDE_MODEL__', b'fixture-claude') \
             .replace(b'__EFFORT__', b'high')
@@ -438,6 +444,24 @@ name = "second"
             with patch.object(bridge, 'key_models', return_value=['third/*']):
                 self.assertTrue(bridge.refresh(target))
                 self.assertEqual(provider(target)['models'], [{'model': 'fixture-claude', 'alias': 'Large'}])
+
+    def test_claude_bridge_without_codex_catalog_or_default(self):
+        for codex in (None, ''):
+            defaults = {'claude': 'fixture-claude', 'effort': 'medium'}
+            if codex is not None:
+                defaults['codex'] = codex
+            runtime = {'defaults': defaults, 'catalog': {'codex': [], 'claude': [
+                {'id': 'fixture-claude', 'key': 'fixture-claude', 'name': 'Claude'}]}}
+            with self.subTest(codex=codex), tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / 'config.toml'
+                target.write_bytes(self.old_config())
+                with patch.dict(os.environ, {'WORKPARTNER_MODEL_CONFIG': json.dumps(runtime)}, clear=True), \
+                        patch.object(bridge, 'organization', return_value=None):
+                    self.assertTrue(bridge.refresh(target))
+                    self.assertFalse(bridge.refresh(target))
+                agent = tomllib.loads(target.read_text())['projects'][0]['agent']
+                self.assertEqual(agent['options']['model'], 'fixture-claude')
+                self.assertEqual(agent['providers'][0]['models'], [{'model': 'fixture-claude', 'alias': 'Claude'}])
 
     def test_failure_never_partially_writes_or_prints_credentials(self):
         for source in (b'[broken fixture-private-value', self.old_config()):
