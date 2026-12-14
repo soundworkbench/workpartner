@@ -358,8 +358,14 @@ function proxy(req, res, r, body, retried) {
   // AionUi 2.1.47's TCP pre-router (aionui-web spliceToTcpEndpoint, fixed upstream in 2.1.57 / iOfficeAI/AionUi#4066)
   // drops body bytes that arrive on a new connection before it has dialled its internal server. Holding the body
   // until the workspace answers 100 Continue guarantees that splice is in place before any body byte is sent.
+  // The gate only holds on a fresh connection: on a reused keep-alive socket the request never reaches the pre-router,
+  // and AionUi 2.1.47's Bun 1.3.14 HTTP server stalls large keep-alive bodies. So every gated request dials its own
+  // connection and closes it afterwards.
   const gated = r.backend === "aionui" && body.length > HOLD_BODY_BYTES;
-  if (gated) { delete headers["transfer-encoding"]; headers["content-length"] = String(body.length); headers.expect = "100-continue"; }
+  if (gated) {
+    delete headers["transfer-encoding"]; delete headers["keep-alive"];
+    headers["content-length"] = String(body.length); headers.expect = "100-continue"; headers.connection = "close";
+  }
   const label = `${r.user?.slug || "unknown"}: ${req.method} ${req.url.split("?")[0]} ${body.length} bytes`;
   let stalled = false;
   let clientAborted = false;
@@ -368,7 +374,7 @@ function proxy(req, res, r, body, retried) {
   const markLost = () => { if (!routeLost) { routeLost = true; r.lost(); } };
   let onClientClose;
   const up = http.request({ ...r.up.address, path: req.url, method: req.method,
-    headers }, async (ur) => {
+    headers, ...(gated ? { agent: false } : {}) }, async (ur) => {
     upstreamResponse = true;
     if (gated) up.setTimeout(0);
     res.off('close', onClientClose);

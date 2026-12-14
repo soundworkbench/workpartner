@@ -12,13 +12,16 @@ import { organizationData } from '../organization/resolve.mjs';
 // The workspace side copies AionUi 2.1.47's aionui-web pre-router: it stops reading the browser socket after the
 // first chunk and dials its internal HTTP server before piping, so bytes arriving in between are dropped.
 // The dial is delayed so that window is wide enough to lose bytes on every unprotected upload.
+// Its internal server, like AionUi 2.1.47's Bun 1.3.14 one, never reads a body sent on a connection it already served.
 async function workspace() {
   const received = new Map();
+  const served = new WeakSet();
   const inner = http.createServer((req, res) => {
-    if (req.headers['x-mode'] === 'hang') return;
+    if (req.headers['x-mode'] === 'hang' || served.has(req.socket)) return;
     const hash = crypto.createHash('sha256'); let size = 0;
     req.on('data', chunk => { hash.update(chunk); size += chunk.length; });
     req.on('end', () => {
+      served.add(req.socket);
       received.set(req.headers['x-id'], { size, sha: hash.digest('hex') });
       res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ success: true }));
     });
@@ -88,7 +91,7 @@ function session(slug) {
   return 'wp_sid=' + data + '.' + crypto.createHmac('sha256', 'fixture-session-key').update(data).digest('base64url');
 }
 
-// Sends a multipart upload the way a browser streams it: headers first, then the body in 16 KB writes.
+// Sends a multipart upload the way a browser streams it: keep-alive, headers first, then the body in 16 KB writes.
 function upload(port, slug, id, file, { mode = '', abortAfter } = {}) {
   const boundary = '----wp' + crypto.randomBytes(8).toString('hex');
   const body = Buffer.concat([Buffer.from(`--${boundary}\r\ncontent-disposition: form-data; name="file"; filename="${id}.bin"\r\n\r\n`),
@@ -96,7 +99,7 @@ function upload(port, slug, id, file, { mode = '', abortAfter } = {}) {
   return new Promise(resolve => {
     const started = Date.now();
     const q = http.request({ host: '127.0.0.1', port, path: '/api/fs/upload', method: 'POST', agent: false,
-      headers: { host: 'workspace.example.test', cookie: session(slug), 'x-id': id, 'x-mode': mode,
+      headers: { host: 'workspace.example.test', connection: 'keep-alive', cookie: session(slug), 'x-id': id, 'x-mode': mode,
         'content-type': `multipart/form-data; boundary=${boundary}`, 'content-length': body.length } }, r => {
       let text = ''; r.on('data', c => { text += c; });
       r.on('end', () => resolve({ status: r.statusCode, text, ms: Date.now() - started, sha: crypto.createHash('sha256').update(body).digest('hex'), size: body.length }));
@@ -158,4 +161,15 @@ test('a browser that gives up releases its turn at once', async t => {
   assert.match(String((await left).status), /^error/);
   assert.equal(next.status, 200);
   assert.ok(next.ms < 3000, `next upload waited ${next.ms}ms`);
+});
+
+test('back-to-back uploads each get their own workspace connection', async t => {
+  const ws = await workspace(); t.after(ws.close);
+  const gw = await gateway(t, ws.port, 2000);
+  for (let k = 0; k < 4; k++) {
+    const result = await upload(gw.port, 'ann', `seq-${k}`, crypto.randomBytes(1_000_000 + k * 400_000));
+    assert.equal(result.status, 200, `seq-${k}: ${result.status} after ${result.ms}ms ${result.text || ''}`);
+    assert.deepEqual(ws.received.get(`seq-${k}`), { size: result.size, sha: result.sha }, `seq-${k}`);
+  }
+  assert.doesNotMatch(gw.log(), /\[upload\]/);
 });
