@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
 import { once } from 'node:events';
+import { brotliDecompressSync } from 'node:zlib';
 import { createVoice } from '../voice.mjs';
 import { voiceClient } from '../voice-client.mjs';
 import { createHarness } from '../../tools/browser-tests/lib/harness.mjs';
@@ -197,12 +198,26 @@ test('real gateway appends voice at both preview injection points, default/off a
   for (const preview of [true, false]) {
     const off = await harness.startGateway('off-' + preview, { preview, feedback: false });
     const on = await harness.startGateway('on-' + preview, { preview, feedback: false, voice: { allow: ['member'] } });
-    const get = (gateway, who) => gateway.request('GET', '/_wp/preview/client.js', { who });
+    const get = (gateway, who, headers) => gateway.request('GET', '/_wp/preview/client.js', { who, headers });
     const baseline = await get(off, 'member'), outsiderBaseline = await get(off, 'outsider');
     const denied = await get(on, 'outsider'), admitted = await get(on, 'member');
     assert.equal(baseline.status, 200); assert.deepEqual(denied.body, outsiderBaseline.body);
     assert.equal(admitted.body.toString(), baseline.body.toString() + voiceClient());
-    assert.equal(admitted.headers['cache-control'], 'no-store');
+    assert.equal(admitted.headers['cache-control'], 'private, no-cache');
+    assert.equal(admitted.headers.vary, 'cookie, accept-encoding');
+    assert.ok(admitted.headers.etag);
+    const revalidated = await get(on, 'member', { 'if-none-match': admitted.headers.etag });
+    assert.equal(revalidated.status, 304); assert.equal(revalidated.body.length, 0);
+    const compressed = await get(on, 'member', { 'accept-encoding': 'br' });
+    assert.equal(compressed.status, 200);
+    assert.equal(compressed.headers['content-encoding'], 'br');
+    assert.equal(brotliDecompressSync(compressed.body).toString(), admitted.body.toString());
+    const compressed304 = await get(on, 'member', { 'accept-encoding': 'br', 'if-none-match': compressed.headers.etag });
+    assert.equal(compressed304.status, 304);
+    // Outsider carrying member's ETag never receives 304 and never gets voice script.
+    const outsiderAttempt = await get(on, 'outsider', { 'if-none-match': admitted.headers.etag });
+    assert.equal(outsiderAttempt.status, 200);
+    assert.deepEqual(outsiderAttempt.body, outsiderBaseline.body);
     const disabled = await off.request('POST', API, { who: 'member' }); assert.equal(disabled.status, 404);
     const rejected = await on.request('POST', API, { who: 'member' }); assert.equal(rejected.status, 415);
     assert.ok(!admitted.body.includes(Buffer.from('union-member')));

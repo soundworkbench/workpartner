@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { jsonResponse } from './compress.mjs';
 
 const semver = {
   valid(value) {
@@ -1206,14 +1207,6 @@ export function createSharedSkillStore({
 /** Cookie callers require same-origin JSON; signed container callers use the same routes and review policy. */
 export function createSharedSkillsHandler({ store, authenticate, tokenAuthenticate, origin, execute }) {
   const prefix = '/_wp/market/shared';
-  const json = (res, status, data) => {
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
-    });
-    res.end(JSON.stringify(data));
-  };
   const html = (res, body) => {
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
@@ -1227,6 +1220,7 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
     res.end(body);
   };
   return async (req, res, url) => {
+    const json = (response, status, data) => jsonResponse(req, response, status, data);
     if (![prefix, `${prefix}/review`, `${prefix}/dau`].includes(url.pathname)) return false;
     const isDau = url.pathname === `${prefix}/dau`;
     const started = Date.now();

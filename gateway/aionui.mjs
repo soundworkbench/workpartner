@@ -33,21 +33,85 @@ export function aionuiEtag(imageId, req) {
 /** If-None-Match 是否命中这个 ETag（支持逗号分隔的多个值和 W/ 前缀）。 */
 export function etagMatches(req, etag) {
   const header = req.headers["if-none-match"];
-  return !!etag && !!header && String(header).split(",").some((v) => v.trim().replace(/^W\//, "") === etag);
+  const normalized = value => String(value).trim().replace(/^W\//, "");
+  return !!etag && !!header && String(header).split(",").some((v) => normalized(v) === normalized(etag));
 }
 
 /**
- * 转发给浏览器的 AionUi 响应首部：去掉 set-cookie；没有 Cache-Control 的补 no-cache（浏览器可以存，但每次先向服务器确认）。
+ * 转发给浏览器的 AionUi 响应首部：去掉 set-cookie；没有 Cache-Control 的补 private, no-cache（浏览器可以存，但每次先向服务器确认）。
  * AionUi 的静态文件只发 Last-Modified，浏览器会按启发式缓存，镜像升级后还在用旧页面。/assets/ 也不例外：
  * 换品牌时原地改了其中几十个文件，文件名里的 hash 不变、内容随版本变。
- * AionUi 不认 If-Modified-Since、也不发 ETag，所以 200 的静态文件由网关补 ETag（etag 参数），之后的确认由网关用 304 直接答复。
+ * AionUi 不认 If-Modified-Since、也不发 ETag，所以 200 的静态文件由网关补 ETag（etag 参数），之后由网关在路由解析后按镜像 ID + URL 答复 304。
  */
-export function aionuiResponseHeaders(upstream, etag, status = 200) {
+export function aionuiResponseHeaders(upstream, etag, status = 200, requestUrl = '', method = 'GET') {
   const headers = { ...upstream };
   delete headers["set-cookie"];
-  if (!headers["cache-control"]) headers["cache-control"] = "no-cache";
+  const policy = String(headers['cache-control'] || '');
+  const contentType = headers['content-type'] ?? Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+  if (!policy) headers['cache-control'] = 'private, no-cache';
+  if (['GET', 'HEAD'].includes(method) && status === 200
+    && typeof contentType === 'string' && contentType.trim() !== ''
+    && immutableAsset(requestUrl, contentType)
+    && !/(?:^|,)\s*(?:private|no-store|no-transform)(?:\s*(?:=|,|$))/i.test(policy)
+    && (!policy || /(?:^|,)\s*(?:public|immutable)\s*(?:,|$)/i.test(policy))) {
+    // 资源需登录访问，只允许浏览器私有缓存，避免共享缓存泄露。
+    headers['cache-control'] = 'private, max-age=31536000, immutable';
+  }
   if (etag && status === 200 && !headers.etag) headers.etag = etag;
   return headers;
+}
+
+const JS_MIME = new Set(['application/javascript', 'text/javascript', 'application/x-javascript']);
+const HTML_MIME = new Set(['text/html', 'application/xhtml+xml']);
+
+function immutableMimeMatches(ext, contentType) {
+  if (contentType === undefined || contentType === null) return true;
+  const type = String(contentType).toLowerCase().split(';', 1)[0].trim();
+  if (!type || HTML_MIME.has(type)) return false;
+  switch (ext.toLowerCase()) {
+    case 'js':
+    case 'mjs':
+    case 'cjs':
+      return JS_MIME.has(type);
+    case 'css':
+      return type === 'text/css';
+    case 'svg':
+      return type === 'image/svg+xml';
+    case 'wasm':
+      return type === 'application/wasm';
+    case 'json':
+    case 'map':
+      return type === 'application/json' || type === 'application/manifest+json';
+    case 'woff':
+    case 'woff2':
+    case 'ttf':
+    case 'otf':
+    case 'eot':
+      return type.startsWith('font/') || type.startsWith('application/font-') || type === 'application/vnd.ms-fontobject' || type === 'application/octet-stream';
+    case 'png':
+    case 'jpg':
+    case 'jpeg':
+    case 'gif':
+    case 'webp':
+    case 'avif':
+    case 'ico':
+      return type.startsWith('image/');
+    default:
+      return !type.startsWith('text/plain');
+  }
+}
+
+export function immutableAsset(target, contentType) {
+  const raw = String(target || '');
+  const queryStart = raw.indexOf('?');
+  const rawPath = queryStart === -1 ? raw : raw.slice(0, queryStart);
+  const query = queryStart === -1 ? '' : raw.slice(queryStart + 1);
+  let pathname;
+  try { pathname = decodeURIComponent(rawPath); } catch { return false; }
+  const imm = pathname.match(/^\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.imm\.([A-Za-z0-9]+)$/);
+  if (imm) return immutableMimeMatches(imm[1], contentType);
+  if (/^\/assets\/[^/]+\.js$/.test(pathname) && /^wp=[0-9a-f]{16}$/.test(query)) return immutableMimeMatches('js', contentType);
+  return false;
 }
 
 /** WebSocket 升级请求的首部文本，规则与普通请求相同。 */

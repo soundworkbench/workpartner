@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { hubConfig, listHubTools } from './organization/mcp-hub.mjs';
 import { loadDataTools } from './organization/data-tools.mjs';
+import { jsonResponse } from './compress.mjs';
 
 export function createMarketTools({ organization, authenticate, keyFor, discover = listHubTools }) {
   const config = hubConfig(organization.mcpHub);
@@ -32,8 +33,8 @@ export function createMarketTools({ organization, authenticate, keyFor, discover
   return async (req, res, url) => {
     if (url.pathname !== '/_wp/market/tools') return false;
     const reply = (status, body) => {
-      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-      res.end(JSON.stringify(body)); return true;
+      jsonResponse(req, res, status, body, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      return true;
     };
     const user = authenticate(req);
     if (!user) return reply(401, { error: 'login_required' });
