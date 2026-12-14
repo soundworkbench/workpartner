@@ -48,17 +48,22 @@ class MemoryWatchdogTest(unittest.TestCase):
         (self.cgroup / 'memory.current').write_text(f'{current}\n')
         (self.cgroup / 'memory.stat').write_text(f'anon {current - file}\nfile {file}\nshmem {shmem}\n')
 
-    def fake(self, pid, comm, ppid, argv0, mib):
+    def fake(self, pid, comm, ppid, argv0, mib, argv=None, state='S'):
         entry = self.proc / str(pid)
         entry.mkdir()
-        (entry / 'stat').write_text(f'{pid} ({comm}) S {ppid} {pid} {pid} 0 -1\n')
-        (entry / 'cmdline').write_bytes(argv0.encode() + b'\0--flag\0')
+        (entry / 'stat').write_text(f'{pid} ({comm}) {state} {ppid} {pid} {pid} 0 -1\n')
+        if argv is None:
+            raw_cmdline = argv0.encode() + b'\0--flag\0'
+        else:
+            raw_cmdline = b'\0'.join(part.encode() for part in argv) + b'\0'
+        (entry / 'cmdline').write_bytes(raw_cmdline)
         (entry / 'statm').write_text(f'1 {mib * MIB // watchdog.PAGE} 0\n')
 
-    def hold(self, mib, argv0, *extra):
+    def hold(self, mib, argv0, *extra, start_new_session=False):
         """Start a real process; only processes started here are visible to the watchdog."""
         child = subprocess.Popen([argv0, self.script, str(mib), *extra], executable=sys.executable,
-                                 env={**os.environ, 'HOLD_PYTHON': sys.executable}, stdout=subprocess.PIPE, text=True)
+                                 env={**os.environ, 'HOLD_PYTHON': sys.executable}, stdout=subprocess.PIPE,
+                                 text=True, start_new_session=start_new_session)
         self.addCleanup(lambda: (child.kill(), child.wait(), child.stdout.close()))
         self.assertEqual(int(child.stdout.readline()), child.pid)
         os.symlink(f'/proc/{child.pid}', self.proc / str(child.pid))
@@ -349,6 +354,185 @@ class MemoryWatchdogTest(unittest.TestCase):
             self.assertIsNone(watchdog.check(self.cgroup, self.proc, state=state, now=2.2))
             self.assertIsNotNone(watchdog.check(self.cgroup, self.proc, state=state, now=2.4))
             self.assertEqual(term.call_count, 1)
+
+    def _populate_all_core_daemons(self):
+        """Populate every platform core daemon with high fake RSS to assert strict protection."""
+        self.fake(1, 'start.sh', 0, '/bin/bash', 1200, argv=['/bin/bash', '/opt/workpartner/bin/start.sh'])
+        self.fake(2, 'start.sh', 1, '/bin/bash', 1200, argv=['/bin/bash', '/opt/workpartner/bin/start.sh'])
+        self.fake(3, 'python3', 1, 'python3', 1200, argv=['python3', '-I', '/opt/workpartner/bin/wp-memory-watchdog.py'])
+        self.fake(4, 'python3', 1, 'python3', 1200, argv=['python3', '-I', '/opt/workpartner/bin/wp-sleep-manager.py'])
+        self.fake(5, 'python3', 2, 'python3', 1200,
+                  argv=['python3', '-I', '/opt/workpartner/bin/wp-feishu-bot.py', 'supervise', '--started', '100.0'])
+        self.fake(6, 'python3', 1, 'python3', 1200, argv=['python3', '-I', '/opt/workpartner/bin/wp-ai-score.py', 'daemon'])
+        self.fake(7, 'python3', 1, 'python3', 1200,
+                  argv=['python3', '-I', '/opt/workpartner/bin/wp-sync-instructions.py',
+                        '/opt/workpartner/home/CLAUDE.md', '/data/work', 'user', '--watch'])
+        self.fake(8, 'node', 2, 'node', 1200, argv=['node', '/opt/workpartner/bin/wp-oauth-mcp-proxy.mjs'])
+        self.fake(9, 'node', 2, 'node', 1200, argv=['node', '/opt/workpartner/bin/wp-desktop-mcp-proxy.mjs'])
+        self.fake(10, 'node', 4, 'node', 1200,
+                  argv=['node', '/opt/workpartner/preview/workspace.mjs', 'https://example.invalid'])
+        self.fake(11, 'node', 20, 'node', 1200, argv=['node', '/opt/workpartner/bin/wp-codex-acp-bridge.mjs'])
+        self.fake(12, 'node', 11, 'node', 1200, argv=['node', '/opt/workpartner/bin/wp-workspace-mcp-tools.mjs'])
+        self.fake(13, 'python3', 1, 'python3', 1200,
+                  argv=['python3', '-I', '/opt/workpartner/bin/wp-seed.py', 'http://127.0.0.1:25808'])
+        self.fake(14, 'wp-orca-provisi', 2, '/opt/workpartner/bin/wp-orca-provision', 1200,
+                  argv=['/opt/workpartner/bin/wp-orca-provision'])
+        self.fake(15, 'orca-ide', 2, '/opt/orca/bin/orca-ide', 1200,
+                  argv=['/opt/orca/bin/orca-ide', 'serve', '--port', '6768'])
+        self.fake(16, 'node', 15, 'node', 1200, argv=['node', '/opt/orca/out/orcad-server.js'])
+        self.fake(17, 'cc-connect', 5, '/opt/workpartner/bin/cc-connect', 1200,
+                  argv=['/opt/workpartner/bin/cc-connect', '--config', '/data/.cc-connect/config.toml'])
+        self.fake(18, 'claude', 17, '/opt/claude/bin/claude', 1200, argv=['/opt/claude/bin/claude'])
+        self.fake(19, 'aionui-web', 4, '/opt/aionui/aionui-web', 1200,
+                  argv=['/opt/aionui/aionui-web', 'start', '--port', '25808'])
+        self.fake(20, 'aioncore', 19, '/opt/aionui/bundled-aioncore/linux-x64/aioncore', 1800,
+                  argv=['/opt/aionui/bundled-aioncore/linux-x64/aioncore'])
+        self.fake(21, 'codex', 20, 'python3', 1200, argv=['python3', '/opt/workpartner/bin/codex'])
+        self.fake(22, 'codex.real', 21, '/opt/workpartner/bin/codex.real', 1200,
+                  argv=['/opt/workpartner/bin/codex.real'])
+
+    def test_detached_ppid1_python_beats_smaller_engine_tool(self):
+        # Mirror production incident: a setsid/nohup PPID=1 python3 holds 3.5 GiB while an
+        # engine tool child holds 0.1 GiB. Tier 1 must kill the 3.5 GiB detached process first.
+        self._populate_all_core_daemons()
+        self.fake(100, 'node', 18, 'node', 100, argv=['node', '/data/work/small_tool.js'])
+        self.fake(200, 'python3', 1, 'python3', 3584, argv=['python3', '/data/work/cron_task.py'])
+
+        table = watchdog.processes(self.proc)
+        victim, kind = watchdog.select_victim(table)
+        self.assertIsNotNone(victim)
+        self.assertEqual(victim['pid'], 200)
+        self.assertEqual(kind, 'detached')
+        self.assertEqual(watchdog.largest_tool(table)['pid'], 200)
+
+        # Once the detached hog is gone, the smaller engine tool becomes next candidate.
+        (self.proc / '200').rename(self.root / 'gone-200')
+        victim2, kind2 = watchdog.select_victim(watchdog.processes(self.proc))
+        self.assertEqual(victim2['pid'], 100)
+        self.assertEqual(kind2, 'tool')
+
+    def test_live_setsid_detached_process_is_killed_over_smaller_tool(self):
+        engine = self.hold(32, 'claude', 'tool', '16')
+        tool = int(engine.stdout.readline())
+        os.symlink(f'/proc/{tool}', self.proc / str(tool))
+        detached = self.hold(64, 'python3', start_new_session=True)
+        bridge = self.hold(16, 'cc-connect')
+
+        self.usage(180 * MIB, limit=200 * MIB)
+        line = watchdog.check(self.cgroup, self.proc)
+
+        self.assertEqual(detached.wait(timeout=3), -signal.SIGKILL)
+        self.assertIsNone(engine.poll())
+        self.assertIsNone(bridge.poll())
+        self.assertIsNotNone(line)
+        self.assertIn('独立用户进程', line)
+        self.assertIn(f'pid {detached.pid}', line)
+        self.assertIn('GiB', line)
+
+    def test_detached_vite_and_chrome_killed_while_all_core_daemons_protected(self):
+        self._populate_all_core_daemons()
+        self.assertEqual(watchdog.select_victim(watchdog.processes(self.proc)), (None, None))
+        self.assertIsNone(watchdog.largest_tool(watchdog.processes(self.proc)))
+
+        self.fake(300, 'node', 1, 'node', 1700, argv=['node', '/data/work/app/node_modules/.bin/vite'])
+        self.fake(301, 'chrome', 1, '/opt/ms-playwright/chromium-1200/chrome-linux/chrome', 2100,
+                  argv=['/opt/ms-playwright/chromium-1200/chrome-linux/chrome', '--headless', '--no-sandbox'])
+        self.fake(302, 'chrome', 301, '/opt/ms-playwright/chromium-1200/chrome-linux/chrome', 1500,
+                  argv=['/opt/ms-playwright/chromium-1200/chrome-linux/chrome', '--type=renderer'])
+
+        # Highest RSS detached processes are killed in descending order, never touching core daemons.
+        for expected_pid in (301, 300, 302):
+            victim, kind = watchdog.select_victim(watchdog.processes(self.proc))
+            self.assertIsNotNone(victim)
+            self.assertEqual(victim['pid'], expected_pid)
+            self.assertEqual(kind, 'detached')
+            (self.proc / str(expected_pid)).rename(self.root / f'gone-{expected_pid}')
+
+        self.assertEqual(watchdog.select_victim(watchdog.processes(self.proc)), (None, None))
+
+    def test_spoofed_user_scripts_cannot_evade_watchdog(self):
+        spoofed_cases = [
+            (401, 'python3', ['python3', '/data/work/wp-feishu-bot.py']),
+            (402, 'python3', ['python3', '-I', '/data/work/wp-sleep-manager.py']),
+            (403, 'python3', ['python3', '/data/work/hog.py', '/opt/workpartner/bin/wp-feishu-bot.py']),
+            (404, 'python3', ['python3', '-c', 'import time; time.sleep(60)', '/opt/workpartner/bin/wp-feishu-bot.py']),
+            (405, 'python3', ['python3', '-m', 'http.server', '/opt/workpartner/bin/wp-feishu-bot.py']),
+            (406, 'python3', ['python3', '/opt/workpartner/bin/../../data/work/hog.py']),
+            (407, 'python3', ['python3', 'wp-feishu-bot.py']),
+            (408, 'node', ['node', '/data/work/workspace.mjs']),
+            (409, 'node', ['node', '-e', 'setInterval(()=>{}, 1000)', '/opt/workpartner/bin/wp-oauth-mcp-proxy.mjs']),
+            (410, 'node', ['/opt/aionui/bundled-aioncore/linux-x64/managed-resources/node/node-v24.11.0-linux-x64/bin/node',
+                           '/data/work/vite.js']),
+            (411, 'start.sh', ['/bin/bash', '/data/work/start.sh']),
+            (412, 'bash', ['/bin/bash', '-c', 'echo /opt/workpartner/bin/start.sh']),
+        ]
+        for pid, comm, argv in spoofed_cases:
+            with self.subTest(pid=pid, argv=argv):
+                entry = self.proc / str(pid)
+                self.fake(pid, comm, 1, argv[0], 512, argv=argv)
+                table = watchdog.processes(self.proc)
+                self.assertFalse(watchdog.is_protected_core(table[pid]))
+                victim, kind = watchdog.select_victim(table)
+                self.assertIsNotNone(victim)
+                self.assertEqual(victim['pid'], pid)
+                self.assertEqual(kind, 'detached')
+                entry.rename(self.root / f'gone-{pid}')
+
+    def test_cc_connect_protected_but_descendant_tools_are_killable(self):
+        self.fake(1, 'start.sh', 0, '/bin/bash', 50, argv=['/bin/bash', '/opt/workpartner/bin/start.sh'])
+        self.fake(10, 'cc-connect', 1, '/opt/workpartner/bin/cc-connect', 1500,
+                  argv=['/opt/workpartner/bin/cc-connect'])
+        self.fake(11, 'claude', 10, '/opt/claude/bin/claude', 1500, argv=['/opt/claude/bin/claude'])
+        self.fake(12, 'python3', 11, 'python3', 400, argv=['python3', '/data/work/tool.py'])
+        self.fake(13, 'python3', 10, 'python3', 600, argv=['python3', '/data/work/direct_tool.py'])
+
+        victim1, kind1 = watchdog.select_victim(watchdog.processes(self.proc))
+        self.assertEqual((victim1['pid'], kind1), (13, 'detached'))
+        (self.proc / '13').rename(self.root / 'gone-13')
+
+        victim2, kind2 = watchdog.select_victim(watchdog.processes(self.proc))
+        self.assertEqual((victim2['pid'], kind2), (12, 'tool'))
+        (self.proc / '12').rename(self.root / 'gone-12')
+
+        # Only start.sh, cc-connect, and claude remain: none may be killed.
+        self.assertEqual(watchdog.select_victim(watchdog.processes(self.proc)), (None, None))
+
+    def test_core_and_aioncore_only_falls_through_to_tier2_oom_fallback(self):
+        self._populate_all_core_daemons()
+        # Make aioncore dominate a 6 GiB container; add a tiny 2 MiB helper and a huge zombie.
+        (self.proc / '20' / 'statm').write_text(f'1 {4500 * MIB // watchdog.PAGE} 0\n')
+        self.fake(500, 'sed', 2, 'sed', 2, argv=['sed', '-u', '-E', 's/a/b/'])
+        self.fake(501, 'python3', 1, 'python3', 3000, argv=['python3', '/data/work/zombie.py'], state='Z')
+
+        state = watchdog.WatchdogState()
+        # At 88% (above Tier 1 85%, below Tier 2 92%): kills nothing (all core protected, sed < 32 MiB, zombie skipped).
+        self.usage(5400 * MIB, limit=6144 * MIB)
+        with patch.dict(os.environ, {'WP_SLEEP_ENABLED': '1'}, clear=False), \
+                patch.object(watchdog, '_terminate_web_backend', return_value='SIGTERM') as term, \
+                patch('os.kill') as mock_kill:
+            self.assertIsNone(watchdog.check(self.cgroup, self.proc, state=state, now=1.0))
+            mock_kill.assert_not_called()
+            term.assert_not_called()
+
+        # At 94% (above Tier 2 92%): falls cleanly into Tier 2 web backend recycle after 3 samples.
+        self.usage(5780 * MIB, limit=6144 * MIB)
+        with patch.dict(os.environ, {'WP_SLEEP_ENABLED': '1'}, clear=False), \
+                patch.object(watchdog, '_terminate_web_backend', return_value='SIGTERM') as term, \
+                patch('os.kill') as mock_kill:
+            self.assertIsNone(watchdog.check(self.cgroup, self.proc, state=state, now=2.0))
+            self.assertIsNone(watchdog.check(self.cgroup, self.proc, state=state, now=2.2))
+            line = watchdog.check(self.cgroup, self.proc, state=state, now=2.4)
+            mock_kill.assert_not_called()
+            term.assert_called_once()
+            self.assertIsNotNone(line)
+            self.assertIn('OOM兜底', line)
+
+    def test_self_pid_is_always_protected(self):
+        my_pid = os.getpid()
+        self.fake(my_pid, 'python3', 1, 'python3', 3000, argv=['python3', '/tmp/custom.py'])
+        table = watchdog.processes(self.proc)
+        self.assertTrue(watchdog.is_protected_core(table[my_pid]))
+        self.assertEqual(watchdog.select_victim(table), (None, None))
 
 
 if __name__ == '__main__':
