@@ -22,11 +22,30 @@ const ALLOWED_ACP_METHODS = new Set([
 const MAX_WS_PAYLOAD = 32 * 1024 * 1024;
 const MAX_MCP_BODY = 2 * 1024 * 1024;
 const MAX_SESSION_OWNERS = 4096;
+const INTERNAL_ERROR_CODE = -32603;
 export const MCP_PATH_PREFIX = '/_wp/mcp/acp/';
 export const POD_ACP_PATH = '/_wp/acp/pod';
 const POD_WS_PATH = POD_ACP_PATH;
 
 const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+function isValidCloseCode(code) {
+  return Number.isInteger(code) && (
+    (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006)
+    || (code >= 3000 && code <= 4999)
+  );
+}
+
+function truncateCloseReason(reason, maxBytes = 120) {
+  const str = String(reason ?? '');
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+  let out = '';
+  for (const ch of str) {
+    if (Buffer.byteLength(out + ch, 'utf8') > maxBytes) break;
+    out += ch;
+  }
+  return out;
+}
 
 function parseBoundedInt(raw, min, max) {
   if (raw === null || raw === undefined || raw === '') return null;
@@ -467,8 +486,8 @@ export function createCodexAcpRelay({
             if (!ws) continue;
             try {
               if (ws.readyState === WebSocket.OPEN) {
-                const safeCode = (code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 && code !== 1015) ? code : 1000;
-                ws.close(safeCode, String(reason).slice(0, 120));
+                const safeCode = isValidCloseCode(code) ? code : 1000;
+                ws.close(safeCode, truncateCloseReason(reason, 120));
                 const killTimer = setTimeout(() => { try { ws.terminate(); } catch {} }, 1000);
                 killTimer.unref();
                 ws.once('close', () => clearTimeout(killTimer));
@@ -534,8 +553,16 @@ export function createCodexAcpRelay({
         }
       });
       upstreamWs.on('message', (data, isBinary) => handleUpstreamMessage(bridge, data, isBinary));
-      upstreamWs.on('close', (code, reason) => bridge.teardown(code || 1000, reason?.toString() || 'upstream_closed'));
-      upstreamWs.on('error', () => bridge.teardown(4502, 'upstream_error'));
+      upstreamWs.on('close', (code, reason) => bridge.teardown(code || 1000, reason?.toString('utf8') || 'upstream_closed'));
+      upstreamWs.on('error', err => {
+        const match = /Unexpected server response:\s*(\d{3})/.exec(String(err?.message || ''));
+        const status = match ? Number(match[1]) : 0;
+        if (status === 401) return bridge.teardown(4401, 'upstream_auth_error');
+        if (status === 403) return bridge.teardown(4403, 'upstream_auth_error');
+        if (status === 429 || status === 503) return bridge.teardown(4503, 'upstream_overloaded');
+        if (status === 504) return bridge.teardown(4504, 'upstream_timeout');
+        bridge.teardown(4502, 'upstream_error');
+      });
     });
   }
 
@@ -622,7 +649,7 @@ export function createCodexAcpRelay({
       };
       const timer = setTimeout(() => finish({
         status: 504,
-        body: { jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'MCP request timed out' } },
+        body: { jsonrpc: '2.0', id: body.id, error: { code: INTERNAL_ERROR_CODE, message: 'MCP request timed out' } },
       }), mcpTimeoutMs);
       timer.unref();
       req.on('close', onClientClose);
@@ -630,13 +657,13 @@ export function createCodexAcpRelay({
         resolve: outcome => finish(outcome),
         fail: (status, message) => finish({
           status,
-          body: { jsonrpc: '2.0', id: body.id, error: { code: -32000, message } },
+          body: { jsonrpc: '2.0', id: body.id, error: { code: INTERNAL_ERROR_CODE, message } },
         }),
       });
       if (!sendToPod(bridge, { type: 'mcp_request', reqId, body })) {
         finish({
           status: 503,
-          body: { jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'Pod bridge unavailable' } },
+          body: { jsonrpc: '2.0', id: body.id, error: { code: INTERNAL_ERROR_CODE, message: 'Pod bridge unavailable' } },
         });
       }
     });

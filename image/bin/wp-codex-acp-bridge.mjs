@@ -15,8 +15,15 @@ const SESSION_DIR_BASENAME = '.wp-codex-acp-sessions';
 const LEGACY_SESSION_STORE_BASENAME = '.wp-codex-acp-sessions.json';
 const MAX_PERSISTED_SESSIONS = 512;
 const DEFAULT_RETRY_429_DELAYS_MS = [2000, 4000];
+const INTERNAL_ERROR_CODE = -32603;
+const ACP_AUTH_REQUIRED_CODE = -32000;
+const STANDARD_CLIENT_RPC_CODES = new Set([-32700, -32600, -32601, -32602]);
 const RETRY_429_THOUGHT_TEXT = '正在等待当前账号另一个对话释放官方专车...\n';
 const BUSY_429_ERROR_MESSAGE = '当前账号已有另一个 GPT 对话正在运行，请等待其本轮回答结束或先停止后再重试';
+const OVERLOADED_ERROR_MESSAGE = '当前模型服务满载或繁忙，请稍后重试或切换其他模型';
+const TIMEOUT_ERROR_MESSAGE = '模型响应超时，请重试或切换其他模型';
+const DISCONNECTED_ERROR_MESSAGE = '与模型服务连接中断，请重试';
+const AUTH_ERROR_MESSAGE = '模型服务凭证异常，请联系管理员排查';
 const DEFAULT_MODELS = [
   { id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' },
   { id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol' },
@@ -83,6 +90,138 @@ function isSessionNotFoundError(err) {
   if (/access denied/i.test(message)) return false;
   if (code === -32001 || code === -32002 || code === -32004) return true;
   return /session.*not\s+found|not\s+found.*session|unknown\s+session|invalid\s+session|does\s+not\s+exist|no\s+such\s+session/i.test(message);
+}
+
+function sanitizeBriefReason(raw) {
+  const text = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  return text.length > 160 ? `${text.slice(0, 157)}...` : text;
+}
+
+function formatFriendlyError(prefix, rawReason) {
+  const detail = sanitizeBriefReason(rawReason);
+  if (!detail || detail === prefix || detail.startsWith(prefix)) return prefix;
+  return `${prefix}（${detail}）`;
+}
+
+function buildGatewayError(params = {}) {
+  const reason = typeof params?.reason === 'string' ? params.reason.trim() : '';
+  const message = typeof params?.message === 'string' ? params.message.trim() : '';
+  const rawCode = params?.code;
+  const codeStr = (typeof rawCode === 'number' && Number.isFinite(rawCode))
+    || (typeof rawCode === 'string' && rawCode.trim())
+    ? String(rawCode).trim()
+    : '';
+
+  let detail = '';
+  if (reason && message) {
+    detail = message.toLowerCase().includes(reason.toLowerCase()) ? message : `${reason}: ${message}`;
+  } else {
+    detail = message || reason || (codeStr ? `gateway error (${codeStr})` : 'gateway error');
+  }
+
+  const err = new Error(detail);
+  err.fromGatewayError = true;
+  if (reason) err.gatewayErrorReason = reason;
+  if (codeStr) err.gatewayErrorCode = codeStr;
+  const numericCode = Number(rawCode);
+  if (Number.isInteger(numericCode)) {
+    if (numericCode >= 4000 && numericCode <= 4999) {
+      err.closeCode = numericCode;
+    } else if (numericCode >= 400 && numericCode < 600 && numericCode !== 429) {
+      err.statusCode = numericCode;
+    }
+  }
+  return err;
+}
+
+function buildSocketCloseError(code, reasonStr) {
+  const detail = reasonStr ? `${code}:${reasonStr}` : String(code);
+  let err;
+  if (code === 4503) {
+    err = new Error(`Upstream overloaded (${detail})`);
+  } else if (code === 4504) {
+    err = new Error(`Upstream timeout (${detail})`);
+  } else if (code === 4401 || code === 4403) {
+    err = new Error(`Upstream authentication failed (${detail})`);
+  } else {
+    err = new Error(`Upstream socket closed (${detail})`);
+  }
+  err.closeCode = code;
+  if (reasonStr) err.closeReason = reasonStr;
+  if (code === 4029) err.statusCode = 429;
+  return err;
+}
+
+function classifyFriendlyError(err, rawMessage) {
+  const parts = [
+    rawMessage,
+    err?.gatewayErrorReason,
+    err?.gatewayErrorCode,
+    err?.closeReason,
+    err?.statusCode !== undefined ? String(err.statusCode) : '',
+    err?.closeCode !== undefined ? String(err.closeCode) : '',
+  ].filter(Boolean).join(' ');
+
+  const isAuth = err?.statusCode === 401
+    || err?.statusCode === 403
+    || err?.closeCode === 4401
+    || err?.closeCode === 4403
+    || /(?:\b401\b|\b403\b|authentication|token_revoked|unauthorized|invalid_grant|auth_error|auth_failed|invalid_token|expired_token)/i.test(parts);
+  if (isAuth) {
+    return formatFriendlyError(AUTH_ERROR_MESSAGE, rawMessage || err?.gatewayErrorReason);
+  }
+
+  const isOverloaded = err?.statusCode === 429
+    || err?.closeCode === 4029
+    || err?.closeCode === 4503
+    || /(?:\b429\b|\b4029\b|\b4503\b|serverOverloaded|server_overloaded|at[\s_-]+capacity|too[\s_-]+many[\s_-]+requests|rate[\s_-]+limit|overloaded)/i.test(parts);
+  if (isOverloaded) {
+    return formatFriendlyError(OVERLOADED_ERROR_MESSAGE, rawMessage || err?.gatewayErrorReason);
+  }
+
+  const isTimeout = err?.statusCode === 504
+    || err?.closeCode === 4504
+    || /(?:\b4504\b|upstream_timeout|timed out waiting for upstream|upstream rpc timed out|request_timeout|response_timeout|gateway_timeout)/i.test(parts);
+  if (isTimeout) {
+    return formatFriendlyError(TIMEOUT_ERROR_MESSAGE, rawMessage || err?.gatewayErrorReason);
+  }
+
+  const isDisconnected = err?.closeCode !== undefined
+    || /(?:upstream socket closed|upstream socket error|upstream bridge socket is not|upstream_closing|upstream_closed|upstream_error|upstream_connect_failed|\b4502\b|econnreset|econnrefused|epipe|socket hang up|connection closed|disconnected)/i.test(parts);
+  if (isDisconnected) {
+    return formatFriendlyError(DISCONNECTED_ERROR_MESSAGE, rawMessage || err?.gatewayErrorReason);
+  }
+
+  return null;
+}
+
+export function normalizeClientError(err) {
+  const rpc = err?.rpcError && typeof err.rpcError === 'object' ? err.rpcError : null;
+  const rawCode = Number.isInteger(rpc?.code) ? rpc.code : INTERNAL_ERROR_CODE;
+  const safeCode = rawCode === ACP_AUTH_REQUIRED_CODE ? INTERNAL_ERROR_CODE : rawCode;
+  const rawMessage = String(rpc?.message || err?.message || (typeof err === 'string' ? err : '') || 'Bridge request failed');
+
+  if (err?.preserveMessage) {
+    return { code: safeCode, message: rawMessage };
+  }
+
+  if (STANDARD_CLIENT_RPC_CODES.has(safeCode)) {
+    return rpc?.data !== undefined
+      ? { code: safeCode, message: rawMessage, data: rpc.data }
+      : { code: safeCode, message: rawMessage };
+  }
+
+  const friendly = classifyFriendlyError(err, rawMessage);
+  if (friendly) {
+    return { code: safeCode, message: friendly };
+  }
+
+  if (rpc && rawCode !== ACP_AUTH_REQUIRED_CODE && rpc.data !== undefined) {
+    return { code: safeCode, message: rawMessage, data: rpc.data };
+  }
+
+  return { code: safeCode, message: rawMessage };
 }
 
 function parseRetryDelays(raw) {
@@ -211,6 +350,7 @@ export function createCodexAcpBridge({
   legacySessionStoreFile = sessionStoreFile ?? env.WP_CODEX_ACP_SESSION_STORE ?? path.join(workspaceRoot, LEGACY_SESSION_STORE_BASENAME),
   config = parseConfig(env.WP_CODEX_ACP_CONFIG),
   readyTimeoutMs = Number(env.WP_CODEX_ACP_READY_TIMEOUT_MS) || READY_TIMEOUT_MS,
+  rpcTimeoutMs = Number(env.WP_CODEX_ACP_RPC_TIMEOUT_MS) || RPC_TIMEOUT_MS,
   retry429DelaysMs = parseRetryDelays(env.WP_CODEX_ACP_429_BACKOFF_MS),
   createSocket = (url, options) => new WpWebSocket(url, options),
   writeStdout = line => process.stdout.write(`${line}\n`),
@@ -444,7 +584,7 @@ export function createCodexAcpBridge({
     });
   }
 
-  function callUpstream(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+  function callUpstream(method, params, timeoutMs = rpcTimeoutMs) {
     return new Promise((resolve, reject) => {
       if (!ws || ws.readyState !== WS_OPEN) {
         reject(new Error('Upstream bridge socket is not open'));
@@ -453,7 +593,9 @@ export function createCodexAcpBridge({
       const rpcId = `__wp_acp_${nextInternalId++}`;
       const timer = setTimeout(() => {
         pendingUpstream.delete(rpcId);
-        reject(new Error(`Upstream RPC timed out: ${method}`));
+        const timeoutErr = new Error(`Upstream RPC timed out: ${method}`);
+        timeoutErr.rpcTimedOut = true;
+        reject(timeoutErr);
       }, timeoutMs);
       timer.unref?.();
 
@@ -494,9 +636,21 @@ export function createCodexAcpBridge({
     emitThoughtChunk(`正在排队等待远程对话服务（前方第 ${pos} 位）...\n`);
   }
 
+  function handleGatewayError(params) {
+    const err = buildGatewayError(params);
+    log(`upstream gateway error (${err.message}); failing pending requests and resetting connection`);
+    dropConnection(err, { terminate: !wsReady || !wsInitialized });
+  }
+
   function handleUpstreamAcp(payload, sourceSock) {
     if (sourceSock && ws !== sourceSock) return;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+
+    // Intercept gateway fail-fast error notifications/requests before any client forwarding.
+    if (payload.method === '_gateway/error') {
+      handleGatewayError(payload.params || {});
+      return;
+    }
 
     // Notifications without an id
     if (!Object.hasOwn(payload, 'id') || payload.id === undefined) {
@@ -713,7 +867,8 @@ export function createCodexAcpBridge({
           });
 
           sock.on('close', (code, reason) => {
-            const detail = reason ? `${code}:${reason}` : String(code);
+            const reasonStr = typeof reason === 'string' ? reason : (reason ? String(reason) : '');
+            const detail = reasonStr ? `${code}:${reasonStr}` : String(code);
             log(`upstream socket closed (${detail})`);
             if (ws === sock) {
               ws = null;
@@ -723,9 +878,7 @@ export function createCodexAcpBridge({
               wsClosing = false;
               wsReady = false;
               wsInitialized = false;
-              const closeErr = new Error(`Upstream socket closed (${detail})`);
-              if (code === 4029) closeErr.statusCode = 429;
-              failAllPending(closeErr);
+              failAllPending(buildSocketCloseError(code, reasonStr));
             }
           });
         });
@@ -769,7 +922,8 @@ export function createCodexAcpBridge({
             }
             const busyErr = new Error(BUSY_429_ERROR_MESSAGE);
             busyErr.statusCode = 429;
-            busyErr.rpcError = { code: -32000, message: BUSY_429_ERROR_MESSAGE };
+            busyErr.preserveMessage = true;
+            busyErr.rpcError = { code: INTERNAL_ERROR_CODE, message: BUSY_429_ERROR_MESSAGE };
             throw busyErr;
           }
           throw err;
@@ -1072,6 +1226,9 @@ export function createCodexAcpBridge({
           emit({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', sessionId: session.localId } });
           return;
         }
+        if (err?.rpcTimedOut && ws) {
+          dropConnection(err, { terminate: true });
+        }
         throw err;
       } finally {
         promptInFlight = false;
@@ -1149,10 +1306,7 @@ export function createCodexAcpBridge({
       emit({
         jsonrpc: '2.0',
         id: msg.id,
-        error: err?.rpcError || {
-          code: -32000,
-          message: err?.message || 'Bridge request failed',
-        },
+        error: normalizeClientError(err),
       });
     }
   }
