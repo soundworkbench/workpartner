@@ -504,17 +504,22 @@ test('DAU leaderboard upgrades seamlessly to dual view when dau.awards is presen
     assert.equal(podium.length, 3);
     assert.equal(find(podium[0], 'wp-dau-name')[0].textContent, '会议整理');
     assert.equal(find(podium[2], 'wp-dau-name')[0].textContent, '第 3 名空缺');
+    // Rules card renders directly below podium, not hidden inside <details>.
+    const body = find(board, 'wp-dau-body')[0];
+    assert.equal(body.children[0].className, 'wp-dau-podium');
+    assert.equal(body.children[1].className, 'wp-awards-rules-card');
+    assert.equal(find(body.children[1], 'wp-awards-rules-title')[0].textContent, '评奖规则');
+    assert.equal(findTag(body.children[1], 'li').length, 2);
     assert.equal(findClass(board, 'wp-awards-runners').length, 1);
     assert.equal(findClass(board, 'wp-awards-excluded').length, 1);
     const badges = find(board, 'wp-awards-badge').map(node => node.textContent);
     assert.deepEqual(badges, ['指定部门不参奖', '系统预装']);
     const details = findTag(board, 'details');
-    assert.equal(details.length, 2);
+    assert.equal(details.length, 1);
     assert.match(find(details[0], 'wp-dau-sub')[0].textContent, /首期核算/);
-    assert.equal(findTag(details[1], 'li').length, 2);
     assert.equal(find(board, 'wp-dau-tabs')[0].hidden, true);
 
-    // Switch to Top Active Skills view: defaults to thisWeek and shows reason tags.
+    // Switch to Top Active Skills view: defaults to thisWeek, shows reason tags and collapsed rules entry.
     const viewTabs = findClass(board, 'wp-dau-view-tab');
     viewTabs.find(tab => tab.dataset.view === 'dau').click();
     assert.equal(find(board, 'wp-dau-title')[0].textContent, '热门技能日活榜');
@@ -523,6 +528,10 @@ test('DAU leaderboard upgrades seamlessly to dual view when dau.awards is presen
     assert.deepEqual(periodTabs.map(tab => tab.dataset.period), ['thisWeek', 'lastWeek', 'today', 'last30d']);
     assert.equal(periodTabs[0]['aria-pressed'], 'true');
     assert.deepEqual(find(board, 'wp-dau-reason-tag').map(node => node.textContent), ['指定部门不参奖']);
+    const dauDetails = findTag(board, 'details');
+    assert.equal(dauDetails.length, 1);
+    assert.equal(findTag(dauDetails[0], 'summary')[0].textContent, '查看评奖规则');
+    assert.equal(findTag(dauDetails[0], 'li').length, 2);
 
     // Switch to lastWeek tab without extra network requests.
     periodTabs.find(tab => tab.dataset.period === 'lastWeek').click();
@@ -531,16 +540,43 @@ test('DAU leaderboard upgrades seamlessly to dual view when dau.awards is presen
   } finally { view.dispose(); }
 });
 
-test('DAU dual view English copy and thisWeek-only company usage badge fallback', async () => {
+test('DAU dual view folds excluded skills beyond five and supports English copy', async () => {
   const dau = awardsLeaderboardSnapshot();
   dau.awards.status = 'confirmed';
   dau.awards.history = [{ start: '2026-11-30', end: '2026-12-06', label: '2026-11-30 ~ 2026-12-06', winners: [{ rank: 1, name: 'prev', displayName: 'Prev', authorName: 'A', prizePersonDays: 10, prizeUniqueUsers: 4 }] }];
+  dau.awards.excluded = Array.from({ length: 8 }, (_, i) => ({
+    overallRank: i === 0 ? null : i + 2,
+    name: `excl-${i + 1}`,
+    displayName: `Excluded ${i + 1}`,
+    authorName: `Author ${i + 1}`,
+    prizePersonDays: 20 - i,
+    prizeUniqueUsers: i < 5 ? 5 : 2,
+    reason: i === 0 ? 'preinstalled' : i < 5 ? 'department' : 'below_min_users',
+    reasonLabel: '',
+  }));
   delete dau.windows.last7d;
+
+  const zh = await submissionView({ locale: 'zh-CN', dau, company: [{ name: 'meeting-notes', displayName: '会议整理', author: 'A', installs: 10 }] });
+  try {
+    const exclSec = findClass(zh.host, 'wp-awards-excluded')[0];
+    const primaryList = exclSec.children.find(n => n.className === 'wp-dau-list');
+    assert.equal(primaryList.children.length, 5);
+    const more = findClass(exclSec, 'wp-awards-excluded-more')[0];
+    assert.ok(more);
+    assert.equal(findTag(more, 'summary')[0].textContent, '展开其余 3 项不参奖记录');
+    assert.equal(findClass(more, 'wp-awards-excluded-row').length, 3);
+  } finally { zh.dispose(); }
+
   const view = await submissionView({ locale: 'en-US', dau, company: [{ name: 'meeting-notes', displayName: 'Meeting Notes', author: 'A', installs: 10 }] });
   try {
     const board = find(view.host, 'wp-skills-leaderboard')[0];
     assert.equal(find(board, 'wp-dau-title')[0].textContent, 'Skill Launch Awards · Last Week');
     assert.equal(findClass(board, 'wp-awards-status')[0].textContent, 'Confirmed');
+    assert.equal(find(board, 'wp-awards-rules-title')[0].textContent, 'Award rules');
+    const more = findClass(board, 'wp-awards-excluded-more')[0];
+    assert.equal(findTag(more, 'summary')[0].textContent, 'Show 3 more excluded skills');
+    findClass(board, 'wp-dau-view-tab').find(tab => tab.dataset.view === 'dau').click();
+    assert.equal(findTag(board, 'summary')[0].textContent, 'View award rules');
     assert.match(find(find(view.host, 'wp-skills-section')[1], 'wp-skill-meta')[0].textContent, /15 active\/wk/);
   } finally { view.dispose(); }
 });
