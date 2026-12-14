@@ -631,6 +631,7 @@ test('wp-overlay.js: delayed /api/settings/client still replaces placeholder/tit
     addEventListener() {},
     removeEventListener() {},
     WpSmoothText: { SmoothText: class {}, repairStreamingMarkdown: x => x },
+    wpArchive: { render() {} },
     wpSettings: { get: () => ({ language: 'zh-CN' }), subscribe: () => () => {}, ready: Promise.resolve() },
   };
   sandbox.window = sandbox;
