@@ -361,6 +361,7 @@ export function organizationData(environment = process.env) {
   if (typeof market.autoPublish !== 'boolean') throw new Error('Invalid market.autoPublish');
   if (!['strict', 'relaxed'].includes(market.autoPublishPolicy)) throw new Error('Invalid market.autoPublishPolicy');
   if (!Array.isArray(market.dauUsers) || market.dauUsers.some(value => typeof value !== 'string' || !value.trim())) throw new Error('Invalid market.dauUsers');
+  if (!Array.isArray(market.awardsUsers) || market.awardsUsers.some(value => typeof value !== 'string' || !value.trim())) throw new Error('Invalid market.awardsUsers');
   for (const key of ['approvers', 'reservedPrefixes', 'protectedNames', 'preinstalled']) {
     if (!Array.isArray(market[key]) || market[key].some(value => typeof value !== 'string' || !value)) throw new Error(`Invalid market.${key}`);
   }

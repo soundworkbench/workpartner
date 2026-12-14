@@ -96,6 +96,16 @@ test('organization validates market.dauUsers as an allowlist of nonempty strings
   }
 });
 
+test('organization validates market.awardsUsers as an allowlist of nonempty strings', t => {
+  assert.deepEqual(resolveOrganization(fixture(t)).market.awardsUsers, []);
+  for (const value of [[], ['alice'], [' u-alice '], ['*']]) {
+    assert.deepEqual(resolveOrganization(fixture(t, { market: { awardsUsers: value } })).market.awardsUsers, value);
+  }
+  for (const value of [null, {}, '', 'alice', [null], [1], [''], ['   ']]) {
+    assert.throws(() => resolveOrganization(fixture(t, { market: { awardsUsers: value } })), /Invalid market\.awardsUsers/);
+  }
+});
+
 test('organization validates market.autoPublishPolicy and defaults to strict', t => {
   assert.equal(resolveOrganization(fixture(t)).market.autoPublishPolicy, 'strict');
   for (const policy of ['strict', 'relaxed']) {

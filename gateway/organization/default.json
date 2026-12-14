@@ -241,6 +241,7 @@
     "autoPublishPolicy": "strict",
     "approvers": [],
     "dauUsers": [],
+    "awardsUsers": [],
     "trustedDomains": [],
     "reservedPrefixes": [],
     "protectedNames": [

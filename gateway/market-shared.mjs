@@ -463,6 +463,7 @@ export function createSharedSkillStore({
   sharedDir,
   approvers = [],
   dauUsers = [],
+  awardsUsers = [],
   reservedPrefixes = [],
   protectedNames = [],
   trustedDomains = [],
@@ -522,79 +523,202 @@ export function createSharedSkillStore({
   dauUsers = Array.isArray(dauUsers)
     ? dauUsers.filter(value => typeof value === 'string').map(value => value.trim()).filter(Boolean)
     : [];
+  awardsUsers = Array.isArray(awardsUsers)
+    ? awardsUsers.filter(value => typeof value === 'string').map(value => value.trim()).filter(Boolean)
+    : [];
   const dauVisible = user => Boolean(user && (
     dauUsers.includes('*')
     || (user.slug && dauUsers.includes(user.slug))
     || (user.unionId && dauUsers.includes(user.unionId))
   ));
+  const awardsVisible = user => Boolean(user && (
+    awardsUsers.includes('*')
+    || (user.slug && awardsUsers.includes(user.slug))
+    || (user.unionId && awardsUsers.includes(user.unionId))
+  ));
   const dauWindows = ['today', 'last7d', 'last30d'];
+  const allDauWindows = ['today', 'last7d', 'last30d', 'thisWeek', 'lastWeek'];
+  const AWARD_STATUSES = new Set(['preview', 'confirmed']);
+  const AWARD_REASONS = new Set(['preinstalled', 'department', 'already_awarded', 'below_min_users']);
   const plainObject = value => value !== null && typeof value === 'object'
     && [Object.prototype, null].includes(Object.getPrototypeOf(value));
   const count = value => Number.isSafeInteger(value) && value >= 0;
-  const date = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const positiveInt = value => Number.isSafeInteger(value) && value >= 1;
+  const date = value => {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const parsed = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+  };
+  const optionalText = (value, limit) => value === undefined || (typeof value === 'string' && value.length <= limit);
+  const validAwardEntry = entry => plainObject(entry)
+    && positiveInt(entry.rank)
+    && typeof entry.name === 'string' && NAME.test(entry.name)
+    && optionalText(entry.displayName, 120)
+    && optionalText(entry.authorName, 120)
+    && count(entry.prizePersonDays)
+    && count(entry.prizeUniqueUsers)
+    && (entry.installs === undefined || count(entry.installs));
+  const validExcludedEntry = entry => plainObject(entry)
+    && (entry.overallRank === undefined || entry.overallRank === null || count(entry.overallRank))
+    && typeof entry.name === 'string' && NAME.test(entry.name)
+    && optionalText(entry.displayName, 120)
+    && optionalText(entry.authorName, 120)
+    && count(entry.prizePersonDays)
+    && count(entry.prizeUniqueUsers)
+    && (entry.installs === undefined || count(entry.installs))
+    && AWARD_REASONS.has(entry.reason)
+    && optionalText(entry.reasonLabel, 80);
+  const validHistoryEntry = entry => plainObject(entry)
+    && date(entry.start) && date(entry.end)
+    && optionalText(entry.label, 80)
+    && (entry.confirmedAt === undefined || entry.confirmedAt === null
+      || (typeof entry.confirmedAt === 'string' && entry.confirmedAt.length <= 64))
+    && Array.isArray(entry.winners) && entry.winners.length <= 20
+    && entry.winners.every(validAwardEntry);
+  function validAwards(awards) {
+    if (!plainObject(awards)) return false;
+    if (!plainObject(awards.period) || !date(awards.period.start) || !date(awards.period.end)
+      || !optionalText(awards.period.label, 80)) return false;
+    if (!AWARD_STATUSES.has(awards.status)) return false;
+    if (awards.minUniqueUsers !== undefined && !count(awards.minUniqueUsers)) return false;
+    if (awards.rules !== undefined && (!Array.isArray(awards.rules) || awards.rules.length > 30
+      || awards.rules.some(rule => typeof rule !== 'string' || !rule.trim() || rule.length > 300))) return false;
+    if (!Array.isArray(awards.winners) || awards.winners.length > 20
+      || !awards.winners.every(validAwardEntry)) return false;
+    if (awards.runnerUps !== undefined && (!Array.isArray(awards.runnerUps) || awards.runnerUps.length > 50
+      || !awards.runnerUps.every(validAwardEntry))) return false;
+    if (awards.excluded !== undefined && (!Array.isArray(awards.excluded) || awards.excluded.length > 100
+      || !awards.excluded.every(validExcludedEntry))) return false;
+    if (awards.history !== undefined && (!Array.isArray(awards.history) || awards.history.length > 104
+      || !awards.history.every(validHistoryEntry))) return false;
+    return true;
+  }
   function validDau(payload) {
-    return plainObject(payload) && payload.version === 1
-      && typeof payload.generatedAt === 'string' && Boolean(payload.generatedAt.trim())
-      && plainObject(payload.windows) && dauWindows.some(key => Object.hasOwn(payload.windows, key))
-      && dauWindows.every(key => {
-        if (!Object.hasOwn(payload.windows, key)) return true;
-        const window = payload.windows[key];
-        return plainObject(window) && date(window.start) && date(window.end)
-          && ['eligible', 'preinstalled'].every(group => Array.isArray(window[group])
-            && window[group].every(item => plainObject(item) && typeof item.name === 'string' && NAME.test(item.name)
-              && count(item.prizePersonDays) && count(item.prizeUniqueUsers)));
-      });
+    if (!plainObject(payload) || payload.version !== 1
+      || typeof payload.generatedAt !== 'string' || !payload.generatedAt.trim() || payload.generatedAt.length > 64
+      || !plainObject(payload.windows) || !allDauWindows.some(key => Object.hasOwn(payload.windows, key))) {
+      return false;
+    }
+    const windowsOk = allDauWindows.every(key => {
+      if (!Object.hasOwn(payload.windows, key)) return true;
+      const window = payload.windows[key];
+      return plainObject(window) && date(window.start) && date(window.end)
+        && ['eligible', 'preinstalled'].every(group => Array.isArray(window[group])
+          && window[group].every(item => plainObject(item)
+            && typeof item.name === 'string' && NAME.test(item.name)
+            && count(item.prizePersonDays) && count(item.prizeUniqueUsers)
+            && optionalText(item.awardTag, 64)
+            && (item.awardReason === undefined || item.awardReason === '' || AWARD_REASONS.has(item.awardReason))
+            && optionalText(item.awardReasonLabel, 80)));
+    });
+    if (!windowsOk) return false;
+    if (Object.hasOwn(payload, 'awards') && payload.awards !== undefined && !validAwards(payload.awards)) {
+      return false;
+    }
+    return true;
   }
   // Reconstruct every level: even nested values in public fields must never carry audit data.
-  function sanitizeDau(payload, audit) {
+  function sanitizeDau(payload, { audit = false, includeAwards = false } = {}) {
     const string = value => typeof value === 'string' ? value : '';
     const number = value => count(value) ? value : 0;
     const days = (value, clean) => Object.fromEntries(Object.entries(plainObject(value) ? value : {})
       .filter(([day]) => date(day)).map(([day, entry]) => [day, clean(entry)]));
-    const skill = item => ({
-      name: item.name,
-      displayName: string(item.displayName) || item.name,
-      authorName: string(item.authorName),
-      installs: number(item.installs),
-      preinstalled: item.preinstalled === true,
-      prizePersonDays: item.prizePersonDays,
-      prizeUniqueUsers: item.prizeUniqueUsers,
-      dailyPrize: days(item.dailyPrize, number),
-      ...(audit ? {
-        authorSlug: string(item.authorSlug),
-        totalPersonDays: number(item.totalPersonDays),
-        authorPersonDays: number(item.authorPersonDays),
-        cronOnlyPersonDays: number(item.cronOnlyPersonDays),
-        dailyAudit: days(item.dailyAudit, entries => (Array.isArray(entries) ? entries : [])
-          .filter(plainObject).map(entry => ({
-            slug: string(entry.slug), name: string(entry.name),
-            channels: (Array.isArray(entry.channels) ? entry.channels : []).filter(channel => typeof channel === 'string'),
-          }))),
-      } : {}),
+    const activeWindows = includeAwards ? allDauWindows : dauWindows;
+    const skill = item => {
+      const awardTag = includeAwards ? string(item.awardTag).trim() : '';
+      const awardReason = includeAwards && AWARD_REASONS.has(item.awardReason) ? item.awardReason : '';
+      const awardReasonLabel = includeAwards ? string(item.awardReasonLabel).trim() : '';
+      return {
+        name: item.name,
+        displayName: string(item.displayName) || item.name,
+        authorName: string(item.authorName),
+        installs: number(item.installs),
+        preinstalled: item.preinstalled === true,
+        prizePersonDays: item.prizePersonDays,
+        prizeUniqueUsers: item.prizeUniqueUsers,
+        dailyPrize: days(item.dailyPrize, number),
+        ...(awardTag ? { awardTag } : {}),
+        ...(awardReason ? { awardReason } : {}),
+        ...(awardReasonLabel ? { awardReasonLabel } : {}),
+        ...(audit ? {
+          authorSlug: string(item.authorSlug),
+          totalPersonDays: number(item.totalPersonDays),
+          authorPersonDays: number(item.authorPersonDays),
+          cronOnlyPersonDays: number(item.cronOnlyPersonDays),
+          dailyAudit: days(item.dailyAudit, entries => (Array.isArray(entries) ? entries : [])
+            .filter(plainObject).map(entry => ({
+              slug: string(entry.slug), name: string(entry.name),
+              channels: (Array.isArray(entry.channels) ? entry.channels : []).filter(channel => typeof channel === 'string'),
+            }))),
+        } : {}),
+      };
+    };
+    const awardEntry = entry => ({
+      rank: entry.rank,
+      name: entry.name,
+      displayName: string(entry.displayName) || entry.name,
+      authorName: string(entry.authorName),
+      prizePersonDays: entry.prizePersonDays,
+      prizeUniqueUsers: entry.prizeUniqueUsers,
+      ...(count(entry.installs) ? { installs: entry.installs } : {}),
     });
+    const excludedEntry = entry => ({
+      overallRank: positiveInt(entry.overallRank) ? entry.overallRank : null,
+      name: entry.name,
+      displayName: string(entry.displayName) || entry.name,
+      authorName: string(entry.authorName),
+      prizePersonDays: entry.prizePersonDays,
+      prizeUniqueUsers: entry.prizeUniqueUsers,
+      ...(count(entry.installs) ? { installs: entry.installs } : {}),
+      reason: entry.reason,
+      reasonLabel: string(entry.reasonLabel).trim(),
+    });
+    const historyEntry = entry => ({
+      start: entry.start,
+      end: entry.end,
+      label: string(entry.label).trim() || `${entry.start} ~ ${entry.end}`,
+      ...(typeof entry.confirmedAt === 'string' && entry.confirmedAt.trim() ? { confirmedAt: entry.confirmedAt.trim() } : {}),
+      winners: entry.winners.map(awardEntry),
+    });
+    const awards = includeAwards && plainObject(payload.awards) ? {
+      period: {
+        start: payload.awards.period.start,
+        end: payload.awards.period.end,
+        label: string(payload.awards.period.label).trim() || `${payload.awards.period.start} ~ ${payload.awards.period.end}`,
+      },
+      status: payload.awards.status,
+      minUniqueUsers: count(payload.awards.minUniqueUsers) ? payload.awards.minUniqueUsers : 3,
+      rules: Array.isArray(payload.awards.rules) ? payload.awards.rules.map(rule => rule.trim()).filter(Boolean) : [],
+      winners: payload.awards.winners.map(awardEntry),
+      runnerUps: Array.isArray(payload.awards.runnerUps) ? payload.awards.runnerUps.map(awardEntry) : [],
+      excluded: Array.isArray(payload.awards.excluded) ? payload.awards.excluded.map(excludedEntry) : [],
+      history: Array.isArray(payload.awards.history) ? payload.awards.history.map(historyEntry) : [],
+    } : undefined;
     return {
       version: 1, generatedAt: payload.generatedAt, timezone: string(payload.timezone) || 'Asia/Shanghai',
-      windows: Object.fromEntries(dauWindows.filter(key => Object.hasOwn(payload.windows, key)).map(key => {
+      windows: Object.fromEntries(activeWindows.filter(key => Object.hasOwn(payload.windows, key)).map(key => {
         const window = payload.windows[key];
         return [key, { start: window.start, end: window.end,
           eligible: window.eligible.map(skill), preinstalled: window.preinstalled.map(skill) }];
       })),
+      ...(awards ? { awards } : {}),
       ...(audit ? { totalPvcsScanned: number(payload.totalPvcsScanned) } : {}),
     };
   }
   let dauCache;
-  function readDau(audit) {
+  function readDau({ audit = false, includeAwards = false } = {}) {
     try {
       const { mtimeMs, size } = fs.statSync(dauFile);
       if (!dauCache || dauCache.mtimeMs !== mtimeMs || dauCache.size !== size) {
-        dauCache = { mtimeMs, size, public: null, audit: null };
+        dauCache = { mtimeMs, size, public: null, awards: null, audit: null };
         const payload = JSON.parse(fs.readFileSync(dauFile, 'utf8'));
         if (validDau(payload)) {
-          dauCache.public = sanitizeDau(payload, false);
-          dauCache.audit = sanitizeDau(payload, true);
+          dauCache.public = sanitizeDau(payload, { audit: false, includeAwards: false });
+          dauCache.awards = sanitizeDau(payload, { audit: false, includeAwards: true });
+          dauCache.audit = sanitizeDau(payload, { audit: true, includeAwards: true });
         }
       }
-      return structuredClone(audit ? dauCache.audit : dauCache.public);
+      return structuredClone(audit ? dauCache.audit : includeAwards ? dauCache.awards : dauCache.public);
     } catch (error) {
       if (error.code === 'ENOENT') dauCache = undefined;
       return null;
@@ -825,22 +949,23 @@ export function createSharedSkillStore({
 
   return {
     admin,
+    awardsVisible,
     dau(user, { audit = false } = {}) {
       if (audit === true && !admin(user)) throw fail(403, '只有配置的审批人可以查看统计明细。');
-      if (audit !== true && !dauVisible(user)) throw fail(403, '日活榜单暂未向你开放。');
-      return readDau(audit === true);
+      if (audit !== true && !dauVisible(user) && !awardsVisible(user)) throw fail(403, '日活榜单暂未向你开放。');
+      return readDau({ audit: audit === true, includeAwards: audit === true || awardsVisible(user) });
     },
     async saveDau(user, payload) {
       if (!admin(user)) throw fail(403, '只有配置的审批人可以更新日活数据。');
       if (!validDau(payload)) throw fail(400, '日活统计数据格式无效。');
-      const snapshot = sanitizeDau(payload, true);
+      const snapshot = sanitizeDau(payload, { audit: true, includeAwards: true });
       return serial(() => {
         const temporary = `${dauFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
         try {
           fs.writeFileSync(temporary, JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 });
           fs.renameSync(temporary, dauFile);
           dauCache = undefined;
-          readDau(false);
+          readDau();
         } finally {
           fs.rmSync(temporary, { force: true });
         }
@@ -848,7 +973,8 @@ export function createSharedSkillStore({
       });
     },
     list(user) {
-      const dau = dauVisible(user) ? readDau(false) : null;
+      const includeAwards = awardsVisible(user);
+      const dau = (dauVisible(user) || includeAwards) ? readDau({ audit: false, includeAwards }) : null;
       const company = [];
       const mine = [];
       const pending = [];
@@ -1204,6 +1330,344 @@ export function createSharedSkillStore({
   };
 }
 
+function renderAwardsPage(prefix) {
+  const endpoint = `${prefix}/dau`;
+  const style = [
+    ':root{--bg:#f6f7f9;--card:#fff;--sub:#f8f9fb;--line:#e5e7eb;--ink:#111827;--muted:#6b7280;',
+    '--accent:#111827;--accent-fg:#fff;--gold:#d97706;--silver:#64748b;--bronze:#b45309;',
+    '--warn-bg:#fef3c7;--warn-fg:#92400e;--warn-line:#fde68a;',
+    '--ok-bg:#d1fae5;--ok-fg:#065f46;--ok-line:#a7f3d0;',
+    '--pill-bg:#eef2f6;--pill-fg:#475569;--banner-bg:#eef2ff;--banner-fg:#3730a3;--banner-line:#c7d2fe}',
+    '@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--sub:#1f242d;--line:#2b3240;',
+    '--ink:#f3f4f6;--muted:#9ca3af;--accent:#f3f4f6;--accent-fg:#111827;',
+    '--warn-bg:#3b2b0a;--warn-fg:#fcd34d;--warn-line:#78350f;',
+    '--ok-bg:#063628;--ok-fg:#6ee7b7;--ok-line:#065f46;',
+    '--pill-bg:#272f3d;--pill-fg:#cbd5e1;--banner-bg:#1e2242;--banner-fg:#c7d2fe;--banner-line:#3730a3}}',
+    '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}',
+    '.wrap{max-width:1040px;margin:0 auto;padding:24px 20px 48px}',
+    '.banner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;',
+    'border:1px solid var(--banner-line);border-radius:12px;background:var(--banner-bg);color:var(--banner-fg);margin-bottom:18px}',
+    '.banner-info{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.banner-tag{font-weight:600;font-size:13px}',
+    '.banner-time{font-size:12px;opacity:.85}.banner-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+    '.btn,.btn-link{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 12px;border-radius:8px;',
+    'font:inherit;font-size:12px;font-weight:500;cursor:pointer;text-decoration:none;white-space:nowrap}',
+    '.btn{border:1px solid var(--line);background:var(--card);color:var(--ink)}.btn:disabled{opacity:.55;cursor:wait}',
+    '.btn-link{border:1px solid var(--accent);background:var(--accent);color:var(--accent-fg)}',
+    '.btn:focus-visible,.btn-link:focus-visible,.seg-btn:focus-visible,.tab-btn:focus-visible,summary:focus-visible{outline:2px solid var(--ink);outline-offset:2px}',
+    '.board{padding:22px;border:1px solid var(--line);border-radius:16px;background:var(--card)}',
+    '.board-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;margin-bottom:18px}',
+    '.seg{display:inline-flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--sub)}',
+    '.seg-btn{border:1px solid transparent;border-radius:7px;padding:6px 14px;background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap}',
+    '.seg-btn.active{background:var(--card);border-color:var(--line);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.06)}',
+    '.status-line{margin:0 0 12px;font-size:13px;color:var(--muted)}.status-line:empty{display:none}.status-line.error{color:#dc2626}',
+    '.view-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:14px;margin-bottom:18px}',
+    '.view-title-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.view-title{margin:0;font-size:20px;font-weight:650;line-height:1.35}',
+    '.view-sub{margin:6px 0 0;font-size:12px;color:var(--muted)}',
+    '.pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.6;white-space:nowrap}',
+    '.pill-preview{background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-line)}',
+    '.pill-confirmed{background:var(--ok-bg);color:var(--ok-fg);border:1px solid var(--ok-line)}',
+    '.pill-muted{background:var(--pill-bg);color:var(--pill-fg);font-weight:500}',
+    '.tabs{display:flex;flex-wrap:wrap;gap:4px;padding:4px;border:1px solid var(--line);border-radius:9px;background:var(--sub)}',
+    '.tab-btn{border:1px solid transparent;border-radius:6px;padding:5px 10px;background:transparent;color:var(--muted);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}',
+    '.tab-btn.active{background:var(--card);border-color:var(--line);color:var(--ink);font-weight:600}',
+    '.podium{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}',
+    '.podium-card{padding:16px;border:1px solid var(--line);border-top:3px solid var(--medal);border-radius:12px;background:var(--sub);min-width:0}',
+    '.rank-1{--medal:var(--gold)}.rank-2{--medal:var(--silver)}.rank-3{--medal:var(--bronze)}',
+    '.podium-empty{border-style:dashed;opacity:.85}.podium-rank{font-size:12px;font-weight:700;color:var(--medal);font-variant-numeric:tabular-nums}',
+    '.name-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}.skill-name{margin:0;font-size:15px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}',
+    '.author,.users{margin:4px 0 0;font-size:12px;color:var(--muted);overflow-wrap:anywhere}',
+    '.count{margin:16px 0 0;font-size:24px;font-weight:700;line-height:1.25;font-variant-numeric:tabular-nums}',
+    '.rows{margin-top:14px;border-top:1px solid var(--line)}',
+    '.row{display:grid;grid-template-columns:40px minmax(0,1fr) minmax(72px,.45fr) auto;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}',
+    '.row-excluded{grid-template-columns:48px minmax(0,1fr) minmax(72px,.35fr) auto auto}',
+    '.row-rank{font-size:12px;font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums}',
+    '.row .name-row{margin-top:0}.row .skill-name{font-size:14px;font-weight:600}.row .author{margin:0}',
+    '.metrics{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}',
+    '.section{margin-top:20px;padding-top:16px;border-top:1px solid var(--line)}',
+    '.section-title{margin:0 0 8px;font-size:14px;font-weight:600;color:var(--ink)}',
+    '.empty{margin:8px 0 0;padding:18px;border:1px dashed var(--line);border-radius:10px;text-align:center;color:var(--muted);font-size:13px}',
+    '.preinstalled{margin:16px 0 0;padding-top:12px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);line-height:1.6}',
+    '.fold{margin-top:14px;border:1px solid var(--line);border-radius:10px;background:var(--sub);padding:10px 14px}',
+    '.fold summary{cursor:pointer;font-size:13px;font-weight:600;list-style:none;display:flex;align-items:center;justify-content:space-between}',
+    '.fold summary::-webkit-details-marker{display:none}.fold summary::after{content:"▸";font-size:12px;color:var(--muted);transition:transform .15s}',
+    '.fold[open] summary::after{transform:rotate(90deg)}.fold-body{margin-top:10px;font-size:13px;color:var(--muted)}',
+    '.rules-list{margin:0;padding-left:0;list-style:none;display:grid;gap:6px;color:var(--ink);font-size:13px}',
+    '.history-week{padding:10px 0;border-top:1px solid var(--line)}.history-week:first-child{border-top:0;padding-top:2px}',
+    '.history-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-weight:600;color:var(--ink);margin-bottom:6px}',
+    '.history-time{font-size:12px;font-weight:400;color:var(--muted)}.history-items{display:grid;gap:4px;font-size:12px;color:var(--muted)}',
+    '@media(max-width:767px){.wrap{padding:16px 12px 36px}.board{padding:16px}.podium{grid-template-columns:1fr}',
+    '.row{grid-template-columns:34px minmax(0,1fr) auto;gap:8px}.row .author{grid-column:2;grid-row:2}.row .metrics{grid-column:3;grid-row:1 / span 2}',
+    '.row-excluded{grid-template-columns:44px minmax(0,1fr) auto}.row-excluded .author{grid-column:2;grid-row:2}',
+    '.row-excluded .metrics{grid-column:3;grid-row:1}.row-excluded .reason-cell{grid-column:2 / span 2;grid-row:3}.count{margin-top:10px}}',
+  ].join('');
+  const script = `<script>(function(){
+'use strict';
+var main=document.querySelector('main'),endpoint=main.dataset.endpoint||'${endpoint}';
+var updatedEl=document.getElementById('updated-at'),statusEl=document.getElementById('status'),contentEl=document.getElementById('board-content');
+var refreshBtn=document.getElementById('refresh-btn'),segButtons=Array.prototype.slice.call(document.querySelectorAll('.seg-btn'));
+var state={data:null,view:'awards',period:null,loading:false};
+var MEDALS=['🥇 冠军 #1','🥈 亚军 #2','🥉 季军 #3'];
+var PERIOD_LABELS={thisWeek:'本周（周一至今）',lastWeek:'上周（周一~周日）',last7d:'本周（近7天）',today:'今日',last30d:'近30天'};
+function el(tag,cls,text){var n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;}
+function reasonFallback(reason,minUsers){
+  if(reason==='preinstalled')return '系统预装';
+  if(reason==='department')return '指定部门不参奖';
+  if(reason==='already_awarded')return '往期已获奖';
+  if(reason==='below_min_users')return '未满'+(minUsers||3)+'人';
+  return '';
+}
+function sortActive(items){
+  return (items||[]).filter(function(item){return item&&item.prizePersonDays>0;}).sort(function(a,b){
+    return b.prizePersonDays-a.prizePersonDays||(b.prizeUniqueUsers||0)-(a.prizeUniqueUsers||0)||String(a.name||'').localeCompare(String(b.name||''));
+  });
+}
+function metricsText(item){return item.prizePersonDays+' 人次 / '+item.prizeUniqueUsers+' 人';}
+function availablePeriods(windows){
+  if(!windows)return [];
+  var order=(windows.thisWeek||windows.lastWeek)?['thisWeek','lastWeek','today','last30d']:['last7d','today','last30d'];
+  return order.filter(function(key){return Object.prototype.hasOwnProperty.call(windows,key);});
+}
+function setStatus(text,isError){statusEl.textContent=text||'';statusEl.className='status-line'+(isError?' error':'');}
+function renderAwards(awards){
+  contentEl.replaceChildren();
+  if(!awards){
+    contentEl.appendChild(el('div','empty','暂无上周奖金榜数据，请等待统计任务生成或点击「刷新数据」。'));
+    return;
+  }
+  var minUsers=typeof awards.minUniqueUsers==='number'?awards.minUniqueUsers:3;
+  var head=el('div','view-head'),left=el('div'),titleRow=el('div','view-title-row');
+  titleRow.appendChild(el('h1','view-title','技能上架限时有奖 · 上周奖金榜'));
+  var confirmed=awards.status==='confirmed';
+  titleRow.appendChild(el('span','pill '+(confirmed?'pill-confirmed':'pill-preview'),confirmed?'已确认定榜':'待确认公示'));
+  var periodLabel=(awards.period&&(awards.period.label||(awards.period.start+' ~ '+awards.period.end)))||'';
+  left.appendChild(titleRow);
+  left.appendChild(el('p','view-sub',(periodLabel?'结算周期：'+periodLabel+' · ':'')+'按有效日活人次排序（剔除作者本人与定时任务，需满 '+minUsers+' 位同事使用）'));
+  head.appendChild(left);
+  contentEl.appendChild(head);
+
+  var podium=el('div','podium');
+  var winners=Array.isArray(awards.winners)?awards.winners:[];
+  for(var i=0;i<3;i++){
+    var w=winners[i];
+    var card=el('article','podium-card rank-'+(i+1)+(w?'':' podium-empty'));
+    card.appendChild(el('span','podium-rank',MEDALS[i]));
+    if(w){
+      var nr=el('div','name-row');
+      nr.appendChild(el('h2','skill-name',w.displayName||w.name));
+      card.appendChild(nr);
+      card.appendChild(el('p','author',w.authorName||''));
+      card.appendChild(el('p','count',w.prizePersonDays+' 人次'));
+      var userMeta=w.prizeUniqueUsers+' 位同事'+(typeof w.installs==='number'?' · '+w.installs+' 人已安装':'');
+      card.appendChild(el('p','users',userMeta));
+    }else{
+      var er=el('div','name-row');
+      er.appendChild(el('h2','skill-name','第 '+(i+1)+' 名空缺'));
+      card.appendChild(er);
+      card.appendChild(el('p','author','本期满足“至少 '+minUsers+' 位同事使用”且具备参奖资格的技能不足 3 个。'));
+    }
+    podium.appendChild(card);
+  }
+  contentEl.appendChild(podium);
+
+  var runners=Array.isArray(awards.runnerUps)?awards.runnerUps:[];
+  if(runners.length){
+    var rSec=el('section','section');
+    rSec.appendChild(el('h2','section-title','顺延候补（符合参奖条件）'));
+    var rList=el('div','rows');
+    runners.forEach(function(item){
+      var row=el('div','row');
+      row.appendChild(el('span','row-rank','#'+item.rank));
+      var nr=el('div','name-row');
+      nr.appendChild(el('span','skill-name',item.displayName||item.name));
+      row.appendChild(nr);
+      row.appendChild(el('span','author',item.authorName||''));
+      row.appendChild(el('span','metrics',metricsText(item)));
+      rList.appendChild(row);
+    });
+    rSec.appendChild(rList);
+    contentEl.appendChild(rSec);
+  }
+
+  var excluded=Array.isArray(awards.excluded)?awards.excluded:[];
+  if(excluded.length){
+    var eSec=el('section','section');
+    eSec.appendChild(el('h2','section-title','本期照常计入排名但不参与发奖'));
+    var eList=el('div','rows');
+    excluded.forEach(function(item){
+      var row=el('div','row row-excluded');
+      var rankText=typeof item.overallRank==='number'&&item.overallRank>0?'#'+item.overallRank:'预装';
+      row.appendChild(el('span','row-rank',rankText));
+      var nr=el('div','name-row');
+      nr.appendChild(el('span','skill-name',item.displayName||item.name));
+      row.appendChild(nr);
+      row.appendChild(el('span','author',item.authorName||''));
+      row.appendChild(el('span','metrics',metricsText(item)));
+      var rc=el('div','reason-cell');
+      rc.appendChild(el('span','pill pill-muted',item.reasonLabel||reasonFallback(item.reason,minUsers)||'不参奖'));
+      row.appendChild(rc);
+      eList.appendChild(row);
+    });
+    eSec.appendChild(eList);
+    contentEl.appendChild(eSec);
+  }
+
+  var hDetails=el('details','fold');
+  var history=Array.isArray(awards.history)?awards.history:[];
+  hDetails.appendChild(el('summary','',history.length?'往期获奖记录（'+history.length+' 期）':'往期获奖记录'));
+  var hBody=el('div','fold-body');
+  if(!history.length){
+    hBody.appendChild(el('p','','当前为首期核算，确认发奖后将在此归档历史记录'));
+  }else{
+    history.forEach(function(week){
+      var box=el('div','history-week');
+      var hh=el('div','history-head');
+      hh.appendChild(el('span','',week.label||(week.start+' ~ '+week.end)));
+      if(week.confirmedAt)hh.appendChild(el('span','history-time','确认时间：'+week.confirmedAt));
+      box.appendChild(hh);
+      var hi=el('div','history-items');
+      (week.winners||[]).forEach(function(w){
+        hi.appendChild(el('div','',(MEDALS[w.rank-1]||('#'+w.rank))+' · '+(w.displayName||w.name)+(w.authorName?'（'+w.authorName+'）':'')+' — '+metricsText(w)));
+      });
+      box.appendChild(hi);
+      hBody.appendChild(box);
+    });
+  }
+  hDetails.appendChild(hBody);
+  contentEl.appendChild(hDetails);
+
+  var rulesDetails=el('details','fold');
+  rulesDetails.appendChild(el('summary','','查看评奖规则'));
+  var rBody=el('div','fold-body');
+  var rules=Array.isArray(awards.rules)?awards.rules:[];
+  if(rules.length){
+    var ul=el('ul','rules-list');
+    rules.forEach(function(rule){ul.appendChild(el('li','',rule));});
+    rBody.appendChild(ul);
+  }else{
+    rBody.appendChild(el('p','','暂无规则说明。'));
+  }
+  rulesDetails.appendChild(rBody);
+  contentEl.appendChild(rulesDetails);
+}
+function renderDau(data){
+  contentEl.replaceChildren();
+  var windows=data&&data.windows,periods=availablePeriods(windows);
+  if(!periods.length){
+    contentEl.appendChild(el('div','empty','暂无日活榜统计数据。'));
+    return;
+  }
+  if(!state.period||periods.indexOf(state.period)===-1)state.period=periods[0];
+  var period=windows[state.period]||{},ranked=sortActive(period.eligible).slice(0,10),preinstalled=sortActive(period.preinstalled);
+  var minUsers=(data&&data.awards&&typeof data.awards.minUniqueUsers==='number')?data.awards.minUniqueUsers:3;
+
+  var head=el('div','view-head'),left=el('div');
+  left.appendChild(el('h1','view-title','热门技能日活榜'));
+  left.appendChild(el('p','view-sub',(period.start&&period.end?period.start+' ~ '+period.end+' · ':'')+'剔除作者本人与定时任务'));
+  var tabs=el('div','tabs');tabs.setAttribute('aria-label','日活榜时段');
+  periods.forEach(function(key){
+    var btn=el('button','tab-btn'+(key===state.period?' active':''),PERIOD_LABELS[key]||key);
+    btn.type='button';btn.dataset.period=key;btn.setAttribute('aria-pressed',String(key===state.period));
+    btn.addEventListener('click',function(){state.period=key;renderDau(state.data);});
+    tabs.appendChild(btn);
+  });
+  head.appendChild(left);head.appendChild(tabs);
+  contentEl.appendChild(head);
+
+  if(!ranked.length){
+    contentEl.appendChild(el('div','empty','该时段暂无同事共创技能调用记录'));
+  }else{
+    var podium=el('div','podium');
+    ranked.slice(0,3).forEach(function(item,idx){
+      var card=el('article','podium-card rank-'+(idx+1));
+      card.appendChild(el('span','podium-rank','#'+(idx+1)));
+      var nr=el('div','name-row');
+      nr.appendChild(el('h2','skill-name',item.displayName||item.name));
+      var tag=item.awardReasonLabel||reasonFallback(item.awardReason,minUsers)||item.awardTag||'';
+      if(tag)nr.appendChild(el('span','pill pill-muted',tag));
+      card.appendChild(nr);
+      card.appendChild(el('p','author',item.authorName||''));
+      card.appendChild(el('p','count',item.prizePersonDays+' 人次'));
+      card.appendChild(el('p','users',item.prizeUniqueUsers+' 位同事'));
+      podium.appendChild(card);
+    });
+    contentEl.appendChild(podium);
+    if(ranked.length>3){
+      var rows=el('div','rows');
+      ranked.slice(3).forEach(function(item,idx){
+        var row=el('div','row');
+        row.appendChild(el('span','row-rank','#'+(idx+4)));
+        var nr=el('div','name-row');
+        nr.appendChild(el('span','skill-name',item.displayName||item.name));
+        var tag=item.awardReasonLabel||reasonFallback(item.awardReason,minUsers)||item.awardTag||'';
+        if(tag)nr.appendChild(el('span','pill pill-muted',tag));
+        row.appendChild(nr);
+        row.appendChild(el('span','author',item.authorName||''));
+        row.appendChild(el('span','metrics',metricsText(item)));
+        rows.appendChild(row);
+      });
+      contentEl.appendChild(rows);
+    }
+  }
+  if(preinstalled.length){
+    contentEl.appendChild(el('p','preinstalled','预装技能单列（不占发奖名额）：'+preinstalled.map(function(item){
+      return (item.displayName||item.name)+' '+metricsText(item);
+    }).join('；')));
+  }
+}
+function draw(){
+  segButtons.forEach(function(btn){
+    var active=btn.dataset.view===state.view;
+    btn.className='seg-btn'+(active?' active':'');
+    btn.setAttribute('aria-pressed',String(active));
+  });
+  if(!state.data)return;
+  if(state.view==='awards')renderAwards(state.data.awards||null);
+  else renderDau(state.data);
+}
+async function load(){
+  if(state.loading)return;
+  state.loading=true;refreshBtn.disabled=true;refreshBtn.textContent='刷新中…';setStatus('正在加载最新榜单数据…',false);
+  try{
+    var res=await fetch(endpoint,{cache:'no-store',credentials:'same-origin'});
+    var payload=await res.json();
+    if(!res.ok)throw new Error(payload&&payload.message||'加载榜单失败（HTTP '+res.status+'）');
+    state.data=payload;
+    updatedEl.textContent='数据更新时间：'+(payload&&payload.generatedAt?payload.generatedAt:'暂无快照');
+    setStatus('',false);
+    draw();
+  }catch(err){
+    setStatus(err&&err.message?err.message:'加载榜单失败，请稍后重试。',true);
+  }finally{
+    state.loading=false;refreshBtn.disabled=false;refreshBtn.textContent='刷新数据';
+  }
+}
+segButtons.forEach(function(btn){
+  btn.addEventListener('click',function(){state.view=btn.dataset.view;draw();});
+});
+refreshBtn.addEventListener('click',function(){void load();});
+void load();
+})();</script>`;
+  return [
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    '<title>技能市场榜单测试预览</title>',
+    `<style>${style}</style></head><body>`,
+    `<main class="wrap" data-endpoint="${esc(endpoint)}">`,
+    '<header class="banner"><div class="banner-info">',
+    '<span class="banner-tag">测试预览页 · 仅授权成员可见</span>',
+    '<span class="banner-time" id="updated-at">数据更新时间：加载中…</span></div>',
+    '<div class="banner-actions"><button type="button" class="btn" id="refresh-btn">刷新数据</button>',
+    '<a class="btn-link" href="/#/market">返回技能市场</a></div></header>',
+    '<section class="board"><div class="board-top">',
+    '<div class="seg" role="tablist" aria-label="榜单视图切换">',
+    '<button type="button" class="seg-btn active" data-view="awards" aria-pressed="true">上周奖金榜</button>',
+    '<button type="button" class="seg-btn" data-view="dau" aria-pressed="false">热门日活榜</button>',
+    '</div></div><p id="status" class="status-line" role="status" aria-live="polite"></p>',
+    '<div id="board-content"></div></section></main>',
+    `${script}</body></html>`,
+  ].join('');
+}
+
 /** Cookie callers require same-origin JSON; signed container callers use the same routes and review policy. */
 export function createSharedSkillsHandler({ store, authenticate, tokenAuthenticate, origin, execute }) {
   const prefix = '/_wp/market/shared';
@@ -1211,6 +1675,7 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
       'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
       'content-security-policy': [
         "default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'",
         "connect-src 'self'", "frame-ancestors 'none'", "base-uri 'none'",
@@ -1221,8 +1686,9 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
   };
   return async (req, res, url) => {
     const json = (response, status, data) => jsonResponse(req, response, status, data);
-    if (![prefix, `${prefix}/review`, `${prefix}/dau`].includes(url.pathname)) return false;
+    if (![prefix, `${prefix}/review`, `${prefix}/dau`, `${prefix}/awards`].includes(url.pathname)) return false;
     const isDau = url.pathname === `${prefix}/dau`;
+    const isAwards = url.pathname === `${prefix}/awards`;
     const started = Date.now();
     let action = req.method === 'GET' ? 'list' : 'unknown';
     let skillName = url.searchParams.get('name') || undefined;
@@ -1247,7 +1713,7 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
       const user = signed || authenticate(req);
       actor = user?.slug;
       if (!user) {
-        if (req.method === 'GET' && url.pathname.endsWith('/review')) {
+        if (req.method === 'GET' && (url.pathname.endsWith('/review') || isAwards)) {
           const next = new URL(url.href);
           next.searchParams.delete('t');
           res.writeHead(302, {
@@ -1261,6 +1727,18 @@ export function createSharedSkillsHandler({ store, authenticate, tokenAuthentica
       }
       if (!store.admin(user) && (user.backend !== 'aionui' || !/^[a-zA-Z0-9_-]+$/.test(user.slug))) {
         throw fail(403, '请在新版工作伙伴中使用。');
+      }
+      if (isAwards) {
+        action = 'awards';
+        if (req.method !== 'GET') {
+          json(res, 405, { message: '请求方法不支持。' });
+          return true;
+        }
+        if (!store.awardsVisible(user)) {
+          throw fail(403, '奖金榜测试页暂未向你开放。');
+        }
+        html(res, renderAwardsPage(prefix));
+        return true;
       }
       if (isDau) {
         action = 'dau';
