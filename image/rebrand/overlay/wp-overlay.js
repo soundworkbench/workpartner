@@ -280,8 +280,14 @@
     if (!value) try { value = localStorage.getItem('i18nextLng'); } catch (e) { /* Native startup will provide the language. */ }
     return value && /^en/i.test(value) ? 'en-US' : 'zh-CN';
   }
-  var COPY_FALLBACK = { model: '模型', effort: '推理强度', low: '快速', medium: '标准', high: '深度', xhigh: '深度', max: '深度' };
-  function t(key) { return (COPY[locale()] && COPY[locale()][key]) || COPY_FALLBACK[key] || key; }
+  var COPY_FALLBACK = {
+    'zh-CN': { model: '模型', effort: '推理强度', low: '快速', medium: '标准', high: '深度', xhigh: '深度', max: '深度', switchBackendNewChat: '换 {backend} 请新建对话' },
+    'en-US': { model: 'Model', effort: 'Reasoning effort', low: 'Fast', medium: 'Standard', high: 'Deep', xhigh: 'Deep', max: 'Deep', switchBackendNewChat: 'New chat for {backend}' }
+  };
+  function t(key) {
+    var loc = locale();
+    return (COPY[loc] && COPY[loc][key]) || (COPY_FALLBACK[loc] && COPY_FALLBACK[loc][key]) || COPY_FALLBACK['zh-CN'][key] || key;
+  }
   // ---------- 显示格式：只处理界面摘要，不改接口、消息正文或持久化数据 ----------
   function uploadEntries(entries) {
     if (!entries.some(function (entry) { return /^attach(?:-|$)/.test(entry.key); })) return entries;
@@ -1643,7 +1649,10 @@
     return meta ? '<img class="' + meta.cls + '" src="' + meta.icon + '" alt="" aria-hidden="true">' : '';
   }
   function switchBackendHint(backendName) {
-    var tpl = t('switchBackendNewChat') || (locale() === 'zh-CN' ? '换 {backend} 请新建对话' : 'New chat for {backend}');
+    var tpl = t('switchBackendNewChat');
+    if (!tpl || tpl === 'switchBackendNewChat') {
+      tpl = locale() === 'zh-CN' ? '换 {backend} 请新建对话' : 'New chat for {backend}';
+    }
     return tpl.replace('{backend}', backendName);
   }
   function clickHomeBackend(backend) {

@@ -17,15 +17,49 @@ def canonical_effort(value):
     return value if value in ('low', 'medium', 'high') else None
 
 
-def call(method, path, body=None, base=BASE, headers=None):
-    req = urllib.request.Request(base + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                 headers={'Content-Type': 'application/json',
-                                          'User-Agent': 'WorkPartner/1 (+https://github.com/soundworkbench/workpartner)',
-                                          **(headers or {})})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        text = r.read().decode() or 'null'
-    data = json.loads(text)
-    return data.get('data', data) if isinstance(data, dict) and 'success' in data else data
+def call(method, path, body=None, base=BASE, headers=None, timeout=None, retries=None, backoff=None):
+    import http.client
+    import time as _time
+    import urllib.error
+
+    if timeout is None:
+        timeout = max(0.05, float(os.environ.get('WP_SEED_HTTP_TIMEOUT', '30')))
+    if retries is None:
+        default_retries = 1 if method.upper() == 'POST' else int(os.environ.get('WP_SEED_HTTP_RETRIES', '3'))
+        retries = max(1, default_retries)
+    else:
+        retries = max(1, int(retries))
+    if backoff is None:
+        backoff = max(0.0, float(os.environ.get('WP_SEED_HTTP_BACKOFF', '1.0')))
+
+    payload = None if body is None else json.dumps(body).encode()
+    req_headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'WorkPartner/1 (+https://github.com/soundworkbench/workpartner)',
+        **(headers or {}),
+    }
+
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(base + path, method=method, data=payload, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                text = r.read().decode() or 'null'
+            data = json.loads(text)
+            return data.get('data', data) if isinstance(data, dict) and 'success' in data else data
+        except urllib.error.HTTPError as e:
+            if not (500 <= e.code < 600) or attempt >= retries:
+                raise
+            delay = backoff * attempt
+            print(f'请求 {method} {path} 失败（HTTPError {e.code}），{delay:.2f}s 后重试（{attempt}/{retries}）', file=sys.stderr)
+            if delay > 0:
+                _time.sleep(delay)
+        except (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException) as e:
+            if attempt >= retries:
+                raise
+            delay = backoff * attempt
+            print(f'请求 {method} {path} 失败（{type(e).__name__}: {e}），{delay:.2f}s 后重试（{attempt}/{retries}）', file=sys.stderr)
+            if delay > 0:
+                _time.sleep(delay)
 
 
 def bare(base=BASE):
@@ -128,7 +162,16 @@ def sync_codex_acp(base=BASE, wait_attempts=15, poll_interval=1.0):
 
     spec = codex_acp_spec()
     if existing is None:
-        created = call('POST', '/api/agents/custom', spec, base=base)
+        import http.client
+        import urllib.error
+        try:
+            created = call('POST', '/api/agents/custom', spec, base=base)
+        except (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException) as e:
+            if isinstance(e, urllib.error.HTTPError) and not (500 <= e.code < 600):
+                raise
+            print(f'创建 ChatGPT ACP 自定义助手遇到瞬时异常（{type(e).__name__}: {e}），核实后重试', file=sys.stderr)
+            refreshed = find_codex_acp_agent(call('GET', '/api/agents/management', base=base) or [])
+            created = refreshed if refreshed is not None else call('POST', '/api/agents/custom', spec, base=base)
         agent_id = created.get('id') if isinstance(created, dict) else None
         agent_backend = created.get('backend') if isinstance(created, dict) else None
         if not agent_id:
@@ -198,7 +241,8 @@ def key_models():
     """模型服务的模型列表按钥匙权限过滤；查不到时返回 None（按组织目录保留入口）。"""
     try:
         models = call('GET', '/v1/models', base=os.environ['ANTHROPIC_BASE_URL'],
-                      headers={'x-api-key': os.environ['ANTHROPIC_API_KEY'], 'anthropic-version': '2023-06-01'})
+                      headers={'x-api-key': os.environ['ANTHROPIC_API_KEY'], 'anthropic-version': '2023-06-01'},
+                      timeout=15, retries=1)
         return sorted({n for m in models.get('data', []) for n in model_names(str(m.get('id', '')))})
     except Exception as e:
         print(f'查不到模型权限（{type(e).__name__}），按组织目录保留助手', file=sys.stderr)

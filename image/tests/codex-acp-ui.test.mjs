@@ -676,3 +676,414 @@ test('wp-overlay.js: delayed /api/settings/client still replaces placeholder/tit
   assert.equal(inputAttrs.title, 'Gemini helper');
 });
 
+test('wp-overlay.js: existing conversation model menu shows localized cross-engine lock hint even when COPY omits switchBackendNewChat', async () => {
+  function makeMockNode(tag = 'div') {
+    const listeners = new Map();
+    const attrs = new Map();
+    const children = [];
+    const classes = new Set();
+    const node = {
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      style: { getPropertyValue: () => '', setProperty() {}, removeProperty() {} },
+      offsetWidth: 220,
+      offsetHeight: 160,
+      isConnected: true,
+      children,
+      firstChild: null,
+      parentNode: null,
+      textContent: '',
+      _innerHTML: '',
+      get innerHTML() { return this._innerHTML; },
+      set innerHTML(v) { this._innerHTML = String(v); },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) {
+        classes.clear();
+        for (const cls of String(v || '').split(/\s+/).filter(Boolean)) classes.add(cls);
+      },
+      classList: {
+        add(...cs) { cs.forEach(c => classes.add(c)); },
+        remove(...cs) { cs.forEach(c => classes.delete(c)); },
+        toggle(c, force) { if (force === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (force) classes.add(c); else classes.delete(c); },
+        contains: c => classes.has(c),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        child.parentNode = node;
+        children.push(child);
+        node.firstChild = children[0] || null;
+        return child;
+      },
+      insertBefore(child, ref) {
+        child.parentNode = node;
+        const idx = ref ? children.indexOf(ref) : -1;
+        if (idx >= 0) children.splice(idx, 0, child);
+        else children.unshift(child);
+        node.firstChild = children[0] || null;
+        return child;
+      },
+      remove() {
+        if (!node.parentNode) return;
+        const siblings = node.parentNode.children;
+        const idx = siblings.indexOf(node);
+        if (idx >= 0) siblings.splice(idx, 1);
+        node.parentNode.firstChild = siblings[0] || null;
+        node.parentNode = null;
+      },
+      contains(target) {
+        if (target === node) return true;
+        return children.some(c => c.contains(target));
+      },
+      closest() { return null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener() {},
+      click() {
+        for (const fn of listeners.get('click') || []) fn({ stopPropagation() {}, preventDefault() {}, target: node });
+      },
+      getBoundingClientRect: () => ({ top: 400, left: 400, right: 520, bottom: 430, width: 120, height: 30 }),
+      querySelector(sel) {
+        const found = node.querySelectorAll(sel)[0] || null;
+        if (found) return found;
+        if (sel === '.wp-pick-item-label' && node._innerHTML.includes('wp-pick-item-label')) {
+          return { textContent: '' };
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const parts = sel.replace(/^:scope\s*>\s*/, '').split(',').map(s => s.trim()).filter(Boolean);
+        const directOnly = sel.trim().startsWith(':scope >');
+        const matchesOne = (el, s) => {
+          if (s.startsWith('.')) return s.slice(1).split('.').every(c => el.classList.contains(c));
+          return false;
+        };
+        const out = [];
+        const walk = (parent, recurse) => {
+          for (const child of parent.children) {
+            if (parts.some(p => matchesOne(child, p))) out.push(child);
+            if (recurse) walk(child, true);
+          }
+        };
+        walk(node, !directOnly);
+        return out;
+      },
+    };
+    return node;
+  }
+
+  async function runScenario({ language, copyObj }) {
+    const bodyEl = makeMockNode('body');
+    const docEl = makeMockNode('html');
+    const sendboxActions = makeMockNode('div');
+    sendboxActions.className = 'sendbox-actions';
+    let domReadyCb = null;
+    const storage = new Map();
+
+    const mockDocument = {
+      documentElement: docEl,
+      body: bodyEl,
+      head: makeMockNode('head'),
+      title: 'WorkPartner',
+      hidden: false,
+      activeElement: null,
+      addEventListener(ev, cb) { if (ev === 'DOMContentLoaded') domReadyCb = cb; },
+      removeEventListener() {},
+      createElement: tag => makeMockNode(tag),
+      createTreeWalker: () => ({ nextNode: () => null }),
+      querySelector(sel) {
+        if (sel === '.sendbox-panel .sendbox-actions') return sendboxActions;
+        if (sel.startsWith('.')) return bodyEl.querySelector(sel);
+        return null;
+      },
+      querySelectorAll: () => [],
+    };
+
+    const jsonResponse = data => new Response(JSON.stringify({ success: true, data }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+
+    const baseFetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = ((init && init.method) || 'GET').toUpperCase();
+      if (method === 'GET' && url === '/api/settings/client') {
+        return jsonResponse({
+          'wp.modelConfig': {
+            catalog: {
+              codex: [],
+              claude: [{ id: 'gemini/gemini-3.5-pro', key: 'gemini/gemini-3.5-pro', name: 'Gemini 3.5 Pro', also: [] }],
+            },
+            defaults: { claude: 'gemini/gemini-3.5-pro', effort: 'medium' },
+          },
+          'wp.models': ['gemini/gemini-3.5-pro'],
+          'assistants.enabledOrder': ['bare:custom-chatgpt-1', 'bare:claude-bare'],
+          'wp.codexAcp': {
+            enabled: true,
+            agentId: 'custom-chatgpt-1',
+            assistantId: 'bare:custom-chatgpt-1',
+            backend: 'custom',
+            defaultModel: 'gpt-6.3-astra',
+            defaultEffort: 'medium',
+            models: [
+              { id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' },
+              { id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', fast: true },
+            ],
+          },
+        });
+      }
+      if (method === 'GET' && url === '/api/agents/management') {
+        return jsonResponse([
+          { id: 'custom-chatgpt-1', name: 'ChatGPT', backend: 'custom', command: 'node', args: ['/opt/workpartner/bin/wp-codex-acp-bridge.mjs'], yolo_id: 'bypassPermissions' },
+          { id: 'claude-bare', name: 'Claude Code', backend: 'claude', yolo_id: 'bypassPermissions' },
+        ]);
+      }
+      if (method === 'GET' && url === '/api/assistants') {
+        return jsonResponse([
+          { id: 'bare:custom-chatgpt-1', agent_id: 'custom-chatgpt-1', name: 'ChatGPT', avatar: '/assets/wp-agents/chatgpt.svg', backend: 'custom' },
+          { id: 'bare:claude-bare', agent_id: 'claude-bare', name: 'Claude Code', avatar: '/logos/claude.svg', backend: 'claude' },
+        ]);
+      }
+      if (method === 'GET' && url === '/api/conversations/conv-gemini-1') {
+        return jsonResponse({
+          id: 'conv-gemini-1',
+          extra: { backend: 'claude', model: 'gemini/gemini-3.5-pro', thought_level: 'low' },
+        });
+      }
+      if (method === 'POST' && url === '/api/conversations/conv-gemini-1/runtime/ensure') {
+        return jsonResponse({
+          config_options: [
+            { id: 'model', current_value: 'gemini/gemini-3.5-pro', options: [{ value: 'gemini/gemini-3.5-pro' }] },
+          ],
+        });
+      }
+      if (method === 'GET' && url === '/_wp/api/effort') return new Response('', { status: 404 });
+      return jsonResponse({});
+    };
+
+    const timers = new Set();
+    const sandbox = {
+      console, Date, Math, JSON, Object, Array, Map, Set, WeakMap, WeakSet, Promise, RegExp, Error, URL, Response, Headers,
+      setTimeout: fn => { const id = setTimeout(() => { timers.delete(id); fn(); }, 0); id.unref?.(); timers.add(id); return id; },
+      clearTimeout: id => { timers.delete(id); clearTimeout(id); },
+      setInterval: () => 0,
+      clearInterval: () => {},
+      requestAnimationFrame: fn => { const id = setTimeout(() => { timers.delete(id); fn(); }, 0); id.unref?.(); timers.add(id); return id; },
+      cancelAnimationFrame: id => { timers.delete(id); clearTimeout(id); },
+      queueMicrotask,
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { hash: '#/conversation/conv-gemini-1', pathname: '/', search: '', href: 'http://workpartner.invalid/#/conversation/conv-gemini-1', replace() {} },
+      history: { replaceState() {}, pushState() {} },
+      navigator: { language, userAgent: 'test' },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      getComputedStyle: () => ({ visibility: 'visible', display: 'block', getPropertyValue: () => '' }),
+      localStorage: {
+        getItem: k => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => storage.set(k, String(v)),
+        removeItem: k => storage.delete(k),
+      },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      NodeFilter: { SHOW_TEXT: 4 },
+      document: mockDocument,
+      fetch: baseFetch,
+      addEventListener() {},
+      removeEventListener() {},
+      WpSmoothText: { SmoothText: class {}, repairStreamingMarkdown: x => x },
+      wpArchive: { render() {} },
+      wpSettings: { get: () => ({ language }), subscribe: () => () => {}, ready: Promise.resolve() },
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+
+    const rawSrc = fs.readFileSync(OVERLAY_SCRIPT, 'utf8')
+      .replace('  /* __WP_COPY__ */', `var COPY = ${JSON.stringify(copyObj)};`)
+      .replaceAll('__WP_WORKDIR__', '/data/work')
+      .replaceAll('__WP_PERMISSION__', 'bypassPermissions');
+
+    vm.createContext(sandbox);
+    vm.runInContext(rawSrc, sandbox, { filename: 'wp-overlay.js' });
+
+    // Load conversation metadata through wrapped fetch so overlay knows conv-gemini-1 is claude/Gemini
+    await sandbox.fetch('/api/conversations/conv-gemini-1');
+    if (domReadyCb) domReadyCb();
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const pickBtn = sendboxActions.querySelector('.wp-pick-btn');
+    assert.ok(pickBtn, 'model picker button should render in existing conversation');
+    // First click if still pending triggers runtime/ensure; wait and click to open menu
+    pickBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    if (!bodyEl.querySelector('.wp-pick-model-menu')) {
+      pickBtn.click();
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+
+    const menu = bodyEl.querySelector('.wp-pick-model-menu');
+    assert.ok(menu, 'model menu should open');
+    const lockHint = menu.querySelector('.wp-pick-lock-hint');
+    assert.ok(lockHint, 'locked cross-engine group should render lock hint button');
+    for (const id of timers) clearTimeout(id);
+    timers.clear();
+    return lockHint.innerHTML;
+  }
+
+  // Case 1: COPY omits switchBackendNewChat (custom brand copy.js) -> zh-CN fallback
+  const minimalCopy = {
+    'zh-CN': { model: '模型', effort: '推理强度', low: '快速', medium: '标准', high: '深度' },
+    'en-US': { model: 'Model', effort: 'Effort', low: 'Fast', medium: 'Standard', high: 'Deep' },
+  };
+  const zhHtml = await runScenario({ language: 'zh-CN', copyObj: minimalCopy });
+  assert.match(zhHtml, /换 ChatGPT 请新建对话/);
+  assert.doesNotMatch(zhHtml, /switchBackendNewChat/);
+
+  // Case 2: COPY omits switchBackendNewChat -> en-US fallback
+  const enHtml = await runScenario({ language: 'en-US', copyObj: minimalCopy });
+  assert.match(enHtml, /New chat for ChatGPT/);
+  assert.doesNotMatch(enHtml, /switchBackendNewChat/);
+
+  // Case 3: COPY defines custom switchBackendNewChat -> brand override wins
+  const customCopy = {
+    'zh-CN': { ...minimalCopy['zh-CN'], switchBackendNewChat: '切换 {backend} 需新开会话' },
+    'en-US': { ...minimalCopy['en-US'], switchBackendNewChat: 'Start new thread for {backend}' },
+  };
+  const customZhHtml = await runScenario({ language: 'zh-CN', copyObj: customCopy });
+  assert.match(customZhHtml, /切换 ChatGPT 需新开会话/);
+});
+
+test('wp-seed.py: retries PUT /api/settings/client on cold-start HTTP timeout and fails when retries are exhausted', async t => {
+  const tempDir = makeTempDir('wp-seed-retry-test-');
+  const firstRunMarker = path.join(tempDir, '.wp-seed-v2');
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  let putAttempts = 0;
+  let stallCount = 2;
+  const timers = new Set();
+  const state = {
+    agents: [
+      { id: 'codex-bare', backend: 'codex', installed: true, enabled: true, name: 'Codex CLI' },
+      { id: 'claude-bare', backend: 'claude', installed: true, enabled: true, name: 'Claude Code' },
+    ],
+    assistants: [
+      { id: 'bare:codex-bare', agent_id: 'codex-bare', source: 'generated', enabled: true, sort_order: 0 },
+      { id: 'bare:claude-bare', agent_id: 'claude-bare', source: 'generated', enabled: true, sort_order: 1 },
+    ],
+    clientSettings: {},
+    settings: {},
+  };
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? JSON.parse(raw) : null;
+      const send = (data, status = 200) => {
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ success: true, data }));
+      };
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'gemini/gemini-3.5-pro' }] }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/agents/management') return send(state.agents);
+      if (req.method === 'POST' && req.url === '/api/agents/custom') {
+        const created = { id: 'custom-chatgpt-1', backend: 'custom', installed: true, enabled: true, ...body };
+        state.agents.push(created);
+        state.assistants.push({ id: 'bare:custom-chatgpt-1', agent_id: 'custom-chatgpt-1', source: 'custom', backend: 'custom', enabled: true, sort_order: 99 });
+        return send(created);
+      }
+      if (req.method === 'GET' && req.url === '/api/assistants') return send(state.assistants);
+      if (req.method === 'PATCH' && /^\/api\/assistants\/([^/]+)\/state$/.exec(req.url)) {
+        const id = req.url.split('/')[3];
+        const target = state.assistants.find(a => a.id === id);
+        if (target) Object.assign(target, body);
+        return send(target || {});
+      }
+      if (req.method === 'GET' && req.url === '/api/settings/client') return send(state.clientSettings);
+      if (req.method === 'PATCH' && req.url === '/api/settings') {
+        Object.assign(state.settings, body);
+        return send(state.settings);
+      }
+      if (req.method === 'PUT' && req.url === '/api/settings/client') {
+        putAttempts += 1;
+        if (putAttempts <= stallCount) {
+          const timer = setTimeout(() => {
+            timers.delete(timer);
+            send(state.clientSettings);
+          }, 450);
+          timer.unref?.();
+          timers.add(timer);
+          return;
+        }
+        Object.assign(state.clientSettings, body);
+        return send(state.clientSettings);
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  const port = await listen(server);
+  t.after(async () => {
+    for (const timer of timers) clearTimeout(timer);
+    server.closeAllConnections?.();
+    await closeServer(server);
+  });
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const modelConfig = {
+    catalog: { codex: [], claude: [{ id: 'gemini/gemini-3.5-pro', key: 'gemini/gemini-3.5-pro', name: 'Gemini 3.5 Pro', also: [] }] },
+    defaults: { claude: 'gemini/gemini-3.5-pro', effort: 'low' },
+  };
+  const codexAcpConfig = {
+    defaultModel: 'gpt-6.3-astra',
+    defaultEffort: 'medium',
+    models: [{ id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' }],
+  };
+
+  // Scenario 1: First 2 PUTs time out, 3rd succeeds -> exit 0 and client settings persisted
+  const okRes = await runSeed(baseUrl, {
+    WP_SEED_FIRST_RUN: firstRunMarker,
+    WP_SEED_HTTP_TIMEOUT: '0.15',
+    WP_SEED_HTTP_RETRIES: '3',
+    WP_SEED_HTTP_BACKOFF: '0.02',
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_API_KEY: 'test-key',
+    WORKPARTNER_MODEL_CONFIG: JSON.stringify(modelConfig),
+    WP_CODEX_ACP_ENABLED: '1',
+    WP_CODEX_ACP_CONFIG: JSON.stringify(codexAcpConfig),
+  });
+  assert.equal(okRes.status, 0, okRes.stderr);
+  assert.equal(putAttempts, 3);
+  assert.match(okRes.stderr, /PUT \/api\/settings\/client/);
+  assert.equal(state.clientSettings['wp.codexAcp'].enabled, true);
+  assert.equal(state.clientSettings['wp.codexAcp'].agentId, 'custom-chatgpt-1');
+  assert.deepEqual(state.clientSettings['assistants.enabledOrder'], ['bare:custom-chatgpt-1', 'bare:claude-bare']);
+  assert.deepEqual(state.clientSettings['wp.modelConfig'], modelConfig);
+  assert.equal(state.clientSettings['guid.lastAssistantId'], 'bare:custom-chatgpt-1');
+
+  // Scenario 2: All retries time out -> non-zero exit after configured retry count
+  putAttempts = 0;
+  stallCount = 5;
+  const failRes = await runSeed(baseUrl, {
+    WP_SEED_FIRST_RUN: firstRunMarker,
+    WP_SEED_HTTP_TIMEOUT: '0.1',
+    WP_SEED_HTTP_RETRIES: '2',
+    WP_SEED_HTTP_BACKOFF: '0.01',
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_API_KEY: 'test-key',
+    WORKPARTNER_MODEL_CONFIG: JSON.stringify(modelConfig),
+    WP_CODEX_ACP_ENABLED: '1',
+    WP_CODEX_ACP_CONFIG: JSON.stringify(codexAcpConfig),
+  });
+  assert.notEqual(failRes.status, 0);
+  assert.equal(putAttempts, 2);
+});
+
