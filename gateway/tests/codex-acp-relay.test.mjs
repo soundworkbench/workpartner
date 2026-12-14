@@ -750,3 +750,188 @@ test('materialize-next strips gateway-only codexAcp fields (upstreamUrl, tokensD
   assert.equal(loadedInContainer.codexAcp.tokensDirectory, '');
   assert.deepEqual(loadedInContainer.codexAcp.allow, []);
 });
+
+test('gateway relay: reverse MCP error codes use -32603, _gateway/error frames and custom WS close codes 4503/4504 pass through intact', async t => {
+  const tokenDir = makeTempDir('wp-codex-acp-err-');
+  t.after(() => fs.rmSync(tokenDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(tokenDir, 'alice.key'), 'alice-err-token\n', { mode: 0o600 });
+
+  const users = [{ slug: 'alice', unionId: 'u_alice', name: 'Alice', backend: 'aionui' }];
+  const aliceTok = issueToken(TEST_SESSION_KEY, users[0]);
+
+  let upstreamMode = 'normal';
+  let capturedMcpServer = null;
+
+  const upstreamServer = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  const upstreamWss = new WebSocketServer({ noServer: true });
+  upstreamServer.on('upgrade', (req, socket, head) => {
+    if (upstreamMode === 'http-503') {
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    upstreamWss.handleUpgrade(req, socket, head, ws => {
+      if (upstreamMode === 'close-4503') {
+        ws.close(4503, 'server_overloaded');
+        return;
+      }
+      if (upstreamMode === 'close-4504') {
+        ws.close(4504, 'upstream_timeout');
+        return;
+      }
+      ws.send(JSON.stringify({ jsonrpc: '2.0', method: '_gateway/ready', params: {} }));
+      ws.on('message', raw => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.method === 'session/new') {
+          capturedMcpServer = msg.params?.mcpServers?.[0] || null;
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'up-err-1' } }));
+          return;
+        }
+        if (msg.method === 'session/prompt' && upstreamMode === 'gateway-error') {
+          ws.send(JSON.stringify({
+            jsonrpc: '2.0',
+            method: '_gateway/error',
+            params: { reason: 'server_overloaded', code: 4503, message: 'Upstream pool full' },
+          }));
+        }
+      });
+    });
+  });
+  const upstreamPort = await listen(upstreamServer);
+  t.after(async () => {
+    for (const c of upstreamWss.clients) { try { c.terminate(); } catch {} }
+    upstreamWss.close();
+    await closeServer(upstreamServer);
+  });
+
+  let relay;
+  const publicServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://gateway.example.test');
+    if (await relay.handleMcp(req, res, url)) return;
+    res.writeHead(404);
+    res.end();
+  });
+  const publicPort = await listen(publicServer);
+  t.after(() => closeServer(publicServer));
+
+  const internalServer = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  internalServer.on('upgrade', (req, socket, head) => relay.upgrade(req, socket, head));
+  const internalPort = await listen(internalServer);
+  t.after(() => closeServer(internalServer));
+
+  const orgConfig = {
+    codexAcp: {
+      enabled: true,
+      allow: ['alice'],
+      upstreamUrl: `ws://127.0.0.1:${upstreamPort}/acp/v1/ws`,
+      tokensDirectory: tokenDir,
+      defaultModel: 'gpt-6.3-astra',
+      defaultEffort: 'medium',
+      models: [{ id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' }],
+    },
+  };
+
+  relay = createCodexAcpRelay({
+    organizationData: () => orgConfig,
+    sessionKey: TEST_SESSION_KEY,
+    authenticate: req => tokenUser(req, TEST_SESSION_KEY, users),
+    publicOrigin: `http://127.0.0.1:${publicPort}`,
+    audit: () => {},
+    timing: { mcpTokenTtlSec: 1200, mcpTimeoutMs: 80, connectTimeoutMs: 5000 },
+  });
+  t.after(() => relay.close());
+
+  // 1. Reverse MCP timeout (504) and disconnect (503) return JSON-RPC -32603 (never -32000), and _gateway/error passes through
+  upstreamMode = 'gateway-error';
+  const podWs = await connectWs(`ws://127.0.0.1:${internalPort}${POD_ACP_PATH}`, {
+    Authorization: `Bearer ${aliceTok}`,
+  });
+  const ready = await nextWsJson(podWs);
+  assert.equal(ready.payload.method, '_gateway/ready');
+
+  podWs.send(JSON.stringify({
+    type: 'acp',
+    payload: { jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/data', mcpServers: [] } },
+  }));
+  await nextWsJson(podWs);
+  assert.ok(capturedMcpServer);
+
+  const mcpUrl = new URL(capturedMcpServer.url);
+  const mcpAuth = capturedMcpServer.headers[0].value;
+
+  // Trigger reverse MCP timeout (pod intentionally does not answer mcp_request)
+  const timeoutRes = await httpRequest(Number(mcpUrl.port), 'POST', mcpUrl.pathname, {
+    headers: { 'content-type': 'application/json', authorization: mcpAuth },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 91, method: 'tools/call', params: { name: 'workspace_list_dir', arguments: {} } }),
+  });
+  assert.equal(timeoutRes.status, 504);
+  assert.equal(timeoutRes.json.error.code, -32603);
+  assert.match(timeoutRes.json.error.message, /timed out/i);
+
+  // Trigger _gateway/error forwarding from upstream to pod
+  const gwErrPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for _gateway/error')), 2000);
+    const onMsg = raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type === 'acp' && frame.payload?.method === '_gateway/error') {
+        clearTimeout(timer);
+        podWs.off('message', onMsg);
+        resolve(frame);
+      }
+    };
+    podWs.on('message', onMsg);
+  });
+  podWs.send(JSON.stringify({
+    type: 'acp',
+    payload: { jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'up-err-1', prompt: 'hi' } },
+  }));
+  const gwErrFrame = await gwErrPromise;
+  assert.equal(gwErrFrame.payload.params.reason, 'server_overloaded');
+  assert.equal(gwErrFrame.payload.params.code, 4503);
+
+  // Trigger reverse MCP disconnect (503) while a request is pending
+  const disconnectReqPromise = httpRequest(Number(mcpUrl.port), 'POST', mcpUrl.pathname, {
+    headers: { 'content-type': 'application/json', authorization: mcpAuth },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'tools/call', params: { name: 'workspace_list_dir', arguments: {} } }),
+  });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  podWs.close(1000, 'closing');
+  const disconnectRes = await disconnectReqPromise;
+  assert.equal(disconnectRes.status, 503);
+  assert.equal(disconnectRes.json.error.code, -32603);
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  // 2. Upstream custom WS close 4503 passes through to pod intact
+  upstreamMode = 'close-4503';
+  const podWs4503 = await connectWs(`ws://127.0.0.1:${internalPort}${POD_ACP_PATH}`, {
+    Authorization: `Bearer ${aliceTok}`,
+  });
+  const closed4503 = await new Promise(resolve => {
+    podWs4503.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+  });
+  assert.equal(closed4503.code, 4503);
+  assert.equal(closed4503.reason, 'server_overloaded');
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  // 3. Upstream custom WS close 4504 passes through to pod intact
+  upstreamMode = 'close-4504';
+  const podWs4504 = await connectWs(`ws://127.0.0.1:${internalPort}${POD_ACP_PATH}`, {
+    Authorization: `Bearer ${aliceTok}`,
+  });
+  const closed4504 = await new Promise(resolve => {
+    podWs4504.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+  });
+  assert.equal(closed4504.code, 4504);
+  assert.equal(closed4504.reason, 'upstream_timeout');
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  // 4. Upstream HTTP 503 during upgrade tears down pod WS with close code 4503
+  upstreamMode = 'http-503';
+  const podWs503 = await connectWs(`ws://127.0.0.1:${internalPort}${POD_ACP_PATH}`, {
+    Authorization: `Bearer ${aliceTok}`,
+  });
+  const closed503 = await new Promise(resolve => {
+    podWs503.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+  });
+  assert.equal(closed503.code, 4503);
+  assert.equal(closed503.reason, 'upstream_overloaded');
+});

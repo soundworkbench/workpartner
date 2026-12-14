@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { WpWebSocket, WS_CLOSED, WS_OPEN } from '../bin/wp-ws-client.mjs';
 import { createWorkspaceMcpHandler } from '../bin/wp-workspace-mcp-tools.mjs';
-import { createCodexAcpBridge } from '../bin/wp-codex-acp-bridge.mjs';
+import { createCodexAcpBridge, normalizeClientError } from '../bin/wp-codex-acp-bridge.mjs';
 
 const requireFromGateway = createRequire(new URL('../../gateway/package.json', import.meta.url));
 const { WebSocketServer } = requireFromGateway('ws');
@@ -964,12 +964,14 @@ test('wp-codex-acp-bridge lifecycle: _gateway/ready timeout, initialize failure,
     params: { sessionId: localId, prompt: [{ type: 'text', text: 'try 1' }] },
   });
   assert.ok(r1.error);
+  assert.equal(r1.error.code, -32603);
+  assert.match(r1.error.message, /模型响应超时/);
   assert.match(r1.error.message, /Timed out waiting for upstream ACP ready/);
   assert.equal(bridge.getState().connected, false);
   assert.equal(bridge.getState().ready, false);
   assert.equal(bridge.getState().initialized, false);
 
-  // Attempt 2: initialize fails -> WS torn down and not reused
+  // Attempt 2: initialize fails -> WS torn down and not reused, -32000 mapped to -32603
   const r2 = await send({
     jsonrpc: '2.0',
     id: 4,
@@ -977,11 +979,12 @@ test('wp-codex-acp-bridge lifecycle: _gateway/ready timeout, initialize failure,
     params: { sessionId: localId, prompt: [{ type: 'text', text: 'try 2' }] },
   });
   assert.ok(r2.error);
+  assert.equal(r2.error.code, -32603);
   assert.match(r2.error.message, /upstream init exploded/);
   assert.equal(bridge.getState().connected, false);
   assert.equal(bridge.getState().initialized, false);
 
-  // Attempt 3: session/new fails -> WS torn down cleanly
+  // Attempt 3: session/new fails -> WS torn down cleanly, -32000 mapped to -32603
   const r3 = await send({
     jsonrpc: '2.0',
     id: 5,
@@ -989,6 +992,7 @@ test('wp-codex-acp-bridge lifecycle: _gateway/ready timeout, initialize failure,
     params: { sessionId: localId, prompt: [{ type: 'text', text: 'try 3' }] },
   });
   assert.ok(r3.error);
+  assert.equal(r3.error.code, -32603);
   assert.match(r3.error.message, /session\/new exploded/);
   assert.equal(bridge.getState().connected, false);
 
@@ -1299,6 +1303,7 @@ test('wp-codex-acp-bridge HTTP 429 retry: emits thought chunk, recovers on retry
 
   const errRes = out2.find(m => m.id === 3);
   assert.ok(errRes.error);
+  assert.equal(errRes.error.code, -32603);
   assert.equal(attempts, 3);
   assert.equal(
     errRes.error.message,
@@ -1400,6 +1405,324 @@ test('wp-codex-acp-bridge concurrent connectPromise & close 4029: second call du
   assert.equal(connections, 2, 'Concurrent request during handshake must reuse in-flight connectPromise');
   assert.equal(out.find(m => m.id === 3)?.result?.stopReason, 'end_turn');
   assert.equal(out.find(m => m.id === 4)?.result?.ok, true);
+});
+
+test('wp-codex-acp-bridge error normalization, _gateway/error fail-fast, custom WS close 4503/4504, timeout, and auth errors never return -32000', async t => {
+  const dir = makeTempDir('wp-bridge-errors-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-errors\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Direct checks on normalizeClientError preserving standard codes and rewriting -32000
+  const invalidParam = Object.assign(new Error('Unsupported model: nope'), {
+    rpcError: { code: -32602, message: 'Unsupported model: nope' },
+  });
+  assert.deepEqual(normalizeClientError(invalidParam), {
+    code: -32602,
+    message: 'Unsupported model: nope',
+  });
+
+  const customNonAuth = Object.assign(new Error('Custom backend error'), {
+    rpcError: { code: -32005, message: 'Custom backend error', data: { detail: 'x' } },
+  });
+  assert.deepEqual(normalizeClientError(customNonAuth), {
+    code: -32005,
+    message: 'Custom backend error',
+    data: { detail: 'x' },
+  });
+
+  const upstreamAuthCode = Object.assign(new Error('Authentication required'), {
+    rpcError: { code: -32000, message: 'Authentication required', data: { authUrl: 'https://example.test/login' } },
+  });
+  const normalizedAuth = normalizeClientError(upstreamAuthCode);
+  assert.equal(normalizedAuth.code, -32603);
+  assert.equal(normalizedAuth.data, undefined);
+  assert.match(normalizedAuth.message, /模型服务凭证异常，请联系管理员排查/);
+  assert.doesNotMatch(normalizedAuth.message, /需要登录|请登录/);
+
+  let mode = 'normal';
+  let connectionCount = 0;
+  let closedCount = 0;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    if (mode === 'http-401') {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, ws => {
+      connectionCount += 1;
+      ws.on('close', () => { closedCount += 1; });
+      if (mode === 'gateway-error-before-ready') {
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: {
+            jsonrpc: '2.0',
+            id: 'gw-req-1',
+            method: '_gateway/error',
+            params: { reason: 'at_capacity', code: 4503, message: 'No healthy backend slot' },
+          },
+        }));
+        return;
+      }
+      ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+      ws.on('message', raw => {
+        const frame = JSON.parse(raw.toString('utf8'));
+        if (frame.type !== 'acp') return;
+        const msg = frame.payload;
+        if (msg.method === 'initialize') {
+          ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+          return;
+        }
+        if (msg.method === 'session/new') {
+          ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: `up-err-${connectionCount}` } } }));
+          return;
+        }
+        if (msg.method === 'session/load') {
+          ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } } }));
+          return;
+        }
+        if (msg.method === 'session/prompt') {
+          if (mode === 'rpc-timeout') {
+            // Intentionally never reply to trigger rpcTimeoutMs
+            return;
+          }
+          if (mode === 'upstream-minus-32000-overload') {
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: { jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'serverOverloaded: upstream at capacity' } },
+            }));
+            return;
+          }
+          if (mode === 'upstream-minus-32000-auth') {
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: { jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: '401 invalid_grant: token_revoked' } },
+            }));
+            return;
+          }
+          if (mode === 'gateway-error-overloaded') {
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: {
+                jsonrpc: '2.0',
+                method: '_gateway/error',
+                params: { reason: 'server_overloaded', code: 4503, message: 'Upstream model is full' },
+              },
+            }));
+            return;
+          }
+          if (mode === 'gateway-error-auth') {
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: {
+                jsonrpc: '2.0',
+                method: '_gateway/error',
+                params: { reason: 'auth_error', code: 401, message: 'token_revoked' },
+              },
+            }));
+            return;
+          }
+          if (mode === 'close-4503') {
+            ws.close(4503, 'server_overloaded');
+            return;
+          }
+          if (mode === 'close-4504') {
+            ws.close(4504, 'upstream_timeout');
+            return;
+          }
+          if (mode === 'close-4502') {
+            ws.close(4502, 'upstream_error');
+            return;
+          }
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: { jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', sessionId: msg.params.sessionId } },
+          }));
+        }
+      });
+    });
+  });
+
+  const port = await listen(server);
+  t.after(async () => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close();
+    await closeServer(server);
+  });
+
+  const out = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    rpcTimeoutMs: 120,
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => bridge.close());
+
+  const send = async msg => {
+    await bridge.handleClientLine(JSON.stringify(msg));
+    return out.find(m => m.id === msg.id);
+  };
+
+  await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const newRes = await send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } });
+  const localId = newRes.result.sessionId;
+
+  // 1. Standard JSON-RPC invalid parameter (-32602) is preserved
+  const badModelRes = await send({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/set_config_option',
+    params: { sessionId: localId, configId: 'model', value: 'does-not-exist' },
+  });
+  assert.equal(badModelRes.error.code, -32602);
+
+  // 2. session/prompt RPC timeout -> -32603 + Chinese timeout hint + drops stuck connection
+  mode = 'rpc-timeout';
+  const timeoutRes = await send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'hang' }] },
+  });
+  assert.equal(timeoutRes.error.code, -32603);
+  assert.match(timeoutRes.error.message, /模型响应超时，请重试或切换其他模型/);
+  assert.match(timeoutRes.error.message, /Upstream RPC timed out/);
+  assert.equal(bridge.getState().connected, false);
+
+  // 3. Upstream JSON-RPC -32000 (overload) -> rewritten to -32603 + Chinese overload hint
+  mode = 'upstream-minus-32000-overload';
+  const upOverloadRes = await send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'overload' }] },
+  });
+  assert.equal(upOverloadRes.error.code, -32603);
+  assert.match(upOverloadRes.error.message, /当前模型服务满载或繁忙，请稍后重试或切换其他模型/);
+
+  // 4. Upstream JSON-RPC -32000 (auth) -> rewritten to -32603 + admin hint (never -32000)
+  mode = 'upstream-minus-32000-auth';
+  const upAuthRes = await send({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'auth err' }] },
+  });
+  assert.equal(upAuthRes.error.code, -32603);
+  assert.match(upAuthRes.error.message, /模型服务凭证异常，请联系管理员排查/);
+
+  // 5. _gateway/error (server_overloaded) fails prompt immediately without forwarding _gateway/error and drops connection
+  mode = 'gateway-error-overloaded';
+  const tStart = Date.now();
+  const gwOverloadRes = await send({
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'gw overload' }] },
+  });
+  const gwElapsed = Date.now() - tStart;
+  assert.ok(gwElapsed < 100, `Expected fail-fast on _gateway/error, took ${gwElapsed}ms`);
+  assert.equal(gwOverloadRes.error.code, -32603);
+  assert.match(gwOverloadRes.error.message, /当前模型服务满载或繁忙，请稍后重试或切换其他模型/);
+  assert.match(gwOverloadRes.error.message, /server_overloaded/);
+  assert.equal(bridge.getState().connected, false);
+  assert.equal(out.some(m => m.method === '_gateway/error'), false, '_gateway/error must never be forwarded to client');
+
+  // 6. _gateway/error (at_capacity) before _gateway/ready also fails fast and is never forwarded even with an id
+  mode = 'gateway-error-before-ready';
+  const gwCapRes = await send({
+    jsonrpc: '2.0',
+    id: 8,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'gw at capacity' }] },
+  });
+  assert.equal(gwCapRes.error.code, -32603);
+  assert.match(gwCapRes.error.message, /当前模型服务满载或繁忙，请稍后重试或切换其他模型/);
+  assert.match(gwCapRes.error.message, /at_capacity/);
+  assert.equal(bridge.getState().connected, false);
+  assert.equal(out.some(m => m.method === '_gateway/error'), false);
+
+  // 7. _gateway/error (auth_error) -> -32603 + admin hint
+  mode = 'gateway-error-auth';
+  const gwAuthRes = await send({
+    jsonrpc: '2.0',
+    id: 9,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'gw auth' }] },
+  });
+  assert.equal(gwAuthRes.error.code, -32603);
+  assert.match(gwAuthRes.error.message, /模型服务凭证异常，请联系管理员排查/);
+  assert.equal(bridge.getState().connected, false);
+
+  // 8. WS close 4503 -> -32603 + overload hint
+  mode = 'close-4503';
+  const close4503Res = await send({
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'c4503' }] },
+  });
+  assert.equal(close4503Res.error.code, -32603);
+  assert.match(close4503Res.error.message, /当前模型服务满载或繁忙，请稍后重试或切换其他模型/);
+  assert.match(close4503Res.error.message, /4503/);
+
+  // 9. WS close 4504 -> -32603 + timeout hint
+  mode = 'close-4504';
+  const close4504Res = await send({
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'c4504' }] },
+  });
+  assert.equal(close4504Res.error.code, -32603);
+  assert.match(close4504Res.error.message, /模型响应超时，请重试或切换其他模型/);
+  assert.match(close4504Res.error.message, /4504/);
+
+  // 10. WS close 4502 -> -32603 + disconnected hint
+  mode = 'close-4502';
+  const close4502Res = await send({
+    jsonrpc: '2.0',
+    id: 12,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'c4502' }] },
+  });
+  assert.equal(close4502Res.error.code, -32603);
+  assert.match(close4502Res.error.message, /与模型服务连接中断，请重试/);
+
+  // 11. HTTP 401 on WS upgrade -> -32603 + admin auth hint (never -32000)
+  mode = 'http-401';
+  const http401Res = await send({
+    jsonrpc: '2.0',
+    id: 13,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'auth 401' }] },
+  });
+  assert.equal(http401Res.error.code, -32603);
+  assert.match(http401Res.error.message, /模型服务凭证异常，请联系管理员排查/);
+
+  // 12. Recovery: next prompt opens a fresh healthy connection and succeeds cleanly
+  mode = 'normal';
+  const recoveredRes = await send({
+    jsonrpc: '2.0',
+    id: 14,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'recover' }] },
+  });
+  assert.equal(recoveredRes.error, undefined);
+  assert.equal(recoveredRes.result.stopReason, 'end_turn');
+  assert.equal(bridge.getState().connected, true);
+  assert.ok(closedCount >= 1);
+  // Global invariant: NEVER emit -32000 in any response to the client
+  assert.equal(out.some(m => m.error?.code === -32000), false);
 });
 
 
