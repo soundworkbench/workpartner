@@ -12,12 +12,22 @@ import { organizationData } from '../organization/resolve.mjs';
 // The workspace side copies AionUi 2.1.47's aionui-web pre-router: it stops reading the browser socket after the
 // first chunk and dials its internal HTTP server before piping, so bytes arriving in between are dropped.
 // The dial is delayed so that window is wide enough to lose bytes on every unprotected upload.
-// Its internal server, like AionUi 2.1.47's Bun 1.3.14 one, never reads a body sent on a connection it already served.
+// Its internal server, like AionUi 2.1.47's Bun 1.3.14 one, never reads a body sent on a connection it already served,
+// and in 'stall-once' mode stops reading the first attempt of an upload after 1 MB and never answers, as Bun 1.3.14
+// occasionally does on a fresh connection too.
 async function workspace() {
   const received = new Map();
   const served = new WeakSet();
+  const stalls = new Map();
   const inner = http.createServer((req, res) => {
     if (req.headers['x-mode'] === 'hang' || served.has(req.socket)) return;
+    const id = req.headers['x-id'];
+    if (req.headers['x-mode'] === 'stall-once' && !stalls.has(id)) {
+      const stall = { read: 0 };
+      stalls.set(id, stall);
+      req.on('data', chunk => { stall.read += chunk.length; if (stall.read >= 1_000_000) req.pause(); });
+      return;
+    }
     const hash = crypto.createHash('sha256'); let size = 0;
     req.on('data', chunk => { hash.update(chunk); size += chunk.length; });
     req.on('end', () => {
@@ -44,10 +54,10 @@ async function workspace() {
     client.on('data', onData);
   });
   await new Promise(ok => front.listen(0, '127.0.0.1', ok));
-  return { received, port: front.address().port, close: () => { front.close(); inner.close(); } };
+  return { received, stalls, port: front.address().port, close: () => { front.close(); inner.close(); } };
 }
 
-async function gateway(t, upstreamPort, idleMs) {
+async function gateway(t, upstreamPort, idleMs, retryIdleMs = 300) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upload-splice-'));
   const org = structuredClone(organizationData({}));
   for (const key of Object.keys(org.features)) org.features[key] = false;
@@ -74,7 +84,7 @@ http.Server.prototype.listen = function (port, host, cb) {
   return listen.call(this, 0, '127.0.0.1', typeof host === 'function' ? host : cb);
 };
 await import(${JSON.stringify(new URL('../gateway.mjs', import.meta.url).href)});
-`], { env: { PATH: process.env.PATH, WORKPARTNER_ORG_DIR: dir, WP_UPLOAD_IDLE_MS: String(idleMs) }, stdio: ['ignore', 'pipe', 'pipe'] });
+`], { env: { PATH: process.env.PATH, WORKPARTNER_ORG_DIR: dir, WP_UPLOAD_IDLE_MS: String(idleMs), WP_UPLOAD_RETRY_IDLE_MS: String(retryIdleMs) }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stderr.on('data', d => { log += d; });
   t.after(() => { child.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -172,4 +182,17 @@ test('back-to-back uploads each get their own workspace connection', async t => 
     assert.deepEqual(ws.received.get(`seq-${k}`), { size: result.size, sha: result.sha }, `seq-${k}`);
   }
   assert.doesNotMatch(gw.log(), /\[upload\]/);
+});
+
+test('an upload the workspace stops reading goes again on a new connection and lands once', async t => {
+  const ws = await workspace(); t.after(ws.close);
+  const gw = await gateway(t, ws.port, 5000);
+  const result = await upload(gw.port, 'ann', 'stalled', crypto.randomBytes(2_000_000), { mode: 'stall-once' });
+  assert.equal(result.status, 200, `${result.status} after ${result.ms}ms ${result.text || ''}`);
+  assert.ok(result.ms < 3000, `retry took ${result.ms}ms`);
+  assert.deepEqual(ws.received.get('stalled'), { size: result.size, sha: result.sha });
+  const stall = ws.stalls.get('stalled');
+  assert.ok(stall.read < result.size, `the stalled attempt saw ${stall.read} of ${result.size} bytes`);
+  assert.match(gw.log(), /\[upload\] ann: POST \/api\/fs\/upload \d+ bytes: no progress for 0.3s; retrying on a new connection/);
+  assert.doesNotMatch(gw.log(), /failed/);
 });
