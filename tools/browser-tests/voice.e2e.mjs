@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { brotliDecompressSync } from 'node:zlib';
 import { createSuite, LONG } from './lib/suite.mjs';
 import { ORIGIN } from './lib/harness.mjs';
 
@@ -72,6 +73,55 @@ test('tap toggle inserts recognized WAV text through input event and never sends
     assert.deepEqual(await page.evaluate(() => window.__voiceInputs), [TEXT]);
     assert.deepEqual(await page.locator(AREA).evaluate(el => [document.activeElement === el, el.selectionStart, el.selectionEnd]), [true, TEXT.length, TEXT.length]);
   });
+});
+
+test('a tap queued during slow audio initialization stays recording until the next tap', LONG, async () => {
+  await session('slow-audio-tap', { init: [[() => {
+    const AudioContext = window.AudioContext;
+    window.AudioContext = new Proxy(AudioContext, { construct(target, args) {
+      // Cold audio-service startup can synchronously block the pointerdown handler.
+      // Keep real media/worklet/WAV handling; only make that first startup slow.
+      window.AudioContext = AudioContext;
+      const until = performance.now() + 500;
+      while (performance.now() < until) { /* Simulate synchronous browser startup. */ }
+      return new target(...args);
+    } });
+  }]] }, async ({ page }) => {
+    const hits = suite.harness.voice.hits.length;
+    await toggle(page);
+    assert.equal(await page.inputValue(AREA), TEXT);
+    assert.equal(suite.harness.voice.hits.length, hits + 1);
+    assert.deepEqual(await page.evaluate(() => window.__voiceInputs), [TEXT]);
+  });
+});
+
+test('voice client supports br/gzip compression, 304 revalidation and outsider isolation', LONG, async () => {
+  for (const gateway of [suite.main, suite.noPreview]) {
+    const plain = await gateway.request('GET', '/_wp/preview/client.js', { who: 'outsider' });
+    assert.ok(plain.headers.etag);
+    // Outsider's ETag or wildcard must not revalidate a voice-enabled member.
+    for (const validator of [plain.headers.etag, '*']) {
+      const reply = await gateway.request('GET', '/_wp/preview/client.js', { who: 'member',
+        headers: { 'accept-encoding': 'br, gzip', 'if-none-match': validator } });
+      assert.equal(reply.status, 200);
+      assert.equal(reply.headers['cache-control'], 'private, no-cache');
+      assert.equal(reply.headers.vary, 'cookie, accept-encoding');
+      assert.equal(reply.headers['content-encoding'], 'br');
+      assert.match(reply.headers.etag, /^W\/"[a-f0-9]+-br"$/);
+      assert.match(brotliDecompressSync(reply.body).toString('utf8'), /__wpVoice/);
+    }
+    const memberBr = await gateway.request('GET', '/_wp/preview/client.js', { who: 'member', headers: { 'accept-encoding': 'br, gzip' } });
+    const revalidated = await gateway.request('GET', '/_wp/preview/client.js', { who: 'member',
+      headers: { 'accept-encoding': 'br, gzip', 'if-none-match': memberBr.headers.etag } });
+    assert.equal(revalidated.status, 304);
+    assert.equal(revalidated.body.length, 0);
+    // Outsider carrying member's ETag must never receive 304 or voice client.
+    const outsiderAttempt = await gateway.request('GET', '/_wp/preview/client.js', { who: 'outsider',
+      headers: { 'accept-encoding': 'br, gzip', 'if-none-match': memberBr.headers.etag } });
+    assert.equal(outsiderAttempt.status, 200);
+    assert.notEqual(outsiderAttempt.headers.etag, memberBr.headers.etag);
+    assert.doesNotMatch(brotliDecompressSync(outsiderAttempt.body).toString('utf8'), /__wpVoice/);
+  }
 });
 
 test('focused insertion uses caret, unfocused insertion appends one space, selection replacement works', LONG, async () => {

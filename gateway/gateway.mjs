@@ -14,10 +14,13 @@ import { createMigration, previewSessionUser } from "./migration.mjs";
 import { tokenUser } from "./market-auth.mjs";
 import { authorizeUrl, identify, provision, provisioning, readUsers, slugFor } from "./onboard.mjs";
 import { createAionui, aionuiHeaders, aionuiResponseHeaders, aionuiEtag, etagMatches, upgradeHead } from "./aionui.mjs";
+import { clientResponse } from './client-response.mjs';
+import { compressible, compressor, encodedEtag, encodingFor, mergeVary } from './compress.mjs';
 import { createFeishuOnboarding } from "./feishu-onboarding.mjs";
 import { createChatTitles } from "./title.mjs";
 import { isNavigation, notReady, updatingText } from "./starting.mjs";
 import { guidHideGuardClient } from './guid-hide-guard-client.mjs';
+import { proxyPipeline } from './proxy-pipeline.mjs';
 import { createOrcaGateway } from './orca.mjs';
 import { allowedUpgradeOrigin } from './ws-origin.mjs';
 import { createSleepActivity } from './sleep-activity.mjs';
@@ -73,7 +76,7 @@ const marketSkills = createMarketSkills({
 });
 const feishuOnboarding = createFeishuOnboarding({
   authenticate: req => userFor(req).user, runtime, uid: organization.runtime.uid,
-  origin: `https://${PUBLIC_HOST}`, restarted: slug => aionui.forget(slug),
+  origin: `https://${PUBLIC_HOST}`, restarted: slug => { aionui.forget(slug); feishuBot?.invalidate?.(slug); },
 });
 
 // 登录凭证：{u: union_id, n: 姓名, e: 到期秒} 的 base64url 加 HMAC 签名，30 天有效。
@@ -160,9 +163,9 @@ const desktopAuth = createDesktopAuth({ organization, organizationData, users, s
 // access without recreating listeners (and without a startup-time 404).
 const desktopRelay = createDesktopRelay({ desktopAuth, migration, allowedHost: allowedGatewayHost });
 let feedback, myKey, voice, feishuBot, aiScore, effort; // Preview callbacks run per request after feature initialization.
-const services = await createGatewayServices({ extraClient: user => (user ? guidHideGuardClient() : '') + (feedback?.clientFor(user) || '') + (myKey?.clientFor(user) || '')
-  + (voice?.clientFor(user) || '')
-  + (feishuBot?.clientFor(user) || '') + (aiScore?.clientFor(user) || ''), dataTools, desktopRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
+const extraClient = user => (user ? guidHideGuardClient() : '') + (feedback?.clientFor(user) || '') + (myKey?.clientFor(user) || '')
+  + (voice?.clientFor(user) || '') + (feishuBot?.clientFor(user) || '') + (aiScore?.clientFor(user) || '');
+const services = await createGatewayServices({ extraClient, dataTools, desktopRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
 const { prepareNextFeishu, preview, feishu, feishuSettings, oauthMcpAuth } = services;
 services.listen(legacy);
 aionui.startKeepRunning(users, organization.runtime.k8s?.keepRunningIntervalMs);
@@ -190,7 +193,8 @@ myKey = organization.features.myKey === true ? createMyKey({ organization, organ
 }) : undefined;
 
 feishuBot = createFeishuBot({ organization, organizationData,
-  authenticate: req => userFor(req).user, runtime,
+  authenticate: req => userFor(req).user, runtime, cacheEnabled: true,
+  invalidated: slug => feishuOnboarding.invalidate(slug),
 });
 
 const aiScoreFeishu = organization.features.aiScore?.enabled ? createAiScoreFeishu(organization) : null;
@@ -253,6 +257,33 @@ async function resolve(req) {
   return result;
 }
 
+function conditionalHeaders(headers) {
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !['content-length', 'content-encoding', 'transfer-encoding', 'content-type'].includes(name.toLowerCase())));
+}
+
+function sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, statusCode, upstreamHeaders, stream, lost = r.lost) {
+  if (res.destroyed || res.closed || res.writableEnded) {
+    stream.destroy();
+    return;
+  }
+  const responseHeaders = r.responseHeaders(upstreamHeaders, etag, statusCode, req.url, req.method);
+  const useCompression = compressible(upstreamHeaders, statusCode, req, requestedEncoding);
+  const responseEtag = encodedEtag(responseHeaders.etag, useCompression ? requestedEncoding : null);
+  if (responseEtag) responseHeaders.etag = responseEtag;
+  if (useCompression) {
+    delete responseHeaders['content-length'];
+    responseHeaders['content-encoding'] = requestedEncoding;
+    responseHeaders.vary = mergeVary(responseHeaders.vary, 'accept-encoding');
+  }
+  res.writeHead(statusCode, statusCode === 304 ? conditionalHeaders(responseHeaders) : responseHeaders);
+  if (titleCreate && statusCode >= 200 && statusCode < 300) {
+    const parts = []; let size = 0;
+    stream.on("data", chunk => { size += chunk.length; if (size <= 65536) parts.push(chunk); });
+    stream.on("end", () => { if (size <= 65536) chatTitles.created(r, Buffer.concat(parts).toString()); });
+  }
+  proxyPipeline(stream, res, { transform: useCompression ? compressor(requestedEncoding) : null, lost });
+}
+
 const HOLD_BODY_BYTES = 4096;
 const CONTINUE_WAIT_MS = 3000;
 const UPLOAD_IDLE_MS = Number(process.env.WP_UPLOAD_IDLE_MS) || 90_000;
@@ -294,12 +325,23 @@ function uploadTurn(slug, res, label) {
 }
 
 function proxy(req, res, r, body, retried) {
-  // 静态文件：浏览器带的 If-None-Match 与按镜像 ID + 路径算出的 ETag 相同，网关直接答 304，不转发。
+  // Only the resolved container's image + URL validates static content. Encoding variants
+  // share that content, even if compression is now disabled or Accept-Encoding changed.
   const etag = r.etag?.(req);
-  if (etagMatches(req, etag)) {
-    res.writeHead(304, { etag, "cache-control": "no-cache" });
+  const variants = etag ? [etag, encodedEtag(etag, 'br'), encodedEtag(etag, 'gzip')] : [];
+  const matched = String(req.headers['if-none-match'] || '').split(',').map(value => value.trim())
+    .find(value => variants.some(candidate => etagMatches({ headers: { 'if-none-match': value } }, candidate)));
+  if (matched && req.headers.range === undefined) {
+    if (res.destroyed || res.closed || res.writableEnded) return;
+    const headers = r.responseHeaders({}, undefined, 304, req.url, req.method);
+    headers.etag = matched;
+    headers.vary = mergeVary(headers.vary, 'accept-encoding');
+    res.writeHead(304, conditionalHeaders(headers));
     return res.end();
   }
+
+  if (res.destroyed || res.closed || res.writableEnded) return;
+  const requestedEncoding = encodingFor(req);
   const titleCreate = r.backend === "aionui" && req.method === "POST" && /^\/api\/conversations(?:\?|$)/.test(req.url);
   const headers = r.headers(req, r.cookie);
   if (titleCreate) headers["accept-encoding"] = "identity";
@@ -312,13 +354,24 @@ function proxy(req, res, r, body, retried) {
   if (gated) { delete headers["transfer-encoding"]; headers["content-length"] = String(body.length); headers.expect = "100-continue"; }
   const label = `${r.user?.slug || "unknown"}: ${req.method} ${req.url.split("?")[0]} ${body.length} bytes`;
   let stalled = false;
+  let clientAborted = false;
+  let upstreamResponse = false;
+  let routeLost = false;
+  const markLost = () => { if (!routeLost) { routeLost = true; r.lost(); } };
+  let onClientClose;
   const up = http.request({ ...r.up.address, path: req.url, method: req.method,
     headers }, async (ur) => {
+    upstreamResponse = true;
     if (gated) up.setTimeout(0);
-    if (res.headersSent || res.destroyed) { ur.resume(); return; }
+    res.off('close', onClientClose);
+    if (clientAborted || res.destroyed || res.closed || res.writableEnded) {
+      ur.destroy();
+      return;
+    }
     if (ur.statusCode === 401 && !retried) {
       ur.resume();
       r.cookie = await r.relogin();
+      if (res.destroyed || res.closed || res.writableEnded) return;
       return proxy(req, res, r, body, true);
     }
     if (gated && ur.statusCode >= 400) console.error(`[upload] ${label}: workspace answered ${ur.statusCode}`);
@@ -326,29 +379,27 @@ function proxy(req, res, r, body, retried) {
       ur.resume();
       return preparing(req, res, "正在唤醒你的工作伙伴", "马上就好，页面会自动刷新。", true);
     }
-    res.writeHead(ur.statusCode, r.responseHeaders(ur.headers, etag, ur.statusCode));
-    if (titleCreate && ur.statusCode >= 200 && ur.statusCode < 300) {
-      const parts = []; let size = 0;
-      ur.on("data", chunk => { size += chunk.length; if (size <= 65536) parts.push(chunk); });
-      ur.on("end", () => { if (size <= 65536) chatTitles.created(r, Buffer.concat(parts).toString()); });
-    }
-    ur.pipe(res);
+    sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, ur.statusCode, ur.headers, ur, markLost);
   });
-  if (!gated) {
-    up.on("error", () => { r.lost(); if (!res.headersSent) preparing(req, res, "正在准备你的工作伙伴", "马上就好，页面会自动刷新。"); });
-    return up.end(body);
-  }
-  // A stuck workspace must not hold the browser forever: no byte moving either way for UPLOAD_IDLE_MS fails the upload.
-  up.setTimeout(UPLOAD_IDLE_MS, () => { stalled = true; up.destroy(); });
-  res.on("close", () => { if (!res.writableFinished) up.destroy(); });
+  onClientClose = () => {
+    if (res.writableFinished) return;
+    clientAborted = true;
+    if (!upstreamResponse) up.destroy();
+  };
+  res.once('close', onClientClose);
   up.on("error", (error) => {
-    if (res.destroyed) return;
-    console.error(`[upload] ${label}: ${stalled ? `no progress for ${UPLOAD_IDLE_MS / 1000}s` : error.code || error.message}; failed`);
-    if (!stalled) r.lost();
+    res.off('close', onClientClose);
+    if (clientAborted || res.destroyed || res.closed || res.writableEnded) return;
+    if (gated) console.error(`[upload] ${label}: ${stalled ? `no progress for ${UPLOAD_IDLE_MS / 1000}s` : error.code || error.message}; failed`);
+    if (!stalled) markLost();
     if (res.headersSent) return res.destroy();
+    if (!gated) return preparing(req, res, "正在准备你的工作伙伴", "马上就好，页面会自动刷新。");
     res.writeHead(stalled ? 504 : 502, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", connection: "close" });
     res.end(JSON.stringify({ success: false, code: stalled ? "UPLOAD_TIMEOUT" : "UPLOAD_FAILED", msg: "The upload did not reach your workspace. Please try again." }));
   });
+  if (!gated) return up.end(body);
+  // A stuck workspace must not hold the browser forever: no byte moving either way for UPLOAD_IDLE_MS fails the upload.
+  up.setTimeout(UPLOAD_IDLE_MS, () => { stalled = true; up.destroy(); });
   let sent = false;
   const send = () => { if (!sent) { sent = true; clearTimeout(fallback); up.end(body); } };
   // A workspace that ignores Expect still gets the body; by then the splice has long been dialled.
@@ -484,10 +535,9 @@ const server = http.createServer(async (req, res) => {
     if ((!user || migration.owns(user)) && await legacy?.handle(req, res, url)) return;
     if (await preview?.handle(req, res, url)) return;
     if (!preview && url.pathname === "/_wp/preview/client.js") {
-      res.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" });
-      return res.end("// Workspace preview is disabled." + (userFor(req).user ? guidHideGuardClient() : '') + (feedback?.clientFor(userFor(req).user) || "") + (myKey?.clientFor(userFor(req).user) || "")
-        + (voice?.clientFor(userFor(req).user) || "")
-        + (feishuBot?.clientFor(userFor(req).user) || "") + (aiScore?.clientFor(userFor(req).user) || ""));
+      const currentUser = userFor(req).user;
+      const body = "// Workspace preview is disabled." + extraClient(currentUser);
+      return clientResponse(req, res, body, { "content-type": "text/javascript" }, { compress: Boolean(currentUser), cache: Boolean(currentUser) });
     }
     if (organization.features.feishuOnboarding && await feishuOnboarding(req, res, url)) return;
     if (url.pathname === "/_wp/feishu") return redirect(res, "/_wp/feishu/");
@@ -555,24 +605,29 @@ const server = http.createServer(async (req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
-      const body = Buffer.concat(chunks);
-      // Node only ends a request after every declared byte was parsed, so a shorter buffer means chunks were
-      // lost inside this process. Refuse it instead of storing a silently truncated file.
-      const declared = req.headers["content-length"];
-      if (declared !== undefined && req.headers["transfer-encoding"] === undefined && Number(declared) !== body.length) {
-        console.error(`[upload] ${r.user?.slug || "unknown"}: ${req.method} ${req.url.split("?")[0]} declared ${declared} bytes, received ${body.length}; rejected`);
-        res.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", connection: "close" });
-        return res.end(JSON.stringify({ success: false, code: "INCOMPLETE_UPLOAD", msg: "The upload was not received completely. Please try again." }));
+      try {
+        const body = Buffer.concat(chunks);
+        // Node only ends a request after every declared byte was parsed, so a shorter buffer means chunks were
+        // lost inside this process. Refuse it instead of storing a silently truncated file.
+        const declared = req.headers["content-length"];
+        if (declared !== undefined && req.headers["transfer-encoding"] === undefined && Number(declared) !== body.length) {
+          console.error(`[upload] ${r.user?.slug || "unknown"}: ${req.method} ${req.url.split("?")[0]} declared ${declared} bytes, received ${body.length}; rejected`);
+          res.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", connection: "close" });
+          return res.end(JSON.stringify({ success: false, code: "INCOMPLETE_UPLOAD", msg: "The upload was not received completely. Please try again." }));
+        }
+        const titleWrite = chatTitles.before(req, r, body);
+        if (titleWrite) await titleWrite;
+        if (r.backend === "aionui" && /^multipart\//i.test(String(req.headers["content-type"] || ""))) {
+          const release = await uploadTurn(r.user.slug, res, `${r.user.slug}: ${req.method} ${req.url.split("?")[0]} ${body.length} bytes`);
+          if (!release) return;
+          res.on("close", release);
+          if (res.destroyed) return release();
+        }
+        await proxy(req, res, r, body);
+      } catch (e) {
+        console.log("出错", e.message);
+        if (!res.headersSent) preparing(req, res, "正在准备你的工作伙伴", "马上就好，页面会自动刷新。");
       }
-      const titleWrite = chatTitles.before(req, r, body);
-      if (titleWrite) await titleWrite;
-      if (r.backend === "aionui" && /^multipart\//i.test(String(req.headers["content-type"] || ""))) {
-        const release = await uploadTurn(r.user.slug, res, `${r.user.slug}: ${req.method} ${req.url.split("?")[0]} ${body.length} bytes`);
-        if (!release) return;
-        res.on("close", release);
-        if (res.destroyed) return release();
-      }
-      proxy(req, res, r, body);
     });
   } catch (e) {
     console.log("出错", e.message);

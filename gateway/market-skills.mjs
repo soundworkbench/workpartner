@@ -1,5 +1,6 @@
 // Personal skills are staged and installed through the owner's runtime.
 import crypto from 'node:crypto';
+import { jsonResponse } from './compress.mjs';
 const PREFIX = '/_wp/market/skills';
 const NAME = /^[a-z0-9-]+$/;
 const MAX_UPLOAD = 10 * 1024 * 1024;
@@ -32,11 +33,8 @@ export function skillExecutor(runtime, uid = 1001) {
  * @returns HTTP handler returning false for unrelated routes.
  */
 export function createMarketSkills({ authenticate, runtime, origin, uid = 1001, execute = skillExecutor(runtime, uid) }) {
-  const json = (res, status, body) => {
-    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
-    res.end(JSON.stringify(body));
-  };
   return async (req, res, url) => {
+    const json = (response, status, body) => jsonResponse(req, response, status, body, { 'content-type': 'application/json' });
     if (url.pathname !== PREFIX) return false;
     const started = Date.now(); let action = req.method === 'GET' ? 'list' : req.method === 'POST' ? 'install' : req.method === 'DELETE' ? 'uninstall' : 'unknown';
     let skillName = url.searchParams.get('name') || undefined; let actor;
