@@ -1,10 +1,13 @@
 """轻休眠管理器和只读探针的无外部依赖测试。"""
 
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -260,6 +263,259 @@ class SleepManagerTest(unittest.TestCase):
                 if manager.sentinel:
                     manager.sentinel.shutdown()
                 state.unlink(missing_ok=True)
+
+    def test_web_recycle_threshold_from_cgroup_and_env(self):
+        mib = sleep.MIB
+        with tempfile.TemporaryDirectory() as directory:
+            cgroup = Path(directory)
+            default_cfg = sleep.Config()
+            # Missing memory.max falls back to 1536 MiB.
+            self.assertEqual(sleep.web_recycle_threshold(default_cfg, cgroup), 1536 * mib)
+            (cgroup / "memory.max").write_text("max\n")
+            self.assertEqual(sleep.web_recycle_threshold(default_cfg, cgroup), 1536 * mib)
+            # 2 GiB -> clamped up to 1024 MiB.
+            (cgroup / "memory.max").write_text(f"{2048 * mib}\n")
+            self.assertEqual(sleep.web_recycle_threshold(default_cfg, cgroup), 1024 * mib)
+            # 4 GiB -> 35% = 1433 MiB.
+            (cgroup / "memory.max").write_text(f"{4096 * mib}\n")
+            self.assertEqual(sleep.web_recycle_threshold(default_cfg, cgroup), int(4096 * mib * 0.35))
+            # 6 GiB -> clamped down to 1536 MiB.
+            (cgroup / "memory.max").write_text(f"{6144 * mib}\n")
+            self.assertEqual(sleep.web_recycle_threshold(default_cfg, cgroup), 1536 * mib)
+
+            with patch.dict(os.environ, {
+                "WP_WEB_MAX_RSS_MIB": "512",
+                "WP_WEB_RECYCLE_CONFIRM_CYCLES": "3",
+                "WP_WEB_RECYCLE_COOLDOWN_SECONDS": "180",
+                "WP_WEB_RECYCLE_LIMIT_RATIO": "0.4",
+            }, clear=False):
+                cfg = sleep.Config.from_env()
+            self.assertEqual(sleep.web_recycle_threshold(cfg, cgroup), 512 * mib)
+            self.assertEqual(cfg.web_recycle_confirm_cycles, 3)
+            self.assertEqual(cfg.web_recycle_cooldown_seconds, 180.0)
+            self.assertEqual(cfg.web_recycle_limit_ratio, 0.4)
+
+            with patch.dict(os.environ, {
+                "WP_WEB_MAX_RSS_MIB": "invalid",
+                "WP_WEB_RECYCLE_CONFIRM_CYCLES": "0",
+                "WP_WEB_RECYCLE_COOLDOWN_SECONDS": "-5",
+            }, clear=False):
+                bad_cfg = sleep.Config.from_env()
+            self.assertIsNone(bad_cfg.web_max_rss_bytes)
+            self.assertEqual(bad_cfg.web_recycle_confirm_cycles, 2)
+            self.assertEqual(bad_cfg.web_recycle_cooldown_seconds, 300.0)
+
+    def test_web_backend_rss_excludes_engines_tools_and_bridge(self):
+        mib = sleep.MIB
+        table = {
+            1: {"pid": 1, "ppid": 0, "comm": "start.sh", "argv0": "start.sh", "state": "S", "rss": 20 * mib, "cmdline": "start.sh"},
+            10: {"pid": 10, "ppid": 1, "comm": "aionui-web", "argv0": "aionui-web", "state": "S", "rss": 100 * mib, "cmdline": "aionui-web"},
+            11: {"pid": 11, "ppid": 10, "comm": "aioncore", "argv0": "aioncore", "state": "S", "rss": 1400 * mib, "cmdline": "aioncore"},
+            12: {"pid": 12, "ppid": 11, "comm": "claude", "argv0": "claude", "state": "S", "rss": 2000 * mib, "cmdline": "claude"},
+            13: {"pid": 13, "ppid": 12, "comm": "python3", "argv0": "python3", "state": "S", "rss": 1500 * mib, "cmdline": "python3 grep aioncore"},
+            14: {"pid": 14, "ppid": 11, "comm": "chromium", "argv0": "chromium", "state": "S", "rss": 800 * mib, "cmdline": "chromium"},
+            20: {"pid": 20, "ppid": 1, "comm": "cc-connect", "argv0": "cc-connect", "state": "S", "rss": 500 * mib, "cmdline": "cc-connect"},
+            21: {"pid": 21, "ppid": 20, "comm": "aioncore", "argv0": "aioncore", "state": "S", "rss": 300 * mib, "cmdline": "aioncore"},
+            30: {"pid": 30, "ppid": 1, "comm": "aioncore", "argv0": "aioncore", "state": "S", "rss": 900 * mib, "cmdline": "aioncore"},
+        }
+        # Only managed web root (pid 10) and its direct aioncore (pid 11) count.
+        self.assertEqual(sleep.web_backend_rss(table, web_pid=10), 1500 * mib)
+        # Verify _stat parses /proc/<pid>/statm into rss bytes.
+        with tempfile.TemporaryDirectory() as directory:
+            entry = Path(directory) / "42"
+            entry.mkdir()
+            (entry / "stat").write_text("42 (aioncore) S 10 10 10 0 -1 0 0 0 0 0 5 6 0 0 20 0 1 0 123 0 0\n")
+            (entry / "cmdline").write_bytes(b"/opt/aionui/aioncore\0--serve\0")
+            pages = (128 * mib) // sleep._page_size()
+            (entry / "statm").write_text(f"{pages} {pages} 0\n")
+            parsed = sleep._stat(entry)
+        self.assertEqual(parsed["rss"], pages * sleep._page_size())
+
+    def test_web_memory_recycle_after_two_consecutive_cycles_ignores_web_activity(self):
+        mib = sleep.MIB
+        cfg = sleep.Config(1, 60, 30, 25808, web_max_rss_bytes=1024 * mib, web_recycle_confirm_cycles=2, web_recycle_cooldown_seconds=300)
+        manager = sleep.SleepManager(cfg)
+        old_web = type("FakeWeb", (), {"pid": 10, "poll": lambda self: None})()
+        preview = type("FakePreview", (), {"pid": 99, "poll": lambda self: None})()
+        new_web = type("FakeWeb", (), {"pid": 20, "poll": lambda self: None})()
+        manager.web = old_web
+        manager.preview = preview
+
+        high = {
+            10: {"pid": 10, "ppid": 1, "comm": "aionui-web", "argv0": "aionui-web", "state": "S", "cpu": 0, "rss": 100 * mib, "cmdline": "aionui-web"},
+            11: {"pid": 11, "ppid": 10, "comm": "aioncore", "argv0": "aioncore", "state": "S", "cpu": 0, "rss": 1100 * mib, "cmdline": "aioncore"},
+        }
+        low = {
+            10: {**high[10], "rss": 80 * mib},
+            11: {**high[11], "rss": 200 * mib},
+        }
+        stopped = []
+        launched = []
+        manager._stop_one = lambda proc: stopped.append(proc)
+
+        def fake_launch():
+            launched.append(True)
+            manager.web = new_web
+
+        manager._launch = fake_launch
+        stderr = io.StringIO()
+        with patch.object(sleep, "aionui_busy", return_value=False), \
+                patch.object(manager, "web_activity", return_value=True), \
+                patch.object(sys, "stderr", stderr):
+            # Single spike then dip resets consecutive count.
+            self.assertFalse(manager.check_web_memory(now=0, table=high))
+            self.assertFalse(manager.check_web_memory(now=30, table=low))
+            self.assertEqual(stopped, [])
+            # Two consecutive high cycles trigger gentle recycle even when web_activity() is True.
+            self.assertFalse(manager.check_web_memory(now=60, table=high))
+            self.assertTrue(manager.check_web_memory(now=90, table=high))
+
+        self.assertEqual(stopped, [old_web])
+        self.assertEqual(len(launched), 1)
+        self.assertIs(manager.web, new_web)
+        self.assertIs(manager.preview, preview)
+        self.assertIn("1200 MiB", stderr.getvalue())
+        self.assertIn("1024 MiB", stderr.getvalue())
+        self.assertIn("循环符号链接", stderr.getvalue())
+
+    def test_web_memory_recycle_defers_while_busy_or_active_engine(self):
+        mib = sleep.MIB
+        cfg = sleep.Config(1, 60, 30, 25808, idle_cpu_ratio=0.02, web_max_rss_bytes=1024 * mib,
+                           web_recycle_confirm_cycles=2, web_recycle_cooldown_seconds=300)
+        manager = sleep.SleepManager(cfg)
+        web = type("FakeWeb", (), {"pid": 10, "poll": lambda self: None})()
+        manager.web = web
+        stopped = []
+        launched = []
+        manager._stop_one = lambda proc: stopped.append(proc)
+        manager._launch = lambda: (launched.append(True), setattr(manager, "web", type("NewWeb", (), {"pid": 20, "poll": lambda self: None})()))
+
+        # Case 1: aionui_busy() True defers without interrupting, then recycles once idle.
+        high_only = {
+            10: {"pid": 10, "ppid": 1, "comm": "aionui-web", "argv0": "aionui-web", "state": "S", "cpu": 0, "rss": 100 * mib, "cmdline": "aionui-web"},
+            11: {"pid": 11, "ppid": 10, "comm": "aioncore", "argv0": "aioncore", "state": "S", "cpu": 0, "rss": 1200 * mib, "cmdline": "aioncore"},
+        }
+        with patch.object(sleep, "aionui_busy", side_effect=[True, False]), patch.object(sys, "stderr", io.StringIO()):
+            self.assertFalse(manager.check_web_memory(now=0, table=high_only))
+            self.assertFalse(manager.check_web_memory(now=30, table=high_only))
+            self.assertTrue(manager.pending_recycle)
+            self.assertEqual(stopped, [])
+            self.assertTrue(manager.check_web_memory(now=60, table=high_only))
+            self.assertFalse(manager.pending_recycle)
+        self.assertEqual(len(stopped), 1)
+        self.assertEqual(len(launched), 1)
+
+        # Case 2: active engine tool child under web subtree defers even when aionui_busy() is False.
+        manager2 = sleep.SleepManager(cfg)
+        manager2.web = type("FakeWeb", (), {"pid": 10, "poll": lambda self: None})()
+        stopped2 = []
+        manager2._stop_one = lambda proc: stopped2.append(proc)
+        manager2._launch = lambda: setattr(manager2, "web", type("NewWeb", (), {"pid": 30, "poll": lambda self: None})())
+
+        def make_table(tool_cpu):
+            return {
+                10: {"pid": 10, "ppid": 1, "comm": "aionui-web", "argv0": "aionui-web", "state": "S", "cpu": 0, "rss": 100 * mib, "cmdline": "aionui-web"},
+                11: {"pid": 11, "ppid": 10, "comm": "aioncore", "argv0": "aioncore", "state": "S", "cpu": 0, "rss": 1200 * mib, "cmdline": "aioncore"},
+                12: {"pid": 12, "ppid": 11, "comm": "claude", "argv0": "claude", "state": "S", "cpu": 10, "starttime": 5, "rss": 200 * mib, "cmdline": "claude"},
+                13: {"pid": 13, "ppid": 12, "comm": "python3", "argv0": "python3", "state": "R", "cpu": tool_cpu, "starttime": 6, "rss": 150 * mib, "cmdline": "python3"},
+            }
+
+        with patch.object(sleep, "aionui_busy", return_value=False), patch.object(sys, "stderr", io.StringIO()):
+            self.assertFalse(manager2.check_web_memory(now=0, table=make_table(0)))
+            # Tool child consumed 300 ticks in 30s (10% CPU > 2%) -> active, must defer.
+            self.assertFalse(manager2.check_web_memory(now=30, table=make_table(300)))
+            self.assertTrue(manager2.pending_recycle)
+            self.assertEqual(stopped2, [])
+            # Tool child now idle -> recycles immediately.
+            self.assertTrue(manager2.check_web_memory(now=60, table=make_table(300)))
+            self.assertFalse(manager2.pending_recycle)
+        self.assertEqual(len(stopped2), 1)
+
+    def test_web_memory_recycle_cooldown_and_repeat_alert(self):
+        mib = sleep.MIB
+        cfg = sleep.Config(1, 60, 30, 25808, web_max_rss_bytes=1024 * mib,
+                           web_recycle_confirm_cycles=2, web_recycle_cooldown_seconds=300)
+        manager = sleep.SleepManager(cfg)
+        manager.web = type("FakeWeb", (), {"pid": 10, "poll": lambda self: None})()
+        recycles = []
+        manager._stop_one = lambda proc: recycles.append(proc.pid)
+        manager._launch = lambda: setattr(manager, "web", type("FakeWeb", (), {"pid": 10, "poll": lambda self: None})())
+        high = {
+            10: {"pid": 10, "ppid": 1, "comm": "aionui-web", "argv0": "aionui-web", "state": "S", "cpu": 0, "rss": 1200 * mib, "cmdline": "aionui-web"},
+        }
+        stderr = io.StringIO()
+        with patch.object(sleep, "aionui_busy", return_value=False), patch.object(sys, "stderr", stderr):
+            self.assertFalse(manager.check_web_memory(now=0, table=high))
+            self.assertTrue(manager.check_web_memory(now=30, table=high))
+            self.assertEqual(len(recycles), 1)
+            # During cooldown (t < 330), high RSS must not restart repeatedly.
+            self.assertFalse(manager.check_web_memory(now=60, table=high))
+            self.assertFalse(manager.check_web_memory(now=90, table=high))
+            self.assertFalse(manager.check_web_memory(now=329, table=high))
+            self.assertEqual(len(recycles), 1)
+            # After cooldown expires (t >= 330), repeated exceedance triggers with repeat warning.
+            self.assertTrue(manager.check_web_memory(now=330, table=high))
+            self.assertEqual(len(recycles), 2)
+        self.assertIn("重复超限告警", stderr.getvalue())
+
+    def test_web_memory_recycle_skipped_while_sleeping(self):
+        mib = sleep.MIB
+        cfg = sleep.Config(1, 60, 30, 25808, web_max_rss_bytes=1024 * mib, web_recycle_confirm_cycles=1)
+        manager = sleep.SleepManager(cfg)
+        manager.sleeping = True
+        manager.web = None
+        called = []
+        manager._launch = lambda: called.append(True)
+        self.assertFalse(manager.check_web_memory(now=0, table={}))
+        self.assertEqual(called, [])
+
+    def test_auto_relaunch_after_unexpected_web_exit_and_rapid_crash_backoff(self):
+        cfg = sleep.Config(1, 60, 30, 25808)
+        manager = sleep.SleepManager(cfg)
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        manager.web = proc
+        # Pretend the process has been running for 200 seconds before watchdog kills it.
+        manager._web_started_at = time.monotonic() - 200.0
+        launched = []
+
+        def fake_launch():
+            launched.append(time.monotonic())
+            replacement = type("FreshWeb", (), {
+                "pid": 99999,
+                "poll": lambda self: None,
+                "wait": lambda self, timeout=None: time.sleep(timeout or 0),
+            })()
+            manager.web = replacement
+            manager._web_started_at = time.monotonic()
+
+        manager._launch = fake_launch
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=2)
+        started = time.monotonic()
+        with patch.object(sys, "stderr", io.StringIO()):
+            manager._wait_next_tick(0.3)
+        self.assertEqual(len(launched), 1)
+        self.assertLess(launched[0] - started, 0.5)
+
+        # Rapid crash (<10s uptime) applies exponential backoff rather than tight looping.
+        crashed = type("CrashedWeb", (), {"pid": 55, "poll": lambda self: 1})()
+        manager.web = crashed
+        manager._web_started_at = 100.0
+        manager._restart_delay = 1.0
+        manager._restart_at = 0.0
+        launched.clear()
+        with patch.object(sys, "stderr", io.StringIO()):
+            self.assertFalse(manager.ensure_web_running(now=100.5))
+            self.assertEqual(launched, [])
+            self.assertAlmostEqual(manager._restart_at, 101.5)
+            self.assertEqual(manager._restart_delay, 2.0)
+            # Before backoff expires, still skips.
+            self.assertFalse(manager.ensure_web_running(now=101.0))
+            self.assertEqual(launched, [])
+            # Once backoff expires, relaunches.
+            self.assertTrue(manager.ensure_web_running(now=101.5))
+            self.assertEqual(len(launched), 1)
 
 
 class ProbeTest(unittest.TestCase):
