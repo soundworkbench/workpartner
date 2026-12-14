@@ -537,8 +537,9 @@ test('wp-overlay.js: delayed /api/settings/client still replaces placeholder/tit
     querySelectorAll: () => [],
     querySelector: () => null,
   };
+  const appended = [];
   const bodyEl = {
-    appendChild() {},
+    appendChild(el) { appended.push(el); },
     contains: () => false,
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     querySelectorAll: () => [],
@@ -555,7 +556,8 @@ test('wp-overlay.js: delayed /api/settings/client still replaces placeholder/tit
     removeEventListener() {},
     createElement: tag => ({
       tagName: tag.toUpperCase(),
-      style: {},
+      className: '',
+      style: { getPropertyValue: () => '', setProperty() {} },
       classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
       setAttribute() {},
       getAttribute: () => null,
@@ -567,7 +569,13 @@ test('wp-overlay.js: delayed /api/settings/client still replaces placeholder/tit
       getBoundingClientRect: () => ({ top: 0, left: 0, right: 100, bottom: 30, width: 100, height: 30 }),
     }),
     createTreeWalker: () => ({ nextNode: () => null }),
-    querySelector: () => null,
+    querySelector: sel => {
+      if (sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        return appended.find(el => String(el.className || '').split(/\s+/).includes(cls)) || null;
+      }
+      return null;
+    },
     querySelectorAll: sel => {
       if (sel.includes('placeholder*="Claude"') || sel.includes('placeholder*="Claude Code"')) return [mockInput];
       return [];
