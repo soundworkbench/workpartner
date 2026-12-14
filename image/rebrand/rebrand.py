@@ -73,6 +73,11 @@ UI_PATCHES = [
     # Home composer: attachments alone are a sendable message, matching the conversation send box.
     ('he=g||!c.trim()||!_;return{handleSend:ee',
      'he=g||!c.trim()&&l.length===0||!_;return{handleSend:ee'),
+    # The new conversation sends the stored home draft as its first message. The engine rejects a blank
+    # body ("Message content must not be empty") even when files are attached, so a files-only draft
+    # sends the attachment label as its text; the engine still appends the file list for the model.
+    ('A=typeof b.input=="string"?b.input:"",c=Array.isArray(b.files)?b.files.map(M=>typeof M=="string"?Xt(M):M).filter(Jt):[];s?.()',
+     'wpInput=typeof b.input=="string"?b.input:"",c=Array.isArray(b.files)?b.files.map(M=>typeof M=="string"?Xt(M):M).filter(Jt):[],A=window.wpUI.attachmentOnlyInput(wpInput,c);s?.()'),
     ('if(a.preventDefault(),!i.input.trim())return;te.sendMessageHandler()',
      'if(a.preventDefault(),!i.input.trim()&&i.files.length===0)return;te.sendMessageHandler()'),
     # 聚焦统一交给覆盖层的路由策略；原生 autoFocus 不知道触屏、弹窗和用户操作。

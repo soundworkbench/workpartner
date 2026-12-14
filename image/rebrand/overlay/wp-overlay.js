@@ -298,6 +298,8 @@
     // AionUi appends its file list after this marker, separated from the message by a newline.
     return String(value || '').replace(/\[\[AION_FILES\]\][^\n]*(?:\n[ \t]*\/[^\n]*)*/g, t('attachment'));
   }
+  // The engine rejects a blank message body even with files attached; an attachment-only first message sends the attachment label.
+  function attachmentOnlyInput(input, files) { return String(input || '').trim() || !(Array.isArray(files) && files.length) ? input : t('attachment'); }
   function toolLabel(name) {
     var id = String(name || '').replace(/[^a-z]/gi, '').toLowerCase();
     var keys = { filechange: 'changeFile', edit: 'changeFile', editfile: 'changeFile', replace: 'changeFile', multiedit: 'changeFile', applypatch: 'changeFile',
@@ -337,7 +339,7 @@
       return t('workingFor').replace('{duration}', duration);
     },
     fileCount: function (count) { return t(count === 1 ? 'fileCountOne' : 'fileCount').replace('{count}', String(count)); },
-    dateTime: dateTime, attachmentSummary: attachmentSummary, engineNotice: engineNotice, toolLabel: toolLabel, toolDetail: toolDetail, toolSummary: toolSummary };
+    dateTime: dateTime, attachmentSummary: attachmentSummary, attachmentOnlyInput: attachmentOnlyInput, engineNotice: engineNotice, toolLabel: toolLabel, toolDetail: toolDetail, toolSummary: toolSummary };
   // ---------- 原生设置 ----------
   function text(el, value) { if (el && el.textContent !== value) el.textContent = value; }
   function settingsReady() {
