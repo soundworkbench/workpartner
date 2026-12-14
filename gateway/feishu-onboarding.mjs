@@ -71,7 +71,7 @@ export function createFeishuOnboarding({ authenticate, runtime, uid = 1001, orig
       ...(value.status === 'waiting' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value.qr) ? { qr: value.qr } : {}) }, version);
   }
   const json = (req, res, code, body) => jsonResponse(req, res, code, body, { 'content-type': 'application/json' });
-  return async (req, res, url) => {
+  const handle = async (req, res, url) => {
     if (url.pathname !== PREFIX && !url.pathname.startsWith(`${PREFIX}/`)) return false;
     const user = authenticate(req);
     if (!user) { json(req, res, 401, { error: 'login_required' }); return true; }
@@ -107,4 +107,6 @@ export function createFeishuOnboarding({ authenticate, runtime, uid = 1001, orig
     }
     return true;
   };
+  handle.invalidate = forget;
+  return handle;
 }

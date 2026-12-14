@@ -47,26 +47,68 @@ export function aionuiResponseHeaders(upstream, etag, status = 200, requestUrl =
   const headers = { ...upstream };
   delete headers["set-cookie"];
   const policy = String(headers['cache-control'] || '');
+  const contentType = headers['content-type'] ?? Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
   if (!policy) headers['cache-control'] = 'private, no-cache';
-  if (['GET', 'HEAD'].includes(method) && status === 200 && immutableAsset(requestUrl)
+  if (['GET', 'HEAD'].includes(method) && status === 200 && immutableAsset(requestUrl, contentType)
     && !/(?:^|,)\s*(?:private|no-store|no-transform)(?:\s*(?:=|,|$))/i.test(policy)
     && (!policy || /(?:^|,)\s*(?:public|immutable)\s*(?:,|$)/i.test(policy))) {
     // 资源需登录访问，只允许浏览器私有缓存，避免共享缓存泄露。
     headers['cache-control'] = 'private, max-age=31536000, immutable';
   }
-  if (etag && status === 200) headers.etag = etag;
+  if (etag && status === 200 && !headers.etag) headers.etag = etag;
   return headers;
 }
 
-export function immutableAsset(target) {
+const JS_MIME = new Set(['application/javascript', 'text/javascript', 'application/x-javascript']);
+const HTML_MIME = new Set(['text/html', 'application/xhtml+xml']);
+
+function immutableMimeMatches(ext, contentType) {
+  if (contentType === undefined || contentType === null) return true;
+  const type = String(contentType).toLowerCase().split(';', 1)[0].trim();
+  if (!type || HTML_MIME.has(type)) return false;
+  switch (ext.toLowerCase()) {
+    case 'js':
+    case 'mjs':
+    case 'cjs':
+      return JS_MIME.has(type);
+    case 'css':
+      return type === 'text/css';
+    case 'svg':
+      return type === 'image/svg+xml';
+    case 'wasm':
+      return type === 'application/wasm';
+    case 'json':
+    case 'map':
+      return type === 'application/json' || type === 'application/manifest+json';
+    case 'woff':
+    case 'woff2':
+    case 'ttf':
+    case 'otf':
+    case 'eot':
+      return type.startsWith('font/') || type.startsWith('application/font-') || type === 'application/vnd.ms-fontobject' || type === 'application/octet-stream';
+    case 'png':
+    case 'jpg':
+    case 'jpeg':
+    case 'gif':
+    case 'webp':
+    case 'avif':
+    case 'ico':
+      return type.startsWith('image/');
+    default:
+      return !type.startsWith('text/plain');
+  }
+}
+
+export function immutableAsset(target, contentType) {
   const raw = String(target || '');
   const queryStart = raw.indexOf('?');
   const rawPath = queryStart === -1 ? raw : raw.slice(0, queryStart);
   const query = queryStart === -1 ? '' : raw.slice(queryStart + 1);
   let pathname;
   try { pathname = decodeURIComponent(rawPath); } catch { return false; }
-  if (/^\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.imm\.[A-Za-z0-9]+$/.test(pathname)) return true;
-  if (/^\/assets\/[^/]+\.js$/.test(pathname) && /^wp=[0-9a-f]{16}$/.test(query)) return true;
+  const imm = pathname.match(/^\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.imm\.([A-Za-z0-9]+)$/);
+  if (imm) return immutableMimeMatches(imm[1], contentType);
+  if (/^\/assets\/[^/]+\.js$/.test(pathname) && /^wp=[0-9a-f]{16}$/.test(query)) return immutableMimeMatches('js', contentType);
   return false;
 }
 

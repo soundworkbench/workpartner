@@ -194,6 +194,7 @@ myKey = organization.features.myKey === true ? createMyKey({ organization, organ
 
 feishuBot = createFeishuBot({ organization, organizationData,
   authenticate: req => userFor(req).user, runtime, cacheEnabled: true,
+  invalidated: slug => feishuOnboarding.invalidate(slug),
 });
 
 const aiScoreFeishu = organization.features.aiScore?.enabled ? createAiScoreFeishu(organization) : null;

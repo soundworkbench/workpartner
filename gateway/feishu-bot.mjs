@@ -78,7 +78,7 @@ function readJson(req) {
   });
 }
 
-export function createFeishuBot({ organization, organizationData, authenticate, runtime, now = Date.now, cacheEnabled = false }) {
+export function createFeishuBot({ organization, organizationData, authenticate, runtime, now = Date.now, cacheEnabled = false, invalidated = () => {} }) {
   // 两个前端都会在页面打开时请求，网关集中缓存让所有人受益，也避免改前端后打开菜单再多等一次 exec。
   const pending = new Map(), restarting = new Map(), writes = new Map(), subAgentSupport = new Map(), cache = new Map(), versions = new Map();
   const setupStates = new Map();
@@ -94,7 +94,7 @@ export function createFeishuBot({ organization, organizationData, authenticate, 
     && !user.slug.includes('\n') && user.unionId && listed(user));
   const botCommand = (user, ...args) => executeFeishuBot(runtime, organization.runtime.uid, user.slug, ...args);
   const command = (user, script, args, options) => execute(runtime, organization.runtime.uid, user.slug, script, args, options);
-  const invalidate = slug => { cache.delete(slug); versions.set(slug, (versions.get(slug) || 0) + 1); pending.delete(slug); };
+  const invalidate = slug => { cache.delete(slug); versions.set(slug, (versions.get(slug) || 0) + 1); pending.delete(slug); invalidated(slug); };
   const present = data => {
     const supported = Array.isArray(data.agents);
     subAgentSupport.set(data.__slug || '', supported);
@@ -111,35 +111,38 @@ export function createFeishuBot({ organization, organizationData, authenticate, 
     ...(Array.isArray(data.agents) ? { agents: data.agents.map(agent => pick(agent, ['id', 'name', 'kind', 'setup', 'appId', 'createdAt'])) } : {}),
     ...(Object.hasOwn(data, 'limit') ? { limit: data.limit } : {}),
   });
-  function info(user, refresh = false) {
-    const explicitRefresh = refresh;
-    if (!cacheEnabled) refresh = true;
-    const cached = cache.get(user.slug);
-    const age = cached ? now() - cached.at : Infinity;
-    if (!refresh && cached && age <= 60000) return Promise.resolve(present({ ...cached.data, __slug: user.slug }));
-    if (!refresh && cached && age < 300000) {
-      if (!pending.has(user.slug)) info(user, true).catch(() => {});
-      return Promise.resolve(present({ ...cached.data, __slug: user.slug }));
+  function info(user, explicitRefresh = false, bypassCache = explicitRefresh) {
+    const skipCache = !cacheEnabled || bypassCache || explicitRefresh;
+    if (!skipCache) {
+      const cached = cache.get(user.slug);
+      const age = cached ? now() - cached.at : Infinity;
+      if (cached && age <= 60000) return Promise.resolve(present({ ...cached.data, __slug: user.slug }));
+      if (cached && age < 300000) {
+        if (!pending.has(user.slug)) info(user, false, true).catch(() => {});
+        return Promise.resolve(present({ ...cached.data, __slug: user.slug }));
+      }
     }
-    if (refresh && pending.has(user.slug)) return pending.get(user.slug).then(data => present({ ...data, __slug: user.slug }));
-    if (refresh) pending.delete(user.slug);
-    if (!pending.has(user.slug)) {
-      const version = versions.get(user.slug) || 0;
-      const task = botCommand(user, 'info', ...(refresh && (cacheEnabled || explicitRefresh) ? ['--refresh'] : [])).then(data => {
-        if (!Array.isArray(data.bots)) throw fail(503);
-        const supported = Array.isArray(data.agents);
-        const result = { data: cacheInfo(data), at: now() };
-        if ((versions.get(user.slug) || 0) === version) {
-          cache.set(user.slug, result);
-          while (cache.size > 500) cache.delete(cache.keys().next().value);
-        }
-        subAgentSupport.set(user.slug, supported);
-        return result.data;
-      });
-      pending.set(user.slug, task);
-      task.finally(() => { if (pending.get(user.slug) === task) pending.delete(user.slug); }).catch(() => {});
+    const current = pending.get(user.slug);
+    if (current && (!explicitRefresh || current.explicitRefresh)) {
+      return current.task.then(data => present({ ...data, __slug: user.slug }));
     }
-    return pending.get(user.slug).then(data => present({ ...data, __slug: user.slug }));
+    if (explicitRefresh && current) versions.set(user.slug, (versions.get(user.slug) || 0) + 1);
+    const version = versions.get(user.slug) || 0;
+    const task = botCommand(user, 'info', ...(explicitRefresh ? ['--refresh'] : [])).then(data => {
+      if (!Array.isArray(data.bots)) throw fail(503);
+      const supported = Array.isArray(data.agents);
+      const result = { data: cacheInfo(data), at: now() };
+      if ((versions.get(user.slug) || 0) === version) {
+        cache.set(user.slug, result);
+        while (cache.size > 500) cache.delete(cache.keys().next().value);
+      }
+      subAgentSupport.set(user.slug, supported);
+      return result.data;
+    });
+    const entry = { task, explicitRefresh };
+    pending.set(user.slug, entry);
+    task.finally(() => { if (pending.get(user.slug) === entry) pending.delete(user.slug); }).catch(() => {});
+    return task.then(data => present({ ...data, __slug: user.slug }));
   }
   function serial(user, action) {
     const task = (writes.get(user.slug) || Promise.resolve()).catch(() => {}).then(action).then(value => { invalidate(user.slug); return value; });

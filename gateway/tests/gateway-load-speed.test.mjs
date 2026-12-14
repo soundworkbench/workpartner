@@ -7,7 +7,7 @@ import { createFeishuBot } from '../feishu-bot.mjs';
 import { createFeishuOnboarding } from '../feishu-onboarding.mjs';
 import { createMarketTools } from '../market-tools.mjs';
 import { clientResponse } from '../client-response.mjs';
-import { jsonResponse } from '../compress.mjs';
+import { compressible, encodingFor, jsonResponse, mergeVary } from '../compress.mjs';
 import { aionuiEtag, aionuiResponseHeaders, immutableAsset } from '../aionui.mjs';
 import { gatewayFixture } from '../../tools/perf/gateway-fixture.mjs';
 
@@ -99,17 +99,102 @@ test('bots cache isolates users, preserves bodies and rechecks current policy', 
   f.denySub(); assert.deepEqual((await f.get()).data.agents, []); assert.equal(f.calls.length, 2);
 });
 
-test('bots stale cache responds first, coalesces background refresh, and waits after five minutes', async () => {
+test('bots stale cache responds first, coalesces background refresh without --refresh, and waits after five minutes', async () => {
   const f = botsFixture(); await f.get(); f.time = 60001; f.revision = 2;
   const gate = deferred(); f.gate = gate;
   assert.equal((await f.get()).data.bots[0].name, 'v1');
   assert.equal((await f.get()).data.bots[0].name, 'v1'); assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1].args.includes('--refresh'), false, 'background SWR must not pass --refresh');
   gate.resolve(); await tick(); f.gate = null;
   assert.equal((await f.get()).data.bots[0].name, 'v2');
   f.time = 360002; f.revision = 3; const next = deferred(); f.gate = next;
   let returned = false; const response = f.get().then(r => { returned = true; return r; });
   await tick(); assert.equal(returned, false); assert.equal(f.calls.length, 3);
+  assert.equal(f.calls[2].args.includes('--refresh'), false, 'expired cache fetch must not pass --refresh');
   next.resolve(); assert.equal((await response).data.bots[0].name, 'v3');
+});
+
+test('explicit refresh=1 passes --refresh and bypasses in-flight background SWR', async () => {
+  let now = 0, swrGate = deferred(), refreshGate = deferred();
+  const calls = [];
+  const handler = createFeishuBot({
+    organization: { server: { publicOrigin: 'https://test' }, runtime: { uid: 1 } },
+    organizationData: () => ({ features: { feishuBot: true }, feishuBot: { allow: ['*'], subAgents: { allow: ['*'] } } }),
+    authenticate: req => ({ ...user, slug: req.headers.cookie }), now: () => now, cacheEnabled: true,
+    runtime: { exec: async (slug, args) => {
+      calls.push({ slug, args });
+      if (calls.length === 1) return { exitCode: 0, stdout: JSON.stringify({ ok: true, bots: [{ appId: 'cli_main', name: 'v1' }], agents: [agent] }) };
+      if (!args.includes('--refresh')) {
+        await swrGate.promise;
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, bots: [{ appId: 'cli_main', name: 'v2-swr' }], agents: [agent] }) };
+      }
+      await refreshGate.promise;
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true, bots: [{ appId: 'cli_main', name: 'v3-refresh' }], agents: [agent] }) };
+    } },
+  });
+  assert.equal((await call(handler, '/_wp/feishu-bot/bots')).data.bots[0].name, 'v1');
+  assert.equal(calls[0].args.includes('--refresh'), false);
+
+  // 60-300s triggers background SWR without --refresh.
+  now = 60001;
+  assert.equal((await call(handler, '/_wp/feishu-bot/bots')).data.bots[0].name, 'v1');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].args.includes('--refresh'), false);
+
+  // Explicit refresh=1 during in-flight SWR must launch a --refresh exec instead of coalescing.
+  const explicit = call(handler, '/_wp/feishu-bot/bots?refresh=1');
+  await tick();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].args.includes('--refresh'), true);
+
+  // An ordinary expired request can still reuse the in-flight --refresh task.
+  now = 400000;
+  const reused = call(handler, '/_wp/feishu-bot/bots');
+  await tick();
+  assert.equal(calls.length, 3);
+
+  refreshGate.resolve();
+  assert.equal((await explicit).data.bots[0].name, 'v3-refresh');
+  assert.equal((await reused).data.bots[0].name, 'v3-refresh');
+
+  // Late SWR resolution must not overwrite fresher explicit refresh result.
+  swrGate.resolve(); await tick();
+  assert.equal((await call(handler, '/_wp/feishu-bot/bots')).data.bots[0].name, 'v3-refresh');
+});
+
+test('feishu-bot invalidation clears cached feishu-onboarding state via bidirectional callback', async () => {
+  let onboardingStatus = 'unconnected', onboardingCalls = 0, setup = 'waiting';
+  const onboarding = createFeishuOnboarding({
+    authenticate: req => ({ ...user, slug: req.headers.cookie }), origin: 'https://test',
+    execute: async () => { onboardingCalls++; return { status: onboardingStatus }; },
+  });
+  const bot = createFeishuBot({
+    organization: { server: { publicOrigin: 'https://test' }, runtime: { uid: 1 } },
+    organizationData: () => ({ features: { feishuBot: true }, feishuBot: { allow: ['*'], subAgents: { allow: ['*'] } } }),
+    authenticate: req => ({ ...user, slug: req.headers.cookie }), cacheEnabled: true,
+    invalidated: slug => onboarding.invalidate(slug),
+    runtime: { exec: async (_slug, args) => ({
+      exitCode: 0, stdout: JSON.stringify(args.includes('info') ? { ok: true, bots: [{ appId: 'cli_main', name: 'v1' }], agents: [agent] } : { ok: true, agent, status: setup }),
+    }) },
+  });
+
+  // Prime unconnected cache for user one and user two.
+  assert.equal((await call(onboarding, '/_wp/aionui/feishu/status')).data.status, 'unconnected');
+  assert.equal((await call(onboarding, '/_wp/aionui/feishu/status', { cookie: 'two' })).data.status, 'unconnected');
+  assert.equal(onboardingCalls, 2);
+
+  // Write operation on feishu-bot invalidates onboarding cache for user one only.
+  onboardingStatus = 'connected';
+  assert.equal((await call(bot, '/_wp/feishu-bot/reconnect', post, 'POST')).status, 200);
+  assert.equal((await call(onboarding, '/_wp/aionui/feishu/status')).data.status, 'connected');
+  assert.equal((await call(onboarding, '/_wp/aionui/feishu/status', { cookie: 'two' })).data.status, 'unconnected');
+  assert.equal(onboardingCalls, 3);
+
+  // Setup state change on feishu-bot also invalidates onboarding cache.
+  onboardingStatus = 'unconnected';
+  assert.equal((await call(bot, '/_wp/feishu-bot/agents/s12345678/setup')).data.status, 'waiting');
+  assert.equal((await call(onboarding, '/_wp/aionui/feishu/status')).data.status, 'unconnected');
+  assert.equal(onboardingCalls, 4);
 });
 
 for (const failure of ['exec', 'invalid']) test(`bots ${failure} failure never replaces good data or populates empty cache`, async () => {
@@ -252,6 +337,63 @@ for (const [method, status, requestUrl] of [
   });
 }
 
+test('immutable validates Content-Type to prevent caching SPA fallback HTML', () => {
+  // SPA fallback returning 200 text/html for missing ?wp= JS must stay private, no-cache.
+  assert.equal(
+    aionuiResponseHeaders({ 'content-type': 'text/html; charset=utf-8' }, '"x"', 200, '/assets/missing.js?wp=0123456789abcdef')['cache-control'],
+    'private, no-cache',
+  );
+  assert.equal(
+    aionuiResponseHeaders({ 'content-type': 'application/xhtml+xml' }, '"x"', 200, '/assets/missing.js?wp=0123456789abcdef')['cache-control'],
+    'private, no-cache',
+  );
+  assert.equal(
+    aionuiResponseHeaders({ 'content-type': 'text/css' }, '"x"', 200, '/assets/missing.js?wp=0123456789abcdef')['cache-control'],
+    'private, no-cache',
+  );
+  // Real JS MIME receives immutable strong cache.
+  for (const mime of ['application/javascript', 'application/javascript; charset=utf-8', 'text/javascript', 'application/x-javascript']) {
+    assert.equal(
+      aionuiResponseHeaders({ 'content-type': mime }, '"x"', 200, '/assets/missing.js?wp=0123456789abcdef')['cache-control'],
+      'private, max-age=31536000, immutable',
+      mime,
+    );
+  }
+  // .imm.<ext> validates matching MIME and rejects text/html.
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.js', 'application/javascript'), true);
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.js', 'text/html; charset=utf-8'), false);
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.css', 'text/css; charset=utf-8'), true);
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.css', 'text/html'), false);
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.svg', 'image/svg+xml'), true);
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.wasm', 'application/wasm'), true);
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.woff2', 'font/woff2'), true);
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.png', 'image/png'), true);
+  assert.equal(immutableAsset('/assets/app-AbCd1234.imm.png', 'text/html'), false);
+});
+
+test('aionuiResponseHeaders preserves explicit upstream ETag when present', () => {
+  assert.equal(aionuiResponseHeaders({ etag: '"upstream-custom"' }, '"gateway-image"', 200, '/assets/app.js').etag, '"upstream-custom"');
+  assert.equal(aionuiResponseHeaders({}, '"gateway-image"', 200, '/assets/app.js').etag, '"gateway-image"');
+});
+
+test('encodingFor negotiates by q-weight with br tie-break', () => {
+  assert.equal(encodingFor({ headers: { 'accept-encoding': 'gzip;q=1, br;q=0.1' } }), 'gzip');
+  assert.equal(encodingFor({ headers: { 'accept-encoding': 'gzip;q=0.8, br;q=0.8' } }), 'br');
+  assert.equal(encodingFor({ headers: { 'accept-encoding': 'br;q=0.9, gzip;q=0.5' } }), 'br');
+  assert.equal(encodingFor({ headers: { 'accept-encoding': '*;q=0.5, br;q=0' } }), 'gzip');
+});
+
+test('mergeVary preserves wildcard * and compressible rejects obfuscated /api paths', () => {
+  assert.equal(mergeVary('*', 'accept-encoding'), '*');
+  assert.equal(mergeVary('cookie, *', 'accept-encoding'), '*');
+  assert.equal(mergeVary('cookie', 'accept-encoding'), 'cookie, accept-encoding');
+  const headers = { 'content-type': 'application/json', 'content-length': '2048' };
+  for (const url of ['//api/x', '/\\api/x', '/%2fapi/x', '/%61pi/x', '/%2F%41PI/x', '/api/x']) {
+    assert.equal(compressible(headers, 200, { method: 'GET', url, headers: {} }, 'br'), false, url);
+  }
+  assert.equal(compressible(headers, 200, { method: 'GET', url: '/assets/data.json', headers: {} }, 'br'), true);
+});
+
 test('client responses isolate final bodies, cache pre-compressed buffers, and skip anonymous compression', () => {
   const request = (body, headers = {}, options) => {
     let result;
@@ -391,10 +533,11 @@ test('real gateway response chain handles compression, caching, voice client.js,
   await t.test('onboarding restarted invalidates bots immediately through the real gateway callback', async () => {
     const originalExec = f.runtime.exec;
     let connected = false;
+    let onboardingState = 'needs_restart';
     f.runtime.exec = async (_slug, argv) => {
       if (argv[2] === 'connected') connected = true;
       const data = argv[2] === 'info' ? { ok: true, bots: connected ? [{ appId: 'cli_NewMain', name: '新主机器人' }] : [] }
-        : argv[2] === 'status' ? { status: 'needs_restart' } : { ok: true };
+        : argv[2] === 'status' ? { status: onboardingState } : { ok: true };
       return { exitCode: 0, stdout: JSON.stringify(data), logs: JSON.stringify(data) };
     };
     try {
@@ -405,6 +548,16 @@ test('real gateway response chain handles compression, caching, voice client.js,
       assert.equal(status.status, 200); assert.deepEqual(JSON.parse(status.body), { status: 'connected' });
       assert.equal((await bots()).bots[0]?.appId, 'cli_NewMain');
       assert.deepEqual((await bots({ cookie: f.otherCookie })).bots, []);
+
+      // Reverse direction: feishu-bot write invalidates feishu-onboarding cached status through real gateway wiring.
+      onboardingState = 'unconnected';
+      assert.deepEqual(JSON.parse((await request('/_wp/aionui/feishu/status?refresh=1')).body), { status: 'unconnected' });
+      onboardingState = 'connected';
+      assert.deepEqual(JSON.parse((await request('/_wp/aionui/feishu/status')).body), { status: 'unconnected' });
+      const reconnect = await memoryRequest(f.server, '/_wp/feishu-bot/reconnect',
+        { cookie: f.cookie, origin: 'https://perf.test', 'content-type': 'application/json' }, 'POST', '{}');
+      assert.equal(reconnect.status, 200);
+      assert.deepEqual(JSON.parse((await request('/_wp/aionui/feishu/status')).body), { status: 'connected' });
     } finally { f.runtime.exec = originalExec; }
   });
 
@@ -528,7 +681,7 @@ test('real gateway response chain handles compression, caching, voice client.js,
     if (response.headers.etag) assert.doesNotMatch(response.headers.etag, /-(br|gzip)"$/);
   });
 
-  for (const [header, expected] of [['br;q=0, gzip', 'gzip'], ['br;q=0,gzip;q=0', undefined], ['*;q=1,br;q=0', 'gzip'], ['br;q=0,*;q=0', undefined], ['gzip;q=0,br', 'br'], ['', undefined]]) await t.test(`encoding negotiation ${header}`, async () => {
+  for (const [header, expected] of [['br;q=0, gzip', 'gzip'], ['br;q=0,gzip;q=0', undefined], ['*;q=1,br;q=0', 'gzip'], ['*;q=0.5, br;q=0', 'gzip'], ['gzip;q=1, br;q=0.1', 'gzip'], ['gzip;q=0.8, br;q=0.8', 'br'], ['br;q=0.9, gzip;q=0.5', 'br'], ['br;q=0,*;q=0', undefined], ['gzip;q=0,br', 'br'], ['', undefined]]) await t.test(`encoding negotiation ${header}`, async () => {
     spec = {}; const response = await request(undefined, { 'accept-encoding': header }); assert.equal(response.headers['content-encoding'], expected);
   });
 

@@ -7,12 +7,15 @@ export function encodingFor(req) {
     const quality = q === undefined ? 1 : Number(q.slice(2));
     return [name.trim(), Number.isFinite(quality) && quality >= 0 && quality <= 1 ? quality : 0];
   }));
-  for (const name of ['br', 'gzip']) if ((qualities.get(name) ?? qualities.get('*') ?? 0) > 0) return name;
-  return null;
+  const br = qualities.get('br') ?? qualities.get('*') ?? 0;
+  const gzip = qualities.get('gzip') ?? qualities.get('*') ?? 0;
+  if (br <= 0 && gzip <= 0) return null;
+  return br >= gzip ? 'br' : 'gzip';
 }
 
 export function mergeVary(value, token) {
   const values = String(value || '').split(',').map(v => v.trim()).filter(Boolean);
+  if (values.includes('*')) return '*';
   if (!values.some(v => v.toLowerCase() === token.toLowerCase())) values.push(token);
   return values.join(', ');
 }
@@ -26,9 +29,11 @@ export function compressibleContentType(contentType) {
 
 export function compressible(headers, status, req, encoding) {
   if (!encoding || process.env.WP_GATEWAY_COMPRESS === '0' || req.method !== 'GET' || status === 204 || status === 206 || status === 304) return false;
+  const rawUrl = String(req.url || '/');
+  if (rawUrl.startsWith('//') || rawUrl.startsWith('/\\')) return false;
   let pathname;
-  try { pathname = decodeURIComponent(new URL(req.url || '/', 'http://gateway').pathname); } catch { return false; }
-  if (req.headers?.range !== undefined || /^\/api(?:\/|$)/i.test(pathname) || headers['set-cookie'] !== undefined
+  try { pathname = decodeURIComponent(new URL(rawUrl, 'http://gateway').pathname); } catch { return false; }
+  if (req.headers?.range !== undefined || /^\/+api(?:\/|$)/i.test(pathname) || headers['set-cookie'] !== undefined
     || /(?:^|,)\s*no-transform\s*(?:,|$)/i.test(String(headers['cache-control'] || ''))) return false;
   if (headers['content-encoding'] !== undefined || String(headers['x-accel-buffering'] || '').toLowerCase() === 'no') return false;
   if (!compressibleContentType(headers['content-type'])) return false;
