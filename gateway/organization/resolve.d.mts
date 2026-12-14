@@ -72,6 +72,7 @@ export interface Organization {
   bridge: { template: string; upgradeKeys?: { key: string; from?: (string | number | boolean)[] }[] };
   tools?: { legacyRollout?: string };
   myKey: { allow: string[]; publicBaseUrl: string; revealSeconds: number };
+  codexAcp: CodexAcpConfig;
   features: { myKey: boolean; feishuAuthorization: boolean; feishuOnboarding: boolean; marketSkills: boolean; autoTitle: boolean; preview: boolean; orca: { enabled: boolean; users: string[]; port: number }; sleep: SleepConfig; aiScore: AiScoreConfig };
   extensions: { configFiles: string[]; gatewayModule: string };
   dataTools?: { catalog: string; blockedPrefixes?: string[]; legacyPassthrough?: string[]; usageAliases?: string[]; provider: {
@@ -94,7 +95,7 @@ export function taskTier(resources?: { tier?: unknown; tasks?: unknown; taskMemo
   tier: 'standard' | 'open' | 'unlimited'; tasks: number | null; taskMemoryMiB: number;
 };
 /** Resolve next image startup variables without reading a credential. */
-export function nextEnvironment(organization: OrganizationData, environment?: NodeJS.ProcessEnv): Record<string, string>;
+export function nextEnvironment(organization: OrganizationData, environment?: NodeJS.ProcessEnv, user?: string | { slug?: string; unionId?: string }): Record<string, string>;
 /** Resolve and validate model defaults and the runtime browser catalog; slug appends that user's model.userCatalog entries. */
 export function nextModelConfig(organization: OrganizationData, environment?: NodeJS.ProcessEnv, slug?: string): {
   quickLineModel?: string;
@@ -124,3 +125,17 @@ export interface SleepConfig {
 export function sleepEnabledFor(config: SleepConfig | undefined, user?: string | { slug?: string }): boolean;
 export interface AiScoreConfig { enabled: boolean; users: string[]; exclude: string[]; timezone: string; pushEnabled: boolean; pushTime: string; holidays: string[]; workdays: string[]; expectedScriptVersion: string; reviewThresholdPct: number; autoPopupDaily: boolean }
 export function aiScoreEnabledFor(config: AiScoreConfig | { features?: { aiScore?: AiScoreConfig } } | undefined, user?: string | { slug?: string; unionId?: string }): boolean;
+export interface CodexAcpModel { id: string; name: string; fast?: boolean }
+export interface CodexAcpConfig {
+  enabled: boolean;
+  allow: string[];
+  upstreamUrl: string;
+  tokensDirectory: string;
+  defaultModel: string;
+  defaultEffort: 'low' | 'medium' | 'high';
+  models: CodexAcpModel[];
+}
+export function codexAcpConfig(raw: unknown): CodexAcpConfig;
+export function codexAcpPolicy(read?: (() => OrganizationData) | OrganizationData | CodexAcpConfig): CodexAcpConfig;
+export function codexAcpAdmitted(org: (() => OrganizationData) | OrganizationData | CodexAcpConfig | undefined, user?: string | { slug?: string; unionId?: string }): boolean;
+export function codexAcpEnvValue(org: (() => OrganizationData) | OrganizationData | CodexAcpConfig | undefined, user?: string | { slug?: string; unionId?: string }): string | null;

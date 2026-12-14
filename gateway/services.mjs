@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { createDesktopMcp } from './desktop-mcp.mjs';
+import { rejectUpgrade } from './desktop-relay.mjs';
+import { POD_ACP_PATH } from './codex-acp-relay.mjs';
 import { createOAuthMcpAuth } from './oauth-mcp-auth.mjs';
 import { createOAuthMcpProxy } from './oauth-mcp-proxy.mjs';
 import { createMigration } from './migration.mjs';
@@ -15,7 +17,7 @@ import { RELAY_PORT } from '../preview/policy.mjs';
 import { createPreview, writeRelayKey } from '../preview/gateway.mjs';
 
 /** Initialize organization-selected services with the gateway's identity and personal container resolver. */
-export async function createGatewayServices({ organization, runtime: personalRuntime, legacyRuntime = personalRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, dataTools, extraClient, organizationData = () => organization, desktopRelay, migration = createMigration(organization) }) {
+export async function createGatewayServices({ organization, runtime: personalRuntime, legacyRuntime = personalRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, dataTools, extraClient, organizationData = () => organization, desktopRelay, codexAcpRelay, migration = createMigration(organization) }) {
   const { features, runtime, server } = organization;
   const authenticate = req => tokenUser(req, SESSION_KEY, users());
   // The relay is always constructed by the gateway.  Keep the internal route
@@ -71,7 +73,7 @@ export async function createGatewayServices({ organization, runtime: personalRun
   const marketPrepared = new Map();
   async function prepare(user, options) {
     if (!migration.owns(user)) return;
-    if ((features.marketSkills || organization.dataTools || organizationData().desktop?.enabled === true || oauthMcpServers().length > 0)
+    if ((features.marketSkills || organization.dataTools || organizationData().desktop?.enabled === true || organizationData().codexAcp?.enabled === true || oauthMcpServers().length > 0)
       && !features.feishuAuthorization && user.backend === 'aionui'
       && (options?.force || (marketPrepared.get(user.slug) || 0) < Date.now())) {
       await writeContainerToken(SESSION_KEY, user, personalRuntime, runtime.uid);
@@ -86,7 +88,7 @@ export async function createGatewayServices({ organization, runtime: personalRun
   }
   // Renew container credentials even when no browser request visits this gateway.
   let preparing = false;
-  const tokenTimer = (desktopRelay || oauthMcpAuth) && setInterval(async () => {
+  const tokenTimer = (desktopRelay || oauthMcpAuth || codexAcpRelay) && setInterval(async () => {
     if (preparing) return;
     preparing = true;
     try { for (const user of users()) { try { await prepare(user); } catch { /* Retry on the next pass; never log credentials. */ } } }
@@ -133,7 +135,7 @@ export async function createGatewayServices({ organization, runtime: personalRun
   }
   return { prepareNextFeishu: prepare, preview, feishu, feishuSettings, oauthMcpAuth,
     listen(extension) {
-      if (!feishu && !extension?.internal && !organization.dataTools && !desktopRelay && !oauthMcpProxy && migration.kind !== 'k8s') return;
+      if (!feishu && !extension?.internal && !organization.dataTools && !desktopRelay && !oauthMcpProxy && !codexAcpRelay && migration.kind !== 'k8s') return;
       // This listener is internal-only; token services authenticate signed identities,
       // while adoption preparation requires a loopback peer and current ownership.
       internal = http.createServer(async (req, res) => {
@@ -172,8 +174,19 @@ export async function createGatewayServices({ organization, runtime: personalRun
           } catch { try { res.destroy?.(); } catch {} }
         }
       });
+      if (typeof internal.on === 'function') {
+        internal.on('upgrade', (req, socket, head) => {
+          let url;
+          try { url = new URL(req.url, 'http://gateway.internal'); }
+          catch { return rejectUpgrade(socket, 400); }
+          if (codexAcpRelay && url.pathname === POD_ACP_PATH) {
+            return codexAcpRelay.upgrade(req, socket, head);
+          }
+          return rejectUpgrade(socket, 404);
+        });
+      }
       return internal.listen(runtime.internalPort, '0.0.0.0');
     },
-    async close() { desktopRelay?.close(); clearInterval(tokenTimer); clearInterval(timer); if (internal) await new Promise(resolve => internal.close(resolve)); },
+    async close() { desktopRelay?.close(); codexAcpRelay?.close(); clearInterval(tokenTimer); clearInterval(timer); if (internal) await new Promise(resolve => internal.close(resolve)); },
   };
 }

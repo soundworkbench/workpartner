@@ -1,0 +1,1405 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { WpWebSocket, WS_CLOSED, WS_OPEN } from '../bin/wp-ws-client.mjs';
+import { createWorkspaceMcpHandler } from '../bin/wp-workspace-mcp-tools.mjs';
+import { createCodexAcpBridge } from '../bin/wp-codex-acp-bridge.mjs';
+
+const requireFromGateway = createRequire(new URL('../../gateway/package.json', import.meta.url));
+const { WebSocketServer } = requireFromGateway('ws');
+
+function makeTempDir(prefix = 'wp-acp-bridge-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function listen(server) {
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+}
+
+function closeServer(server) {
+  return new Promise(resolve => server.close(() => resolve()));
+}
+
+test('WpWebSocket RFC 6455 client: headers, text/binary, >64KiB & 1MiB payloads, fragmentation, ping/pong, close, and HTTP rejection', async t => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
+  server.on('upgrade', (req, socket, head) => {
+    if (req.url === '/reject') {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+  });
+
+  const port = await listen(server);
+  t.after(async () => {
+    wss.close();
+    await closeServer(server);
+  });
+
+  // 1. HTTP rejection surfaces statusCode
+  await new Promise((resolve, reject) => {
+    const ws = new WpWebSocket(`ws://127.0.0.1:${port}/reject`);
+    ws.once('error', err => {
+      try {
+        assert.equal(err.statusCode, 401);
+        resolve();
+      } catch (e) {
+        reject(e);
+      }
+    });
+    ws.once('open', () => reject(new Error('Should not have opened')));
+  });
+
+  // 2. Full RFC 6455 dialogue
+  let serverAuth = null;
+  let pongReceived = null;
+  let serverCloseCode = null;
+  const serverPongWait = new Promise(resolve => {
+    wss.once('connection', (serverWs, req) => {
+      serverAuth = req.headers.authorization;
+      serverWs.on('pong', data => {
+        pongReceived = data.toString('utf8');
+        resolve();
+      });
+      serverWs.on('message', (data, isBinary) => {
+        if (!isBinary && data.toString('utf8') === 'trigger-fragment') {
+          // Send a 3-part fragmented text message using ws sender options
+          serverWs.send('frag-one-', { fin: false, binary: false });
+          serverWs.send('frag-two-', { fin: false, binary: false });
+          serverWs.send('frag-three', { fin: true, binary: false });
+          return;
+        }
+        if (!isBinary && data.toString('utf8') === 'trigger-ping') {
+          serverWs.ping(Buffer.from('keepalive-42'));
+          return;
+        }
+        serverWs.send(data, { binary: isBinary });
+      });
+      serverWs.on('close', code => {
+        serverCloseCode = code;
+      });
+    });
+  });
+
+  const client = new WpWebSocket(`ws://127.0.0.1:${port}/ws`, {
+    headers: { Authorization: 'Bearer unit-test-token' },
+  });
+  await new Promise((resolve, reject) => {
+    client.once('open', resolve);
+    client.once('error', reject);
+  });
+  assert.equal(client.readyState, WS_OPEN);
+  assert.equal(serverAuth, 'Bearer unit-test-token');
+
+  const nextMessage = () => new Promise(resolve => {
+    client.once('message', (data, isBinary) => resolve({ data, isBinary }));
+  });
+
+  // Short text frame (<126 bytes)
+  const shortP = nextMessage();
+  client.send('hello-rfc6455');
+  const shortMsg = await shortP;
+  assert.equal(shortMsg.isBinary, false);
+  assert.equal(shortMsg.data, 'hello-rfc6455');
+
+  // Medium text frame (126..65535 bytes -> 16-bit extended length)
+  const medText = 'm'.repeat(4096);
+  const medP = nextMessage();
+  client.send(medText);
+  const medMsg = await medP;
+  assert.equal(medMsg.data, medText);
+
+  // Large payload (>65535 bytes -> 64-bit extended length, 1.1 MiB)
+  const largeText = 'L'.repeat(1_100_000);
+  const largeP = nextMessage();
+  client.send(largeText);
+  const largeMsg = await largeP;
+  assert.equal(largeMsg.data.length, largeText.length);
+  assert.equal(largeMsg.data, largeText);
+
+  // Binary payload
+  const binPayload = Buffer.from([0, 1, 2, 253, 254, 255]);
+  const binP = nextMessage();
+  client.send(binPayload);
+  const binMsg = await binP;
+  assert.equal(binMsg.isBinary, true);
+  assert.deepEqual(binMsg.data, binPayload);
+
+  // Fragmented server message
+  const fragP = nextMessage();
+  client.send('trigger-fragment');
+  const fragMsg = await fragP;
+  assert.equal(fragMsg.isBinary, false);
+  assert.equal(fragMsg.data, 'frag-one-frag-two-frag-three');
+
+  // Server ping -> automatic client pong
+  client.send('trigger-ping');
+  await serverPongWait;
+  assert.equal(pongReceived, 'keepalive-42');
+
+  // Clean close
+  const closedP = new Promise(resolve => client.once('close', (code, reason) => resolve({ code, reason })));
+  client.close(1000, 'bye');
+  await closedP;
+  assert.equal(client.readyState, WS_CLOSED);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(serverCloseCode, 1000);
+});
+
+test('workspace MCP tools: all 6 tools, symlink/path jail, internal file denylist, and scrubbed command env', async t => {
+  const outerDir = makeTempDir('wp-mcp-outer-');
+  const workspaceRoot = path.join(outerDir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  t.after(() => fs.rmSync(outerDir, { recursive: true, force: true }));
+
+  // External file outside /data
+  const outsideFile = path.join(outerDir, 'outside-secret.txt');
+  fs.writeFileSync(outsideFile, 'OUTSIDE_SECRET_VALUE\n');
+
+  // Sensitive internal files inside /data that must be denied and hidden
+  fs.writeFileSync(path.join(workspaceRoot, '.zp-market-token'), 'tok-secret');
+  fs.writeFileSync(path.join(workspaceRoot, '.zp-preview-relay-key'), 'preview-secret');
+  fs.mkdirSync(path.join(workspaceRoot, '.cc-connect'), { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, '.cc-connect', 'config.toml'), 'token = "cc-secret"\n');
+  fs.writeFileSync(path.join(workspaceRoot, '.claude.json'), '{"secret":true}');
+  fs.mkdirSync(path.join(workspaceRoot, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, '.claude', 'settings.json'), '{"token":"secret"}');
+  fs.mkdirSync(path.join(workspaceRoot, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, '.codex', 'auth.json'), '{"api_key":"secret"}');
+  fs.writeFileSync(path.join(workspaceRoot, '.wp-codex-acp-sessions.json'), '{"sessions":{"a":"b"}}');
+  fs.mkdirSync(path.join(workspaceRoot, '.wp-codex-acp-sessions'), { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, '.wp-codex-acp-sessions', 'abc.json'), '{"upstreamSessionId":"u1"}');
+  fs.writeFileSync(path.join(workspaceRoot, '.wp-seed-v2'), 'seeded');
+
+  // Symlink pointing outside workspace
+  fs.symlinkSync(outsideFile, path.join(workspaceRoot, 'escape-link.txt'));
+
+  const handler = createWorkspaceMcpHandler({
+    workspaceRoot,
+    env: {
+      PATH: process.env.PATH,
+      HOME: workspaceRoot,
+      LANG: 'C.UTF-8',
+      TZ: 'UTC',
+      ANTHROPIC_API_KEY: 'test-anthropic-secret-value',
+      OPENAI_API_KEY: 'test-openai-secret-value',
+      PARTNER_INTERNAL_TOKEN: 'partner-secret',
+      MY_CUSTOM_TOKEN: 'custom-tok',
+      MY_SECRET: 'custom-sec',
+      NON_ALLOWLISTED_VAR: 'must-be-dropped',
+    },
+  });
+
+  // Protocol handshake + ping + tools/list
+  const init2025 = await handler.handle({
+    jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' },
+  });
+  assert.equal(init2025.result.protocolVersion, '2025-03-26');
+  assert.equal(init2025.result.serverInfo.name, 'workpartner-tools');
+
+  const init2024 = await handler.handle({
+    jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2024-11-05' },
+  });
+  assert.equal(init2024.result.protocolVersion, '2024-11-05');
+
+  const notifRes = await handler.handle({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(notifRes, null);
+
+  const listTools = await handler.handle({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+  assert.deepEqual(
+    listTools.result.tools.map(x => x.name).sort(),
+    [
+      'workspace_edit_file',
+      'workspace_list_dir',
+      'workspace_read_file',
+      'workspace_run_command',
+      'workspace_search_files',
+      'workspace_write_file',
+    ],
+  );
+
+  const callTool = async (name, args) => {
+    const res = await handler.handle({
+      jsonrpc: '2.0',
+      id: 100,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    return res.result;
+  };
+
+  // Write, read, edit, list, search inside workspace
+  const wRes = await callTool('workspace_write_file', {
+    path: 'work/notes.txt',
+    content: 'line one\nalpha marker\nline three\n',
+  });
+  assert.equal(wRes.isError, undefined);
+
+  const rRes = await callTool('workspace_read_file', { path: 'work/notes.txt', start_line: 2, max_lines: 2 });
+  assert.equal(rRes.isError, undefined);
+  assert.match(rRes.content[0].text, /2: alpha marker/);
+  assert.match(rRes.content[0].text, /3: line three/);
+
+  const eRes = await callTool('workspace_edit_file', {
+    path: 'work/notes.txt',
+    old_text: 'alpha marker',
+    new_text: 'beta marker',
+  });
+  assert.equal(eRes.isError, undefined);
+  assert.equal(fs.readFileSync(path.join(workspaceRoot, 'work/notes.txt'), 'utf8'), 'line one\nbeta marker\nline three\n');
+
+  // List hides denied files (.zp-*, .cc-connect, .claude.json, .wp-*)
+  const listRes = await callTool('workspace_list_dir', { path: '.' });
+  assert.equal(listRes.isError, undefined);
+  const listed = JSON.parse(listRes.content[0].text);
+  const listedNames = listed.entries.map(e => e.name);
+  assert.ok(listedNames.includes('work'));
+  assert.equal(listedNames.includes('.zp-market-token'), false);
+  assert.equal(listedNames.includes('.zp-preview-relay-key'), false);
+  assert.equal(listedNames.includes('.cc-connect'), false);
+  assert.equal(listedNames.includes('.claude.json'), false);
+  assert.equal(listedNames.includes('.wp-codex-acp-sessions.json'), false);
+  assert.equal(listedNames.includes('.wp-codex-acp-sessions'), false);
+  assert.equal(listedNames.includes('.wp-seed-v2'), false);
+
+  // Search finds normal content and NEVER searches denied files
+  const searchGood = await callTool('workspace_search_files', { pattern: 'beta marker' });
+  const goodHits = JSON.parse(searchGood.content[0].text);
+  assert.equal(goodHits.hits.length, 1);
+  assert.equal(goodHits.hits[0].path, 'work/notes.txt');
+
+  const searchDenied = await callTool('workspace_search_files', { pattern: 'tok-secret' });
+  assert.equal(JSON.parse(searchDenied.content[0].text).hits.length, 0);
+
+  const searchPreview = await callTool('workspace_search_files', { pattern: 'preview-secret' });
+  assert.equal(JSON.parse(searchPreview.content[0].text).hits.length, 0);
+
+  const searchCcConnect = await callTool('workspace_search_files', { pattern: 'cc-secret' });
+  assert.equal(JSON.parse(searchCcConnect.content[0].text).hits.length, 0);
+
+  const searchWp = await callTool('workspace_search_files', { pattern: 'sessions' });
+  assert.equal(JSON.parse(searchWp.content[0].text).hits.length, 0);
+
+  // Direct read/write/edit to every denied path or escape path must fail with isError: true
+  for (const forbidden of [
+    '../outside-secret.txt',
+    '/etc/passwd',
+    'escape-link.txt',
+    '.zp-market-token',
+    '.zp-preview-relay-key',
+    '.cc-connect/config.toml',
+    '.claude.json',
+    '.claude/settings.json',
+    '.codex/auth.json',
+    '.wp-codex-acp-sessions.json',
+    '.wp-codex-acp-sessions/abc.json',
+    '.wp-seed-v2',
+    'sub/.wp-hidden',
+  ]) {
+    const readBad = await callTool('workspace_read_file', { path: forbidden });
+    assert.equal(readBad.isError, true, `read must reject ${forbidden}`);
+    const writeBad = await callTool('workspace_write_file', { path: forbidden, content: 'x' });
+    assert.equal(writeBad.isError, true, `write must reject ${forbidden}`);
+  }
+
+  // workspace_run_command runs inside workspace with strict env allowlist
+  const cmdRes = await callTool('workspace_run_command', {
+    command: 'pwd && printf "LANG=%s TZ=%s DROP=%s ANT=%s OAI=%s PT=%s CT=%s SEC=%s" "$LANG" "$TZ" "$NON_ALLOWLISTED_VAR" "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY" "$PARTNER_INTERNAL_TOKEN" "$MY_CUSTOM_TOKEN" "$MY_SECRET"',
+    cwd: 'work',
+  });
+  assert.equal(cmdRes.isError, undefined);
+  const cmdOut = JSON.parse(cmdRes.content[0].text);
+  assert.equal(cmdOut.exitCode, 0);
+  assert.match(cmdOut.output, /LANG=C\.UTF-8 TZ=UTC DROP= ANT= OAI= PT= CT= SEC=/);
+});
+
+test('wp-codex-acp-bridge: deferred WS on probe/new/load/config, lazy open on prompt, session persistence, _gateway/closing reconnect, load->new fallback, and reverse MCP', async t => {
+  const dir = makeTempDir('wp-bridge-e2e-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, 'hello.txt'), 'world-from-data\n');
+  fs.writeFileSync(path.join(workspaceRoot, '.zp-market-token'), 'pod-market-token-123\n', { mode: 0o600 });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  const sessionStoreFile = path.join(workspaceRoot, '.wp-codex-acp-sessions.json');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Mock gateway internal pod WS server (/_wp/acp/pod)
+  const podConnections = [];
+  let upstreamSeq = 1;
+  let loadShouldFailNotFound = false;
+  let sendClosingAfterPrompt = false;
+  let triggerReverseMcpOnPrompt = false;
+  let triggerQueueOnPrompt = false;
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const client of wss.clients) {
+      try { client.terminate(); } catch {}
+    }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', (ws, req) => {
+    const conn = {
+      url: req.url,
+      auth: req.headers.authorization,
+      ws,
+      acpRequests: [],
+      mcpResponses: [],
+    };
+    podConnections.push(conn);
+
+    // Send _gateway/ready immediately
+    ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type === 'mcp_response') {
+        conn.mcpResponses.push(frame);
+        return;
+      }
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+      conn.acpRequests.push(msg);
+
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+        return;
+      }
+      if (msg.method === 'session/new') {
+        const sid = `upstream-sess-${upstreamSeq++}`;
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } } }));
+        return;
+      }
+      if (msg.method === 'session/load') {
+        if (loadShouldFailNotFound) {
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: { jsonrpc: '2.0', id: msg.id, error: { code: -32004, message: 'Session not found' } },
+          }));
+          return;
+        }
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } },
+        }));
+        return;
+      }
+      if (msg.method === 'session/prompt') {
+        const sid = msg.params.sessionId;
+        if (triggerQueueOnPrompt) {
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: { jsonrpc: '2.0', method: '_gateway/queue', params: { position: 2, waiting: 5 } },
+          }));
+        }
+        if (triggerReverseMcpOnPrompt) {
+          ws.send(JSON.stringify({
+            type: 'mcp_request',
+            reqId: 'mcp-1',
+            body: {
+              jsonrpc: '2.0',
+              id: 50,
+              method: 'tools/call',
+              params: { name: 'workspace_read_file', arguments: { path: 'hello.txt' } },
+            },
+          }));
+          ws.send(JSON.stringify({
+            type: 'mcp_request',
+            reqId: 'mcp-2',
+            body: {
+              jsonrpc: '2.0',
+              id: 51,
+              method: 'tools/call',
+              params: { name: 'workspace_read_file', arguments: { path: '.wp-codex-acp-sessions.json' } },
+            },
+          }));
+        }
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: {
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `reply:${sid}` } },
+            },
+          },
+        }));
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: { jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', sessionId: sid } },
+        }));
+        if (sendClosingAfterPrompt) {
+          sendClosingAfterPrompt = false;
+          setTimeout(() => {
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: { jsonrpc: '2.0', method: '_gateway/closing', params: { reason: 'idle_timeout' } },
+            }));
+          }, 10);
+        }
+      }
+    });
+  });
+
+  const makeBridge = () => {
+    const out = [];
+    const bridge = createCodexAcpBridge({
+      internalOrigin: `http://127.0.0.1:${port}`,
+      tokenFile,
+      workspaceRoot,
+      sessionStoreFile,
+      config: {
+        defaultModel: 'gpt-6.3-astra',
+        defaultEffort: 'medium',
+        models: [
+          { id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' },
+          { id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', fast: true },
+        ],
+      },
+      writeStdout: line => out.push(JSON.parse(line)),
+      log: () => {},
+    });
+    const send = async msg => {
+      await bridge.handleClientLine(JSON.stringify(msg));
+      return out.find(m => m.id === msg.id);
+    };
+    return { bridge, out, send };
+  };
+
+  const b1 = makeBridge();
+  t.after(() => b1.bridge.close());
+
+  // 1. AionCore probe sequence (initialize + session/new + set_config_option + set_mode) MUST NOT open any upstream WS!
+  const initRes = await b1.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: true }, terminal: true } },
+  });
+  assert.equal(initRes.result.protocolVersion, 1);
+  assert.equal(initRes.result.agentCapabilities.loadSession, true);
+  assert.equal(initRes.result.agentCapabilities.promptCapabilities.image, true);
+  assert.equal(podConnections.length, 0, 'initialize must NOT open pod WS');
+
+  const newRes = await b1.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data', mcpServers: [] } });
+  const localId = newRes.result.sessionId;
+  assert.ok(localId.startsWith('local:'));
+  assert.equal(podConnections.length, 0, 'session/new must NOT open pod WS');
+
+  const setModeRes = await b1.send({
+    jsonrpc: '2.0',
+    id: 25,
+    method: 'session/set_mode',
+    params: { sessionId: localId, modeId: 'default' },
+  });
+  assert.equal(setModeRes.error, undefined);
+  assert.equal(podConnections.length, 0, 'session/set_mode must NOT open pod WS');
+
+  // Verify exact AionCore configOptions shape
+  const modelOpt = newRes.result.configOptions.find(o => o.id === 'model');
+  const effortOpt = newRes.result.configOptions.find(o => o.id === 'reasoning_effort');
+  assert.equal(modelOpt.category, 'model');
+  assert.equal(modelOpt.currentValue, 'gpt-6.3-astra');
+  assert.deepEqual(modelOpt.options, [
+    { value: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' },
+    { value: 'gpt-6.2-sol', name: 'GPT 6.2 Sol' },
+  ]);
+  assert.equal(effortOpt.category, 'thought_level');
+  assert.equal(effortOpt.currentValue, 'medium');
+  assert.deepEqual(effortOpt.options, [
+    { value: 'low', name: 'Low' },
+    { value: 'medium', name: 'Medium' },
+    { value: 'high', name: 'High' },
+  ]);
+
+  // Update model & effort locally BEFORE first prompt -> still ZERO WS connections!
+  const setModelRes = await b1.send({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/set_config_option',
+    params: { sessionId: localId, configId: 'model', value: 'gpt-6.2-sol' },
+  });
+  assert.equal(setModelRes.result.configOptions.find(o => o.id === 'model').currentValue, 'gpt-6.2-sol');
+
+  const setEffortRes = await b1.send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/set_config_option',
+    params: { sessionId: localId, configId: 'reasoning_effort', value: 'high' },
+  });
+  assert.equal(setEffortRes.result.configOptions.find(o => o.id === 'reasoning_effort').currentValue, 'high');
+  assert.equal(podConnections.length, 0, 'set_config_option before prompt must NOT open pod WS');
+
+  // 2. First session/prompt lazily opens WS with selected model/effort, prepends workspace notice once, runs reverse MCP, translates sessionId back to localId
+  triggerReverseMcpOnPrompt = true;
+  triggerQueueOnPrompt = true;
+  const prompt1Res = await b1.send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'session/prompt',
+    params: {
+      sessionId: localId,
+      prompt: [
+        { type: 'text', text: 'Read hello.txt' },
+        { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+      ],
+    },
+  });
+  assert.equal(podConnections.length, 1);
+  assert.equal(podConnections[0].auth, 'Bearer pod-market-token-123');
+  const firstUrl = new URL(podConnections[0].url, 'http://gateway.example.test');
+  assert.equal(firstUrl.pathname, '/_wp/acp/pod');
+  assert.equal(firstUrl.searchParams.get('model'), 'gpt-6.2-sol');
+  assert.equal(firstUrl.searchParams.get('reasoning_effort'), 'high');
+
+  // Verify upstream initialize stripped local clientCapabilities
+  const upstreamInit = podConnections[0].acpRequests.find(r => r.method === 'initialize');
+  assert.ok(upstreamInit);
+  assert.deepEqual(upstreamInit.params.clientCapabilities, {});
+
+  // Verify prompt1 received workspace notice + image block
+  const sentPrompt1 = podConnections[0].acpRequests.find(r => r.method === 'session/prompt');
+  assert.equal(sentPrompt1.params.sessionId, 'upstream-sess-1');
+  assert.equal(sentPrompt1.params.prompt.length, 3);
+  assert.match(sentPrompt1.params.prompt[0].text, /\[Workspace Notice\]/);
+  assert.equal(sentPrompt1.params.prompt[2].type, 'image');
+
+  // Verify sessionId translated back to localId on both result and session/update
+  assert.equal(prompt1Res.result.sessionId, localId);
+  const agentUpdate = b1.out.find(m => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk');
+  assert.equal(agentUpdate.params.sessionId, localId);
+  assert.equal(agentUpdate.params.update.content.text, 'reply:upstream-sess-1');
+
+  // Verify _gateway/queue was translated into a thought chunk update
+  const queueThought = b1.out.find(m => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_thought_chunk');
+  assert.ok(queueThought);
+  assert.equal(queueThought.params.sessionId, localId);
+  assert.match(queueThought.params.update.content.text, /第 2 位/);
+
+  // Wait briefly for reverse MCP responses to reach mock gateway
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const mcp1 = podConnections[0].mcpResponses.find(r => r.reqId === 'mcp-1');
+  assert.ok(mcp1);
+  assert.equal(mcp1.status, 200);
+  assert.match(mcp1.body.result.content[0].text, /world-from-data/);
+
+  const mcp2 = podConnections[0].mcpResponses.find(r => r.reqId === 'mcp-2');
+  assert.ok(mcp2);
+  assert.equal(mcp2.body.result.isError, true, '.wp-codex-acp-sessions.json must be blocked from MCP tools');
+
+  // Verify per-session file persisted on disk in .wp-codex-acp-sessions/ with mode 0600
+  const sessionFile = path.join(
+    workspaceRoot,
+    '.wp-codex-acp-sessions',
+    `${crypto.createHash('sha256').update(localId).digest('hex')}.json`,
+  );
+  const storeStat = fs.statSync(sessionFile);
+  assert.equal(storeStat.mode & 0o777, 0o600);
+  const storeJson = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+  assert.equal(storeJson.localId, localId);
+  assert.equal(storeJson.upstreamSessionId, 'upstream-sess-1');
+
+  // 3. Second prompt on same session does NOT duplicate Workspace Notice, and triggers _gateway/closing afterwards
+  triggerReverseMcpOnPrompt = false;
+  triggerQueueOnPrompt = false;
+  sendClosingAfterPrompt = true;
+  await b1.send({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'Follow up' }] },
+  });
+  const sentPromptsConn1 = podConnections[0].acpRequests.filter(r => r.method === 'session/prompt');
+  assert.equal(sentPromptsConn1.length, 2);
+  assert.equal(sentPromptsConn1[1].params.prompt.length, 1);
+  assert.equal(sentPromptsConn1[1].params.prompt[0].text, 'Follow up');
+
+  // Wait for _gateway/closing to arrive and drop the idle socket
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(b1.bridge.getState().connected, false);
+
+  // 4. Third prompt transparently reconnects WS #2 and calls upstream session/load for upstream-sess-1
+  await b1.send({
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'After closing' }] },
+  });
+  assert.equal(podConnections.length, 2);
+  const loadOnConn2 = podConnections[1].acpRequests.find(r => r.method === 'session/load');
+  assert.ok(loadOnConn2);
+  assert.equal(loadOnConn2.params.sessionId, 'upstream-sess-1');
+
+  // 5. Changing model while idle drops WS so next prompt opens WS #3 with updated query param
+  await b1.send({
+    jsonrpc: '2.0',
+    id: 8,
+    method: 'session/set_config_option',
+    params: { sessionId: localId, configId: 'model', value: 'gpt-6.3-astra' },
+  });
+  assert.equal(b1.bridge.getState().connected, false);
+  await b1.send({
+    jsonrpc: '2.0',
+    id: 9,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'Switched model' }] },
+  });
+  assert.equal(podConnections.length, 3);
+  const thirdUrl = new URL(podConnections[2].url, 'http://gateway.example.test');
+  assert.equal(thirdUrl.searchParams.get('model'), 'gpt-6.3-astra');
+
+  // 6. Fresh bridge instance loads localId from persisted .wp-codex-acp-sessions.json without opening WS,
+  // and if upstream session/load reports not-found on prompt, transparently falls back to session/new!
+  b1.bridge.close();
+  const b2 = makeBridge();
+  t.after(() => b2.bridge.close());
+
+  const loadLocalRes = await b2.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'session/load',
+    params: { sessionId: localId, cwd: '/data' },
+  });
+  assert.equal(loadLocalRes.result.sessionId, localId);
+  assert.equal(podConnections.length, 3, 'session/load must NOT open pod WS');
+
+  loadShouldFailNotFound = true;
+  const fallbackRes = await b2.send({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'After restart' }] },
+  });
+  assert.equal(podConnections.length, 4);
+  assert.equal(fallbackRes.result.sessionId, localId);
+  const conn4Methods = podConnections[3].acpRequests.map(r => r.method);
+  assert.deepEqual(conn4Methods, ['initialize', 'session/load', 'session/new', 'session/prompt']);
+  // Verify the prompt on the newly created fallback session got a fresh Workspace Notice
+  const conn4Prompt = podConnections[3].acpRequests.find(r => r.method === 'session/prompt');
+  assert.equal(conn4Prompt.params.sessionId, 'upstream-sess-2');
+  assert.match(conn4Prompt.params.prompt[0].text, /\[Workspace Notice\]/);
+});
+
+test('WpWebSocket RFC 6455 hardening: rejects masked server frames, rejects 1-byte close payload, and parses byte-by-byte frames', async t => {
+  const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+
+  const upgradedSockets = new Set();
+  server.on('upgrade', (req, socket) => {
+    upgradedSockets.add(socket);
+    socket.on('close', () => upgradedSockets.delete(socket));
+    socket.on('error', () => {});
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(`${key}${WS_GUID}`).digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+
+    if (req.url === '/masked-server') {
+      // RFC 6455 §5.1 violation: server frame with mask bit set (0x80 | 2) + 4-byte mask + 2 bytes payload
+      socket.write(Buffer.from([0x81, 0x82, 0x11, 0x22, 0x33, 0x44, 0x79, 0x4b]));
+      return;
+    }
+
+    if (req.url === '/close-1byte') {
+      // RFC 6455 §5.5.1 violation: close frame with 1-byte payload
+      socket.write(Buffer.from([0x88, 0x01, 0x03]));
+      return;
+    }
+
+    if (req.url === '/split-bytes') {
+      // Valid 16-bit extended length text frame (150 bytes) sent 1 byte at a time across TCP chunks
+      const text = 'x'.repeat(150);
+      const payload = Buffer.from(text, 'utf8');
+      const header = Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      const full = Buffer.concat([header, payload]);
+      let offset = 0;
+      const pushNext = () => {
+        if (offset >= full.length || socket.destroyed) return;
+        socket.write(full.subarray(offset, offset + 1));
+        offset += 1;
+        setImmediate(pushNext);
+      };
+      pushNext();
+    }
+  });
+
+  const port = await listen(server);
+  t.after(async () => {
+    for (const sock of upgradedSockets) {
+      try { sock.destroy(); } catch {}
+    }
+    server.closeAllConnections?.();
+    await closeServer(server);
+  });
+
+  // 1. Masked server frame rejected with protocol error (1002)
+  const maskedErr = await new Promise((resolve, reject) => {
+    const ws = new WpWebSocket(`ws://127.0.0.1:${port}/masked-server`);
+    let errMsg = null;
+    ws.once('error', err => { errMsg = err.message; });
+    ws.once('message', () => reject(new Error('Must not emit message for masked server frame')));
+    ws.once('close', code => resolve({ code, errMsg }));
+  });
+  assert.equal(maskedErr.code, 1002);
+  assert.match(maskedErr.errMsg, /Masked server frame/i);
+
+  // 2. 1-byte close frame rejected with protocol error (1002)
+  const closeErr = await new Promise((resolve, reject) => {
+    const ws = new WpWebSocket(`ws://127.0.0.1:${port}/close-1byte`);
+    let errMsg = null;
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for close-1byte rejection')), 2000);
+    ws.once('error', err => { errMsg = err.message; });
+    ws.once('close', code => {
+      clearTimeout(timer);
+      resolve({ code, errMsg });
+    });
+  });
+  assert.equal(closeErr.code, 1002);
+  assert.match(closeErr.errMsg, /close frame/i);
+
+  // 3. Split byte-by-byte extended-length frame reassembles cleanly via chunk list
+  const reassembled = await new Promise((resolve, reject) => {
+    const ws = new WpWebSocket(`ws://127.0.0.1:${port}/split-bytes`);
+    ws.once('message', data => {
+      ws.terminate();
+      resolve(data);
+    });
+    ws.once('error', reject);
+  });
+  assert.equal(reassembled, 'x'.repeat(150));
+});
+
+test('workspace MCP hardening: search file-count cap and command timeout kills detached process group cleanly', async t => {
+  const workspaceRoot = makeTempDir('wp-mcp-hardening-');
+  t.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+
+  // Create 8 files and cap maxSearchFiles to 3
+  for (let i = 0; i < 8; i++) {
+    fs.writeFileSync(path.join(workspaceRoot, `f${i}.txt`), `line in file ${i}\n`);
+  }
+
+  const handler = createWorkspaceMcpHandler({
+    workspaceRoot,
+    maxSearchFiles: 3,
+    env: { PATH: process.env.PATH, HOME: workspaceRoot },
+  });
+
+  const searchRes = await handler.handle({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'workspace_search_files', arguments: { pattern: 'never-matches-anything' } },
+  });
+  assert.equal(searchRes.result.isError, undefined);
+  const searchData = JSON.parse(searchRes.result.content[0].text);
+  assert.equal(searchData.truncated, true);
+  assert.equal(searchData.limitReached, true);
+
+  // Command timeout must kill a grandchild holding stdout open and settle promptly
+  const pidFile = path.join(workspaceRoot, 'grandchild.pid');
+  const startMs = Date.now();
+  const cmdRes = await handler.handle({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'workspace_run_command',
+      arguments: {
+        command: `sleep 30 & echo $! > "${pidFile}"; wait`,
+        timeout_sec: 1,
+      },
+    },
+  });
+  const elapsedMs = Date.now() - startMs;
+  assert.equal(cmdRes.result.isError, undefined);
+  const cmdData = JSON.parse(cmdRes.result.content[0].text);
+  assert.equal(cmdData.timedOut, true);
+  assert.equal(cmdData.signal, 'SIGKILL');
+  assert.ok(elapsedMs < 3500, `Command timeout should settle promptly, took ${elapsedMs}ms`);
+
+  // Verify the background grandchild process was killed along with the process group
+  await new Promise(resolve => setTimeout(resolve, 60));
+  if (fs.existsSync(pidFile)) {
+    const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    if (Number.isFinite(grandchildPid) && grandchildPid > 0) {
+      let alive = false;
+      try {
+        process.kill(grandchildPid, 0);
+        alive = true;
+      } catch (err) {
+        alive = err?.code === 'EPERM';
+      }
+      assert.equal(alive, false, `Grandchild PID ${grandchildPid} must be killed by process-group SIGKILL`);
+    }
+  }
+});
+
+test('wp-codex-acp-bridge lifecycle: _gateway/ready timeout, initialize failure, and session/new failure tear down and reset cleanly', async t => {
+  const dir = makeTempDir('wp-bridge-lifecycle-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-lifecycle\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Modes cycled per connection:
+  // 1: never send _gateway/ready -> triggers ready timeout
+  // 2: send _gateway/ready, fail initialize RPC -> tears down WS
+  // 3: send _gateway/ready, succeed initialize, fail session/new RPC -> tears down WS
+  // 4: full success -> proves clean recovery with zero dirty reuse
+  let connIdx = 0;
+  const closedConns = [];
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', ws => {
+    const mode = ++connIdx;
+    ws.on('close', () => closedConns.push(mode));
+
+    if (mode === 1) {
+      // Intentionally do not send _gateway/ready
+      return;
+    }
+
+    ws.send(JSON.stringify({
+      type: 'acp',
+      payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} },
+    }));
+
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+
+      if (msg.method === 'initialize') {
+        if (mode === 2) {
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: { jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'upstream init exploded' } },
+          }));
+          return;
+        }
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } },
+        }));
+        return;
+      }
+
+      if (msg.method === 'session/new') {
+        if (mode === 3) {
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: { jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'session/new exploded' } },
+          }));
+          return;
+        }
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: 'upstream-recovered' } },
+        }));
+        return;
+      }
+
+      if (msg.method === 'session/prompt') {
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: { jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', sessionId: msg.params.sessionId } },
+        }));
+      }
+    });
+  });
+
+  const out = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    readyTimeoutMs: 120,
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => bridge.close());
+
+  const send = async msg => {
+    await bridge.handleClientLine(JSON.stringify(msg));
+    return out.find(m => m.id === msg.id);
+  };
+
+  await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const newRes = await send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } });
+  const localId = newRes.result.sessionId;
+
+  // Attempt 1: _gateway/ready timeout
+  const r1 = await send({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'try 1' }] },
+  });
+  assert.ok(r1.error);
+  assert.match(r1.error.message, /Timed out waiting for upstream ACP ready/);
+  assert.equal(bridge.getState().connected, false);
+  assert.equal(bridge.getState().ready, false);
+  assert.equal(bridge.getState().initialized, false);
+
+  // Attempt 2: initialize fails -> WS torn down and not reused
+  const r2 = await send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'try 2' }] },
+  });
+  assert.ok(r2.error);
+  assert.match(r2.error.message, /upstream init exploded/);
+  assert.equal(bridge.getState().connected, false);
+  assert.equal(bridge.getState().initialized, false);
+
+  // Attempt 3: session/new fails -> WS torn down cleanly
+  const r3 = await send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'try 3' }] },
+  });
+  assert.ok(r3.error);
+  assert.match(r3.error.message, /session\/new exploded/);
+  assert.equal(bridge.getState().connected, false);
+
+  // Attempt 4: clean fresh connection succeeds
+  const r4 = await send({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'try 4' }] },
+  });
+  assert.equal(r4.error, undefined);
+  assert.equal(r4.result.stopReason, 'end_turn');
+  assert.equal(r4.result.sessionId, localId);
+  assert.equal(connIdx, 4);
+  assert.equal(bridge.getState().connected, true);
+  assert.equal(bridge.getState().ready, true);
+  assert.equal(bridge.getState().initialized, true);
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.ok(closedConns.includes(1) && closedConns.includes(2) && closedConns.includes(3));
+});
+
+test('wp-codex-acp-bridge cancel during pending connect/queue aborts cleanly', async t => {
+  const dir = makeTempDir('wp-bridge-cancel-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-cancel\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let socketConnectedResolve;
+  const socketConnected = new Promise(resolve => { socketConnectedResolve = resolve; });
+  let serverSocketClosed = false;
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', ws => {
+    // Stay queued (do not emit _gateway/ready)
+    ws.on('close', () => { serverSocketClosed = true; });
+    socketConnectedResolve();
+  });
+
+  const out = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    readyTimeoutMs: 10_000,
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => bridge.close());
+
+  await bridge.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  await bridge.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } }));
+  const localId = out.find(m => m.id === 2).result.sessionId;
+
+  const promptP = bridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'cancel me while queued' }] },
+  }));
+
+  await socketConnected;
+  await bridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/cancel',
+    params: { sessionId: localId },
+  }));
+
+  await promptP;
+  const promptRes = out.find(m => m.id === 3);
+  assert.ok(promptRes);
+  assert.equal(promptRes.error, undefined);
+  assert.equal(promptRes.result.stopReason, 'cancelled');
+  assert.equal(promptRes.result.sessionId, localId);
+  assert.equal(bridge.getState().connected, false);
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(serverSocketClosed, true);
+});
+
+test('wp-codex-acp-bridge persistence: concurrent multi-instance per-session writes do not clobber and legacy store migrates read-only', async t => {
+  const dir = makeTempDir('wp-bridge-persist-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-persist\n', { mode: 0o600 });
+  const legacyFile = path.join(workspaceRoot, '.wp-codex-acp-sessions.json');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Seed legacy monolithic file to verify read-only fallback
+  fs.writeFileSync(legacyFile, JSON.stringify({
+    version: 1,
+    sessions: {
+      'local:legacy-one': {
+        upstreamSessionId: 'upstream-legacy-1',
+        model: 'gpt-6.3-astra',
+        effort: 'medium',
+        workspaceHintSent: true,
+        updatedAt: Date.now(),
+      },
+    },
+  }), { mode: 0o600 });
+
+  let upstreamSeq = 0;
+  const loadedIds = [];
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', ws => {
+    ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+      } else if (msg.method === 'session/new') {
+        const sid = `upstream-concurrent-${++upstreamSeq}`;
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } } }));
+      } else if (msg.method === 'session/load') {
+        loadedIds.push(msg.params.sessionId);
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } } }));
+      } else if (msg.method === 'session/prompt') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', sessionId: msg.params.sessionId } } }));
+      }
+    });
+  });
+
+  const makeInstance = () => {
+    const out = [];
+    const bridge = createCodexAcpBridge({
+      internalOrigin: `http://127.0.0.1:${port}`,
+      tokenFile,
+      workspaceRoot,
+      writeStdout: line => out.push(JSON.parse(line)),
+      log: () => {},
+    });
+    const send = async msg => {
+      await bridge.handleClientLine(JSON.stringify(msg));
+      return out.find(m => m.id === msg.id);
+    };
+    return { bridge, out, send };
+  };
+
+  // Two independent bridge instances run prompts concurrently and persist to .wp-codex-acp-sessions/
+  const a = makeInstance();
+  const b = makeInstance();
+  t.after(() => { a.bridge.close(); b.bridge.close(); });
+
+  await Promise.all([
+    a.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }),
+    b.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }),
+  ]);
+  const [newA, newB] = await Promise.all([
+    a.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } }),
+    b.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } }),
+  ]);
+  const idA = newA.result.sessionId;
+  const idB = newB.result.sessionId;
+
+  await Promise.all([
+    a.send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: idA, prompt: [{ type: 'text', text: 'from A' }] } }),
+    b.send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: idB, prompt: [{ type: 'text', text: 'from B' }] } }),
+  ]);
+
+  const expectedA = a.bridge.getState().upstreamSessionId;
+  const expectedB = b.bridge.getState().upstreamSessionId;
+  assert.ok(expectedA && expectedB && expectedA !== expectedB);
+
+  // Fresh third instance sees BOTH concurrent sessions AND the legacy session
+  const c = makeInstance();
+  t.after(() => c.bridge.close());
+  await c.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+
+  await c.send({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: idA } });
+  await c.send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: idA, prompt: [{ type: 'text', text: 'resume A' }] } });
+
+  await c.send({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: idB } });
+  await c.send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: idB, prompt: [{ type: 'text', text: 'resume B' }] } });
+
+  await c.send({ jsonrpc: '2.0', id: 6, method: 'session/load', params: { sessionId: 'local:legacy-one' } });
+  await c.send({ jsonrpc: '2.0', id: 7, method: 'session/prompt', params: { sessionId: 'local:legacy-one', prompt: [{ type: 'text', text: 'resume legacy' }] } });
+
+  assert.ok(loadedIds.includes(expectedA), 'must restore session A without clobber');
+  assert.ok(loadedIds.includes(expectedB), 'must restore session B without clobber');
+  assert.ok(loadedIds.includes('upstream-legacy-1'), 'must restore legacy session from .wp-codex-acp-sessions.json');
+});
+
+test('wp-codex-acp-bridge HTTP 429 retry: emits thought chunk, recovers on retry, and surfaces Chinese busy error when exhausted', async t => {
+  const dir = makeTempDir('wp-bridge-429-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-429\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let remaining429s = 2;
+  let attempts = 0;
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    attempts += 1;
+    if (remaining429s > 0) {
+      remaining429s -= 1;
+      socket.end('HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, ws => {
+      ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+      ws.on('message', raw => {
+        const frame = JSON.parse(raw.toString('utf8'));
+        if (frame.type !== 'acp') return;
+        const msg = frame.payload;
+        if (msg.method === 'initialize') {
+          ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+        } else if (msg.method === 'session/new') {
+          ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: 'upstream-after-429' } } }));
+        } else if (msg.method === 'session/prompt') {
+          ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', sessionId: msg.params.sessionId } } }));
+        }
+      });
+    });
+  });
+
+  const port = await listen(server);
+  t.after(async () => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close();
+    await closeServer(server);
+  });
+
+  // Case 1: 2 consecutive 429s then 3rd attempt succeeds
+  const out1 = [];
+  const b1 = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    retry429DelaysMs: [15, 25],
+    writeStdout: line => out1.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => b1.close());
+
+  await b1.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  await b1.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } }));
+  const localId1 = out1.find(m => m.id === 2).result.sessionId;
+
+  await b1.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: localId1, prompt: [{ type: 'text', text: 'wait and succeed' }] },
+  }));
+
+  const okRes = out1.find(m => m.id === 3);
+  assert.equal(okRes.error, undefined);
+  assert.equal(okRes.result.stopReason, 'end_turn');
+  assert.equal(attempts, 3);
+  const thoughtUpdates = out1.filter(
+    m => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_thought_chunk',
+  );
+  assert.equal(thoughtUpdates.length, 2);
+  assert.match(thoughtUpdates[0].params.update.content.text, /正在等待当前账号另一个对话释放官方专车/);
+
+  // Case 2: All attempts return 429 -> surfaces friendly Chinese error message
+  remaining429s = 10;
+  attempts = 0;
+  const out2 = [];
+  const b2 = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    retry429DelaysMs: [10, 10],
+    writeStdout: line => out2.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => b2.close());
+
+  await b2.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  await b2.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } }));
+  const localId2 = out2.find(m => m.id === 2).result.sessionId;
+
+  await b2.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: localId2, prompt: [{ type: 'text', text: 'still busy' }] },
+  }));
+
+  const errRes = out2.find(m => m.id === 3);
+  assert.ok(errRes.error);
+  assert.equal(attempts, 3);
+  assert.equal(
+    errRes.error.message,
+    '当前账号已有另一个 GPT 对话正在运行，请等待其本轮回答结束或先停止后再重试',
+  );
+  assert.equal(b2.getState().connected, false);
+});
+
+test('wp-codex-acp-bridge concurrent connectPromise & close 4029: second call during handshake reuses socket instead of dropping it, and close 4029 retries', async t => {
+  const dir = makeTempDir('wp-bridge-conc-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-conc\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let connections = 0;
+  let close4029Remaining = 1;
+  let releaseReady;
+  const readyGate = new Promise(resolve => { releaseReady = resolve; });
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', ws => {
+    connections += 1;
+    if (close4029Remaining > 0) {
+      close4029Remaining -= 1;
+      ws.close(4029, 'busy');
+      return;
+    }
+    readyGate.then(() => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+      }
+    });
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+      } else if (msg.method === 'session/new') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: 'up-conc-1' } } }));
+      } else if (msg.method === 'session/prompt') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', sessionId: msg.params.sessionId } } }));
+      } else if (msg.method === 'session/ping_custom') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { ok: true } } }));
+      }
+    });
+  });
+
+  const out = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    retry429DelaysMs: [10, 10],
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => bridge.close());
+
+  await bridge.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  await bridge.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } }));
+  const localId = out.find(m => m.id === 2).result.sessionId;
+
+  // Start prompt (first attempt gets close 4029 -> retries -> waits on readyGate)
+  const p1 = bridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'hello concurrent' }] },
+  }));
+
+  // Wait until second socket is connected and waiting on _gateway/ready
+  for (let i = 0; i < 40 && connections < 2; i++) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.equal(connections, 2);
+
+  // Fire a second forwarded request while connectPromise is still in flight
+  const p2 = bridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/ping_custom',
+    params: { sessionId: localId },
+  }));
+
+  await new Promise(resolve => setTimeout(resolve, 20));
+  releaseReady();
+
+  await Promise.all([p1, p2]);
+  assert.equal(connections, 2, 'Concurrent request during handshake must reuse in-flight connectPromise');
+  assert.equal(out.find(m => m.id === 3)?.result?.stopReason, 'end_turn');
+  assert.equal(out.find(m => m.id === 4)?.result?.ok, true);
+});
+
+

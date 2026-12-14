@@ -4,7 +4,8 @@
 import { gatewayExtension } from './optional-modules.mjs';
 import { createGatewayServices } from './services.mjs';
 import { createDesktopRelay, rejectUpgrade } from './desktop-relay.mjs';
-import { resolveOrganization, organizationData, desktopPolicy, desktopEnabledFor, nextModelConfig } from "./organization/resolve.mjs";
+import { createCodexAcpRelay } from './codex-acp-relay.mjs';
+import { resolveOrganization, organizationData, desktopPolicy, desktopEnabledFor, codexAcpEnvValue, nextModelConfig } from "./organization/resolve.mjs";
 import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";
@@ -60,6 +61,7 @@ const aionui = createAionui({
   desktopEnabled: user => {
     return desktopEnabledFor(organizationData, user);
   },
+  codexAcpConfig: user => codexAcpEnvValue(organizationData, user),
   modelConfig: slug => nextModelConfig(organizationData(), {}, slug), image: organization.runtime.nextImage,
   orca: organization.features.orca, oauthMcp: organization.oauthMcp, publicHost: PUBLIC_HOST,
   userImages: migration.kind === 'k8s' ? organization.runtime.k8s?.userImages : undefined,
@@ -162,10 +164,16 @@ const desktopAuth = createDesktopAuth({ organization, organizationData, users, s
 // on every request, so a live policy reload can enable or disable desktop
 // access without recreating listeners (and without a startup-time 404).
 const desktopRelay = createDesktopRelay({ desktopAuth, migration, allowedHost: allowedGatewayHost });
+const codexAcpRelay = createCodexAcpRelay({
+  organizationData,
+  sessionKey: SESSION_KEY,
+  authenticate: req => tokenUser(req, SESSION_KEY, users()),
+  publicOrigin: organization.server.publicOrigin,
+});
 let feedback, myKey, voice, feishuBot, aiScore, effort; // Preview callbacks run per request after feature initialization.
 const extraClient = user => (user ? guidHideGuardClient() : '') + (feedback?.clientFor(user) || '') + (myKey?.clientFor(user) || '')
   + (voice?.clientFor(user) || '') + (feishuBot?.clientFor(user) || '') + (aiScore?.clientFor(user) || '');
-const services = await createGatewayServices({ extraClient, dataTools, desktopRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
+const services = await createGatewayServices({ extraClient, dataTools, desktopRelay, codexAcpRelay, organizationData, organization, runtime, legacyRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, migration });
 const { prepareNextFeishu, preview, feishu, feishuSettings, oauthMcpAuth } = services;
 services.listen(legacy);
 aionui.startKeepRunning(users, organization.runtime.k8s?.keepRunningIntervalMs);
@@ -497,7 +505,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `https://${PUBLIC_HOST}`);
     if (url.pathname === "/desktop-mcp") { res.writeHead(404); return res.end(); }
     if (url.pathname === "/oauth-mcp" || url.pathname.startsWith("/oauth-mcp/")) { res.writeHead(404); return res.end(); }
-    if (!desktopAuth.isDesktopRoute(url) && migration.forward(req, res, null)) return;
+    if (!desktopAuth.isDesktopRoute(url) && !codexAcpRelay.isMcpRoute(url) && migration.forward(req, res, null)) return;
     const host = String(req.headers.host || "").toLowerCase();
     const oldHost = Boolean(legacy) && organization.server.legacyHosts.includes(host);
     if (preview?.isPreviewHost(host) && (url.pathname.startsWith('/_wp/orca') || url.pathname.startsWith('/_wp/orca-d/'))) {
@@ -519,6 +527,7 @@ const server = http.createServer(async (req, res) => {
       if (await orca.handle(req, res, url, users())) return;
     }
     if (await desktopAuth(req, res, url)) return;
+    if (await codexAcpRelay.handleMcp(req, res, url)) return;
     const user = userFor(req).user || (req.headers.authorization && tokenUser(req, SESSION_KEY, users()));
     if (user) sleepActivity?.touch(user.slug);
     const loginCallback = (url.pathname === '/_wp/callback' || url.pathname === organization.identity.callbackPath)
@@ -689,6 +698,7 @@ const shutdown = () => {
   if (stopping) return;
   stopping = true;
   desktopRelay?.close();
+  codexAcpRelay?.close();
   aionui.close();
   sleepActivity?.close();
   aiScore?.close();

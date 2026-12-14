@@ -217,6 +217,18 @@
     "tokenDays": 30,
     "keyRateLimitPerMinute": 30
   },
+  "codexAcp": {
+    "enabled": false,
+    "allow": [],
+    "upstreamUrl": "",
+    "tokensDirectory": "",
+    "defaultModel": "gpt-6.3-astra",
+    "defaultEffort": "medium",
+    "models": [
+      { "id": "gpt-6.3-astra", "name": "GPT 6.3 Astra" },
+      { "id": "gpt-6.2-sol", "name": "GPT 6.2 Sol" }
+    ]
+  },
   "feedback": {
     "allow": [],
     "handlers": [],

@@ -139,6 +139,110 @@ export function desktopEnabledFor(read, user) {
   return policy.enabled && policy.allow.some(item => item === '*' || item === user?.slug || item === user?.unionId);
 }
 
+const CODEX_ACP_EFFORTS = new Set(['low', 'medium', 'high']);
+
+/** Validate and normalize the optional codexAcp native remote ACP configuration. */
+export function codexAcpConfig(raw) {
+  const value = raw === false || raw === undefined ? defaults.codexAcp : raw;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid codexAcp configuration');
+  }
+  const text = item => typeof item === 'string' && item.trim() && !/[\r\n]/.test(item);
+  if (typeof value.enabled !== 'boolean') throw new Error('Invalid codexAcp.enabled');
+  if (!Array.isArray(value.allow) || value.allow.some(item => !text(item))) {
+    throw new Error('Invalid codexAcp.allow');
+  }
+  if (typeof value.upstreamUrl !== 'string' || /[\r\n]/.test(value.upstreamUrl)) {
+    throw new Error('Invalid codexAcp.upstreamUrl');
+  }
+  let upstreamUrl = value.upstreamUrl.trim();
+  // Gateway-only upstreamUrl/tokensDirectory may be stripped in image-materialized organization.json;
+  // validate whenever non-empty, and the gateway relay fails closed unless both are configured.
+  if (upstreamUrl) {
+    let parsed;
+    try { parsed = new URL(upstreamUrl); } catch { throw new Error('Invalid codexAcp.upstreamUrl'); }
+    if (!['ws:', 'wss:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+      throw new Error('Invalid codexAcp.upstreamUrl');
+    }
+    upstreamUrl = parsed.href;
+  }
+  if (typeof value.tokensDirectory !== 'string' || /[\r\n]/.test(value.tokensDirectory)) {
+    throw new Error('Invalid codexAcp.tokensDirectory');
+  }
+  const tokensDirectory = value.tokensDirectory.trim();
+  if (tokensDirectory) {
+    if (!tokensDirectory.startsWith('/') || tokensDirectory === '/' || tokensDirectory.split('/').includes('..')) {
+      throw new Error('Invalid codexAcp.tokensDirectory');
+    }
+  }
+  if (!text(value.defaultModel)) throw new Error('Invalid codexAcp.defaultModel');
+  if (!CODEX_ACP_EFFORTS.has(value.defaultEffort)) throw new Error('Invalid codexAcp.defaultEffort');
+  if (!Array.isArray(value.models) || !value.models.length) throw new Error('Invalid codexAcp.models');
+  const seen = new Set();
+  const models = value.models.map(entry => {
+    if (!entry || Object.getPrototypeOf(entry) !== Object.prototype || !text(entry.id) || !text(entry.name)
+      || (entry.fast !== undefined && typeof entry.fast !== 'boolean')) {
+      throw new Error('Invalid codexAcp.models entry');
+    }
+    const id = entry.id.trim();
+    if (seen.has(id)) throw new Error(`Duplicate codexAcp model id: ${id}`);
+    seen.add(id);
+    return { id, name: entry.name.trim(), ...(entry.fast === true ? { fast: true } : {}) };
+  });
+  const defaultModel = value.defaultModel.trim();
+  if (!seen.has(defaultModel)) throw new Error('codexAcp.defaultModel must exist in codexAcp.models');
+  return {
+    enabled: value.enabled,
+    allow: value.allow.map(item => item.trim()),
+    upstreamUrl,
+    tokensDirectory,
+    defaultModel,
+    defaultEffort: value.defaultEffort,
+    models,
+  };
+}
+
+/** Read live codexAcp policy from an organization object, codexAcp block, or reader function; fails closed on error. */
+export function codexAcpPolicy(read = organizationData) {
+  let data;
+  try { data = typeof read === 'function' ? read() : read; } catch { return { ...structuredClone(defaults.codexAcp), enabled: false, allow: [] }; }
+  const raw = data?.codexAcp ?? (data && Object.hasOwn(data, 'upstreamUrl') ? data : undefined);
+  if (!raw || raw.enabled !== true) {
+    return {
+      enabled: false,
+      allow: Array.isArray(raw?.allow) ? raw.allow : [],
+      upstreamUrl: typeof raw?.upstreamUrl === 'string' ? raw.upstreamUrl : '',
+      tokensDirectory: typeof raw?.tokensDirectory === 'string' ? raw.tokensDirectory : '',
+      defaultModel: typeof raw?.defaultModel === 'string' ? raw.defaultModel : defaults.codexAcp.defaultModel,
+      defaultEffort: CODEX_ACP_EFFORTS.has(raw?.defaultEffort) ? raw.defaultEffort : defaults.codexAcp.defaultEffort,
+      models: Array.isArray(raw?.models) ? raw.models : structuredClone(defaults.codexAcp.models),
+    };
+  }
+  try { return codexAcpConfig(raw); }
+  catch { return { ...structuredClone(defaults.codexAcp), enabled: false, allow: [] }; }
+}
+
+/** Whether a user (slug string or { slug, unionId } object) is admitted to native remote Codex ACP. */
+export function codexAcpAdmitted(org, user) {
+  const policy = codexAcpPolicy(org);
+  if (!policy.enabled) return false;
+  const slug = typeof user === 'string' ? user : user?.slug;
+  const unionId = typeof user === 'object' ? user?.unionId : undefined;
+  if (!slug && !unionId) return false;
+  return policy.allow.some(item => item === '*' || (slug && item === slug) || (unionId && item === unionId));
+}
+
+/** Non-secret serialized WP_CODEX_ACP_CONFIG JSON for an admitted user, or null when not admitted. */
+export function codexAcpEnvValue(org, user) {
+  if (!codexAcpAdmitted(org, user)) return null;
+  const policy = codexAcpPolicy(org);
+  return JSON.stringify({
+    defaultModel: policy.defaultModel,
+    defaultEffort: policy.defaultEffort,
+    models: policy.models.map(({ id, name, fast }) => ({ id, name, ...(fast === true ? { fast: true } : {}) })),
+  });
+}
+
 /** Whether the AI daily score feature applies to a user. */
 export function aiScoreEnabledFor(config, user) {
   const value = config?.features?.aiScore ?? config?.aiScore ?? config;
@@ -267,6 +371,7 @@ export function organizationData(environment = process.env) {
   if (market.preinstalled.some(name => !/^[a-z0-9][a-z0-9-]{0,63}$/.test(name))) throw new Error('Invalid market.preinstalled');
   hubConfig(data.mcpHub);
   data.oauthMcp = oauthMcpConfig(data.oauthMcp);
+  data.codexAcp = codexAcpConfig(data.codexAcp);
   const result = { ...data, directory };
   if (environment.WORKPARTNER_ORG_DIR) Object.defineProperty(result, 'organizationFile', {
     value: resolve(directory, 'organization.json'), enumerable: false,
@@ -327,17 +432,21 @@ export function nextModelConfig(data, environment = {}, slug) {
 }
 
 /** Environment consumed by the next image; credentials remain in the mounted key file. */
-export function nextEnvironment(data, environment = {}) {
+export function nextEnvironment(data, environment = {}, user) {
   const model = data.model;
-  const config = nextModelConfig(data, environment);
+  const slug = typeof user === 'string' ? user : user?.slug;
+  const config = nextModelConfig(data, environment, slug);
   const defaults = config.defaults;
   const quickModel = quickLineModel(environment.QUICK_LINE_MODEL !== undefined ? environment.QUICK_LINE_MODEL : config.quickLineModel);
   const base = environment.MODEL_BASE_URL || environment[model.baseEnvironment] || model.nextBaseUrl || model.baseUrl;
   const url = new URL(base);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid MODEL_BASE_URL');
+  const targetUser = user ?? environment.PARTNER_USER_SLUG;
+  const codexAcpValue = targetUser !== undefined ? codexAcpEnvValue(data, targetUser) : null;
   return {
     WORKPARTNER_MODEL_CONFIG: JSON.stringify(config),
     ...(quickModel ? { QUICK_LINE_MODEL: quickModel } : {}),
+    ...(codexAcpValue ? { WP_CODEX_ACP_ENABLED: '1', WP_CODEX_ACP_CONFIG: codexAcpValue } : {}),
     PARTNER_GATEWAY_ORIGIN: data.runtime.gatewayOrigin,
     PARTNER_INTERNAL_ORIGIN: data.runtime.internalOrigin,
     PARTNER_CODEX_MODEL: defaults.codex || '',

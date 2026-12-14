@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { oauthMcpEnvValue, sleepEnabledFor } from "../organization/resolve.mjs";
+import { codexAcpEnvValue, oauthMcpEnvValue, sleepEnabledFor } from "../organization/resolve.mjs";
 
 export const runtimeNames = (slug, prefix = "workpartner-next-") => ({ container: `${prefix}${slug}`, network: `${prefix}${slug}-net` });
 
@@ -96,7 +96,7 @@ export function createDockerRuntime(o = {}) {
     }
   }
 
-  async function create(user, { modelConfig, desktopEnabled = o.desktopEnabled === true || o.desktopEnabledFor?.(user) === true } = {}) {
+  async function create(user, { modelConfig, desktopEnabled = o.desktopEnabled === true || o.desktopEnabledFor?.(user) === true, codexAcpConfig = o.codexAcpFor?.(user) ?? codexAcpEnvValue(o.codexAcp, user) } = {}) {
     const quickModel = modelConfig && JSON.parse(modelConfig).quickLineModel;
     const { slug } = user;
     const { container, network } = names(slug);
@@ -113,9 +113,10 @@ export function createDockerRuntime(o = {}) {
     const oauthMcpValue = oauthMcpEnvValue(o.oauthMcp, user);
     const sleepEnabled = sleepEnabledFor(o.sleep, user);
     const sleepEnv = sleepEnabled ? [`WP_SLEEP_ENABLED=1`, `WP_IDLE_REAP_MINUTES=${o.sleep.idleReapMinutes}`, `WP_WEB_SLEEP_MINUTES=${o.sleep.webSleepMinutes}`] : [];
+    const codexAcpEnv = codexAcpConfig ? ['WP_CODEX_ACP_ENABLED=1', `WP_CODEX_ACP_CONFIG=${codexAcpConfig}`] : [];
     const r = await transport("POST", `/containers/create?name=${container}`, {
       Image: o.image, User: `${uid}:${uid}`, Hostname: container,
-      Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`, ...(desktopEnabled ? ['WP_DESKTOP_ENABLED=1'] : []), ...sleepEnv, ...orcaEnv,
+      Env: [`${o.modelBaseEnvironment || "MODEL_BASE_URL"}=${o.modelBaseUrl}`, `PARTNER_USER_NAME=${user.name || ""}`, ...(desktopEnabled ? ['WP_DESKTOP_ENABLED=1'] : []), ...codexAcpEnv, ...sleepEnv, ...orcaEnv,
         ...(oauthMcpValue ? [`WP_OAUTH_MCP_SERVERS=${oauthMcpValue}`] : []),
         ...(o.sharedSkills ? [`WORKPARTNER_SHARED_SKILLS=${o.sharedSkills.container}`, `WORKPARTNER_MARKET_PREINSTALLED=${JSON.stringify(o.sharedSkills.preinstalled)}`] : []),
         ...(modelConfig ? [`WORKPARTNER_MODEL_CONFIG=${modelConfig}`] : []),

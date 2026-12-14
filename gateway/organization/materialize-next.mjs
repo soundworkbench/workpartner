@@ -21,6 +21,11 @@ export function materializeNext(context, environment = process.env) {
   mkdirSync(selected, { recursive: true });
   for (const name of ['resolve.mjs', 'default.json', 'mcp-hub.mjs']) cpSync(new URL(name, import.meta.url), join(context, 'organization', name));
   const { directory, ...release } = data;
+  if (release.codexAcp) {
+    // Strip gateway-only codexAcp fields (upstreamUrl, tokensDirectory, allow) before baking into the image.
+    const { enabled, defaultModel, defaultEffort, models } = release.codexAcp;
+    release.codexAcp = { enabled, defaultModel, defaultEffort, models };
+  }
   const catalog = loadDataTools(data);
   const previousFile = join(selected, 'organization.json');
   if (existsSync(previousFile)) {

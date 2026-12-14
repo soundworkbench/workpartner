@@ -357,11 +357,57 @@
   // 免确认模式按智能体取 AionUi 自己登记的值（Claude Code 是 bypassPermissions，Codex 是 agent-full-access）。
   var WORKDIR = '__WP_WORKDIR__', PERM = '__WP_PERMISSION__';
   var rawFetch = window.fetch;
-  var MODELS = {}, SAME_MODEL = { codex: {}, claude: {} }, modelSettingsLoaded = false, modelConfigLoaded = false;
+  var MODELS = {}, SAME_MODEL = { codex: {}, claude: {} }, modelSettingsLoaded = false, modelConfigLoaded = false, codexAcpConfig = null;
+  var CHATGPT_ICON = '/assets/wp-agents/chatgpt.svg', CLAUDE_ICON = '/assets/wp-agents/claude.svg', GEMINI_ICON = '/assets/wp-agents/gemini.svg';
+  function codexAcpActive() {
+    return !!(codexAcpConfig && codexAcpConfig.enabled && Array.isArray(codexAcpConfig.models) && codexAcpConfig.models.length);
+  }
+  function modelText(m) {
+    return [m && m.id, m && m.key, m && m.name].filter(Boolean).join(' ').toLowerCase();
+  }
+  function isGeminiOnlyClaudeCatalog() {
+    var list = MODELS && Array.isArray(MODELS.claude) ? MODELS.claude : [];
+    if (!list.length) return false;
+    return list.every(function (m) {
+      var s = modelText(m);
+      return s.indexOf('gemini') >= 0 && s.indexOf('claude') < 0;
+    });
+  }
+  function claudeDisplayName() { return isGeminiOnlyClaudeCatalog() ? 'Gemini' : 'Claude'; }
+  function claudeDisplayIcon() { return isGeminiOnlyClaudeCatalog() ? GEMINI_ICON : CLAUDE_ICON; }
+  function syncClaudeBrandMeta() {
+    if (typeof BACKEND_META === 'object' && BACKEND_META) {
+      BACKEND_META.claude = { name: claudeDisplayName(), icon: claudeDisplayIcon(), cls: 'wp-pick-icon' };
+    }
+  }
   function sameModel(backend, id) { return (SAME_MODEL[backend] || {})[id] || id; }
+  function applyCodexAcpConfig(cfg) {
+    codexAcpConfig = cfg && cfg.enabled ? cfg : null;
+    if (!codexAcpConfig) return;
+    var list = (Array.isArray(codexAcpConfig.models) ? codexAcpConfig.models : []).filter(function (m) {
+      return m && typeof m.id === 'string' && m.id;
+    }).map(function (m) {
+      return { id: m.id, key: m.id, name: m.name || m.id, fast: m.fast === true, also: Array.isArray(m.also) ? m.also : [] };
+    });
+    if (!list.length) { codexAcpConfig = null; return; }
+    MODELS = Object.assign({}, MODELS, { codex: list });
+    SAME_MODEL.codex = {};
+    list.forEach(function (m) {
+      SAME_MODEL.codex[m.id] = m.id;
+      SAME_MODEL.codex[m.key] = m.id;
+      (m.also || []).forEach(function (alias) { SAME_MODEL.codex[alias] = m.id; });
+    });
+    var defModel = codexAcpConfig.defaultModel || list[0].id;
+    SAME_MODEL.codex['default'] = SAME_MODEL.codex[defModel] || defModel;
+    engineModels.codex = SAME_MODEL.codex['default'];
+    if (!effortFromApi && codexAcpConfig.defaultEffort) {
+      engineEffort.codex = canonicalEffort(codexAcpConfig.defaultEffort) || 'medium';
+    }
+    reconcileCodexAcpAgentMap();
+  }
   function applyModelConfig(config) {
     modelConfigLoaded = true;
-    MODELS = config.catalog || {};
+    MODELS = Object.assign({}, config.catalog || {});
     SAME_MODEL = { codex: {}, claude: {} };
     ['codex', 'claude'].forEach(function (backend) {
       (MODELS[backend] || []).forEach(function (m) {
@@ -371,10 +417,26 @@
       var model = (config.defaults || {})[backend];
       SAME_MODEL[backend]['default'] = SAME_MODEL[backend][model] || model;
     });
+    if (codexAcpConfig) applyCodexAcpConfig(codexAcpConfig);
+    syncClaudeBrandMeta();
   }
   var EFFORTS = ['low', 'medium', 'high'];
   function canonicalEffort(value) { return value === 'xhigh' || value === 'max' ? 'high' : (EFFORTS.indexOf(value) >= 0 ? value : null); }
   var keyModels = null, enabledOrder = null, agentMap = null, engineEffort = {}, engineModels = {}, effortFromApi = null;
+  function reconcileCodexAcpAgentMap() {
+    if (!agentMap || !codexAcpConfig) return;
+    Object.keys(agentMap).forEach(function (id) {
+      var entry = agentMap[id];
+      if (!entry) return;
+      var norm = String(id).replace(/^bare:/, '');
+      if (entry.isCodexAcp
+        || (codexAcpConfig.agentId && norm === String(codexAcpConfig.agentId).replace(/^bare:/, ''))
+        || (codexAcpConfig.assistantId && norm === String(codexAcpConfig.assistantId).replace(/^bare:/, ''))) {
+        entry.isCodexAcp = true;
+        entry.backend = 'codex';
+      }
+    });
+  }
   var modelSettingsReady = rawFetch.call(window, '/api/settings/client').then(function (r) { return r.json(); })
     .then(function (j) {
       var d = j.data || j;
@@ -391,6 +453,8 @@
       ['codex', 'claude'].forEach(function (backend) {
         if (engineModels[backend]) SAME_MODEL[backend]['default'] = sameModel(backend, engineModels[backend]);
       });
+      applyCodexAcpConfig(d['wp.codexAcp']);
+      syncClaudeBrandMeta();
       if (enabledOrder && enabledOrder.length) return agentInfoWithTimeout();
     }).catch(function () {}).then(function () { modelSettingsLoaded = true; schedule(); });
   rawFetch.call(window, '/_wp/api/effort', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
@@ -415,15 +479,53 @@
     return match ? [id, match[1] + '/*'] : [id];
   }
   function keyAllowsModel(model, backend) {
+    if (backend === 'codex' && codexAcpActive()) return true;
     return !Array.isArray(keyModels) || keyPatterns(model.key).some(function (pattern) {
       return modelNames(pattern, backend).some(function (name) {
         return keyModels.some(function (id) { return id === name || (id.slice(-1) === '*' && name.indexOf(id.slice(0, -1)) === 0); });
       });
     });
   }
+  function isCodexAcpButton(el) {
+    if (!el || !el.dataset || !codexAcpActive()) return false;
+    var b = el.dataset.assistantBackend;
+    var id = el.dataset.assistantId || (el.getAttribute && el.getAttribute('data-assistant-id')) || '';
+    var normId = String(id).replace(/^bare:/, '');
+    if (codexAcpConfig.assistantId && normId && normId === String(codexAcpConfig.assistantId).replace(/^bare:/, '')) return true;
+    if (codexAcpConfig.agentId && normId && normId === String(codexAcpConfig.agentId).replace(/^bare:/, '')) return true;
+    if (codexAcpConfig.backend && b === codexAcpConfig.backend) return true;
+    if (b === 'custom' || b === 'acp') return true;
+    var label = (el.textContent || '').trim();
+    if (label === 'ChatGPT' && b !== 'claude') return true;
+    return false;
+  }
+  function domButtonBackend(el) {
+    if (!el || !el.dataset) return null;
+    if (isCodexAcpButton(el)) return 'codex';
+    return el.dataset.assistantBackend || null;
+  }
+  function homeAssistantButtons() {
+    var list = Array.from(document.querySelectorAll('[data-assistant-backend]'));
+    Array.from(document.querySelectorAll('button[data-assistant-selected]')).forEach(function (el) {
+      if (list.indexOf(el) < 0) list.push(el);
+    });
+    return list;
+  }
+  function homeButtonFor(backend) {
+    var btns = homeAssistantButtons();
+    if (backend === 'codex' && codexAcpActive()) {
+      var customBtn = btns.filter(isCodexAcpButton)[0];
+      if (customBtn) return customBtn;
+    }
+    return btns.filter(function (el) { return domButtonBackend(el) === backend; })[0] || null;
+  }
   function enabledOrderAllows(backend) {
     if (!Array.isArray(enabledOrder)) return true;
     if (!enabledOrder.length) return false;
+    if (backend === 'codex' && codexAcpActive()) {
+      var acpIds = [codexAcpConfig.assistantId, codexAcpConfig.agentId].filter(Boolean).map(function (v) { return String(v).replace(/^bare:/, ''); });
+      if (acpIds.length && enabledOrder.some(function (id) { return acpIds.indexOf(String(id).replace(/^bare:/, '')) >= 0; })) return true;
+    }
     if (!agentMap) return null;
     var known = enabledOrder.filter(function (id) { return !!agentMap[String(id).replace(/^bare:/, '')]; });
     if (!known.length) return null;
@@ -431,10 +533,12 @@
   }
   function hasBackendAccess(backend) {
     if (backend !== 'codex' && backend !== 'claude') return false;
-    if (modelConfigLoaded && !(MODELS[backend] || []).some(function (m) { return keyAllowsModel(m, backend); })) return false;
+    if (modelConfigLoaded || (backend === 'codex' && codexAcpActive())) {
+      if (!(MODELS[backend] || []).some(function (m) { return keyAllowsModel(m, backend); })) return false;
+    }
     if (enabledOrderAllows(backend) === false) return false;
-    var homeBtns = document.querySelectorAll('[data-assistant-backend]');
-    return !homeBtns.length || !!document.querySelector('[data-assistant-backend="' + backend + '"]');
+    var homeBtns = homeAssistantButtons();
+    return !homeBtns.length || !!homeButtonFor(backend);
   }
   function availableBackends() { return ['codex', 'claude'].filter(hasBackendAccess); }
   // 菜单里的模型：[{id: 显示和打勾用的模型, value: 切换时发给对话的值, name}]。当前模型始终在列表里。
@@ -472,17 +576,23 @@
     return p;
   }
 
-  // 两个助手对同事的显示名和图标：Codex → ChatGPT，Claude Code → Claude。名字和图标都来自 AionUi 接口
+  // 两个助手对同事的显示名和图标：Codex → ChatGPT，Claude Code → Claude（仅 Gemini 目录时显示 Gemini）。名字和图标都来自 AionUi 接口
   // （智能体、助手、会话里的助手快照），在接口返回处改；WebSocket 推送后渲染出来的由 apply() 在页面上兜底。
-  var AGENT_NAMES = { 'Codex CLI': 'ChatGPT', 'Codex': 'ChatGPT', 'Claude Code': 'Claude' };
+  function agentDisplayName(raw) {
+    if (raw === 'Codex CLI' || raw === 'Codex') return 'ChatGPT';
+    if (raw === 'Claude Code') return claudeDisplayName();
+    if (raw === 'Claude' && isGeminiOnlyClaudeCatalog()) return 'Gemini';
+    return null;
+  }
   // 页面上其他要换的整段文字（只换完全相同的文字节点）
   var PAGE_TEXT = { '新会话': 'newChat', '新对话': 'newChat', 'New Chat': 'newChat', 'New chat': 'newChat',
     '项目': 'recent', '最近对话': 'recent', 'Projects': 'recent', 'Recent chats': 'recent', '工作伙伴': 'brand', 'WorkPartner': 'brand' };
-  var CHATGPT_ICON = '/assets/wp-agents/chatgpt.svg', CLAUDE_ICON = '/assets/wp-agents/claude.svg';
   var RENAMED_API = /\/api\/(agents|assistants|conversations)(\/|\?|$)/;
   function agentIcon(src) {
+    if (!src) return null;
     if (/\/logos\/[\w\/-]*(codex|openai)[\w-]*\.svg/.test(src)) return CHATGPT_ICON;
-    if (/\/logos\/[\w\/-]*claude[\w-]*\.svg/.test(src)) return CLAUDE_ICON;
+    if (/\/logos\/[\w\/-]*claude[\w-]*\.svg/.test(src)) return claudeDisplayIcon();
+    if (src === CLAUDE_ICON && isGeminiOnlyClaudeCatalog()) return GEMINI_ICON;
     return null;
   }
   function renameAgents(v) {
@@ -491,9 +601,63 @@
     Object.keys(v).forEach(function (k) {
       var x = v[k];
       if (typeof x !== 'string') return renameAgents(x);
-      if (k === 'name' && AGENT_NAMES[x]) v[k] = AGENT_NAMES[x];
-      else if (k === 'avatar' || k === 'icon') v[k] = agentIcon(x) || x;
+      if (k === 'name') {
+        var nextName = agentDisplayName(x);
+        if (nextName) v[k] = nextName;
+      } else if (k === 'avatar' || k === 'icon') {
+        v[k] = agentIcon(x) || x;
+      }
     });
+  }
+  function isCodexAcpAgentRecord(a) {
+    if (!a || typeof a !== 'object') return false;
+    var normId = String(a.id || '').replace(/^bare:/, '');
+    if (codexAcpConfig) {
+      if (codexAcpConfig.agentId && normId === String(codexAcpConfig.agentId).replace(/^bare:/, '')) return true;
+      if (codexAcpConfig.assistantId && normId === String(codexAcpConfig.assistantId).replace(/^bare:/, '')) return true;
+    }
+    if (Array.isArray(a.args) && a.args.some(function (x) { return String(x).indexOf('wp-codex-acp-bridge.mjs') >= 0; })) return true;
+    if (typeof a.command === 'string' && a.command.indexOf('wp-codex-acp-bridge.mjs') >= 0) return true;
+    var nested = [a.config, a.custom_config].filter(function (c) { return c && typeof c === 'object'; });
+    if (nested.some(function (c) {
+      return (Array.isArray(c.args) && c.args.some(function (x) { return String(x).indexOf('wp-codex-acp-bridge.mjs') >= 0; }))
+        || (typeof c.command === 'string' && c.command.indexOf('wp-codex-acp-bridge.mjs') >= 0);
+    })) return true;
+    if ((a.agent_source === 'custom' || a.source === 'custom') && a.name === 'ChatGPT') return true;
+    return false;
+  }
+  function canonicalBackendForConv(c) {
+    if (!c || typeof c !== 'object') return null;
+    var raw = (c.extra && c.extra.backend) || (c.assistant && c.assistant.backend) || null;
+    if (raw === 'codex' || raw === 'claude') return raw;
+    var aid = (c.assistant && (c.assistant.agent_id || c.assistant.id))
+      || (c.extra && (c.extra.customAgentId || c.extra.agent_id || c.extra.assistant_id)) || '';
+    var normAid = String(aid).replace(/^bare:/, '');
+    if (agentMap && normAid && agentMap[normAid] && agentMap[normAid].isCodexAcp) return 'codex';
+    var isCustomSource = (c.extra && c.extra.agent_source === 'custom')
+      || (c.assistant && (c.assistant.agent_source === 'custom' || c.assistant.source === 'custom'));
+    if (codexAcpActive()) {
+      if (isCustomSource || raw === 'custom' || raw === 'acp'
+        || (codexAcpConfig.backend && raw === codexAcpConfig.backend)
+        || (codexAcpConfig.agentId && normAid && normAid === String(codexAcpConfig.agentId).replace(/^bare:/, ''))
+        || (codexAcpConfig.assistantId && normAid && normAid === String(codexAcpConfig.assistantId).replace(/^bare:/, ''))) {
+        return 'codex';
+      }
+    } else if ((isCustomSource || raw === 'custom' || raw === 'acp' || !raw) && c.assistant && c.assistant.name === 'ChatGPT') {
+      return 'codex';
+    }
+    return raw || null;
+  }
+  function preferredAgentIdFor(ids, targetBackend) {
+    var keys = Object.keys(ids || {});
+    if (targetBackend === 'codex' && codexAcpActive()) {
+      var customKey = keys.filter(function (k) { return ids[k] && ids[k].isCodexAcp; })[0];
+      if (customKey) return customKey;
+      if (codexAcpConfig && codexAcpConfig.agentId) return codexAcpConfig.agentId;
+    }
+    return keys.filter(function (k) { return ids[k] && !ids[k].isCodexAcp && ids[k].backend === targetBackend; })[0]
+      || keys.filter(function (k) { return ids[k] && ids[k].backend === targetBackend; })[0]
+      || null;
   }
   var homeProject = null;
   var convs = {};   // 对话号 -> {backend, modified, options}
@@ -503,14 +667,15 @@
     if (c.project_id && c.extra && c.extra.workspace === WORKDIR) homeProject = c.project_id;
     var x = conv(c.id);
     if (c.modified_at) x.modified = c.modified_at;
-    var b = (c.extra && c.extra.backend) || (c.assistant && c.assistant.backend);
+    var b = canonicalBackendForConv(c);
     if (b) x.backend = b;
     if (c.extra && c.extra.thought_level) x.effort = canonicalEffort(c.extra.thought_level);   // 新建时写进去的推理强度
     if (c.extra && (c.extra.current_model_id || c.extra.model)) x.model = c.extra.current_model_id || c.extra.model;
   }
   function renamedResponse(r) {
     if (!/json/.test(r.headers.get('content-type') || '')) return r;
-    return r.clone().text().then(function (t) {
+    var ready = modelSettingsLoaded ? Promise.resolve() : modelSettingsReady;
+    return ready.then(function () { return r.clone().text(); }).then(function (t) {
       var j = JSON.parse(t);
       var d = j && j.data;
       if (d && Array.isArray(d.items)) d.items.forEach(remember); else if (d && d.id) remember(d);
@@ -519,11 +684,14 @@
     }).catch(function () { return r; });
   }
   var agents = null;
-  function agentInfo() {   // 智能体编号 -> {yolo: 免确认模式, backend: claude/codex}
+  function agentInfo() {   // 智能体编号 -> {yolo: 免确认模式, backend: claude/codex, rawBackend, isCodexAcp}
     if (!agents) agents = rawFetch.call(window, '/api/agents/management').then(function (r) { return r.json(); }).then(function (j) {
       var m = {};
-      (j.data || []).forEach(function (a) { m[a.id] = { yolo: a.yolo_id, backend: a.backend }; });
-      if (Object.keys(m).length) { agentMap = m; schedule(); }
+      (j.data || []).forEach(function (a) {
+        var isCustomAcp = isCodexAcpAgentRecord(a);
+        m[a.id] = { yolo: a.yolo_id, backend: isCustomAcp ? 'codex' : a.backend, rawBackend: a.backend, isCodexAcp: isCustomAcp };
+      });
+      if (Object.keys(m).length) { agentMap = m; reconcileCodexAcpAgentMap(); schedule(); }
       return m;
     }).catch(function () { agents = null; return {}; });
     return agents;
@@ -592,17 +760,23 @@
           var a = ids[rawId.replace(/^bare:/, '')] || {};
           var targetBackend = wantedBackend && Date.now() - wantedBackendAt < 2000 && hasBackendAccess(wantedBackend)
             ? wantedBackend : (hasBackendAccess(a.backend) ? a.backend : availableBackends()[0]);
-          if (targetBackend && a.backend && a.backend !== targetBackend) {
-            var matchedId = Object.keys(ids).filter(function (k) { return ids[k] && ids[k].backend === targetBackend; })[0];
+          if (targetBackend && (a.backend !== targetBackend || (targetBackend === 'codex' && codexAcpActive() && !a.isCodexAcp))) {
+            var matchedId = preferredAgentIdFor(ids, targetBackend);
             if (matchedId) {
-              b.assistant.id = (rawId.indexOf('bare:') === 0 ? 'bare:' : '') + matchedId;
-              a = ids[matchedId];
-              if (b.extra && b.extra.backend) b.extra.backend = a.backend;
+              a = ids[matchedId] || a;
+              if (a.isCodexAcp && codexAcpConfig && codexAcpConfig.assistantId) {
+                b.assistant.id = codexAcpConfig.assistantId;
+              } else {
+                b.assistant.id = (rawId.indexOf('bare:') === 0 ? 'bare:' : '') + matchedId;
+              }
+              if (b.extra && Object.prototype.hasOwnProperty.call(b.extra, 'backend')) {
+                b.extra.backend = a.isCodexAcp ? (a.rawBackend !== undefined ? a.rawBackend : (codexAcpConfig && codexAcpConfig.backend) || 'custom') : a.backend;
+              }
             }
           }
           wantedBackend = null; pendingHomeBackend = null;
           o.permission = a.yolo || PERM;
-          var p = homePick(a.backend);
+          var p = homePick(a.backend || targetBackend);
           o.thought_level = p.effort;
           if (p.model) o.model = p.model; else delete o.model;
         }
@@ -911,12 +1085,20 @@
     document.querySelectorAll('[data-testid="team-section-toggle"]').forEach(function (el) { hide(el.parentElement); });
     // 首页：上方助手选择条已并入右下角模型菜单；模型、权限、工作目录一并隐藏
     leaves(HOME_ITEMS, null, true).forEach(function (el) { hide(rowOf(el)); });
-    document.querySelectorAll('[data-assistant-backend]').forEach(function (el) {
+    var guidBtns = typeof homeAssistantButtons === 'function'
+      ? homeAssistantButtons()
+      : Array.from(document.querySelectorAll('[data-assistant-backend]'));
+    guidBtns.forEach(function (el) {
       var target = el;
       for (var p = el.parentElement; p && p !== document.body; p = p.parentElement) {
         if (protectedHideTarget(p) || (p.matches && p.matches('[class*="_guidLayout"],[class*="_heroHeader"],[class*="_guidInputCardWrap"],[class*="_guidInputInner"]'))) break;
         var allBtns = p.querySelectorAll ? p.querySelectorAll('button') : [];
-        var backendBtns = p.querySelectorAll ? p.querySelectorAll('[data-assistant-backend]') : [];
+        var backendBtns = p.querySelectorAll ? Array.from(p.querySelectorAll('[data-assistant-backend]')) : [];
+        if (p.querySelectorAll) {
+          Array.from(p.querySelectorAll('button[data-assistant-selected]')).forEach(function (btn) {
+            if (backendBtns.indexOf(btn) < 0) backendBtns.push(btn);
+          });
+        }
         if (allBtns.length && allBtns.length !== backendBtns.length) break;
         target = p;
       }
@@ -967,7 +1149,7 @@
 
   // 页面上的助手名和图标（对话正文在 shadow DOM 或 pre/code 里，不会被改到）
   function renameOnPage() {
-    document.querySelectorAll('img[src*="/logos/"]').forEach(function (im) {
+    document.querySelectorAll('img[src*="/logos/"],img[src="' + CLAUDE_ICON + '"]').forEach(function (im) {
       var i = agentIcon(im.getAttribute('src'));
       if (i) im.setAttribute('src', i);
     });
@@ -977,13 +1159,23 @@
       var value = n.nodeValue.trim();
       if (!value || (n.parentElement && n.parentElement.closest('pre,code,textarea,[contenteditable]'))) continue;
       var fixed = n.parentElement && n.parentElement.closest('.sider-section-title,[class*="_newChatTrigger"],aside header.arco-layout-header,.app-titlebar__brand');
-      var to = AGENT_NAMES[value] || (!admin && PAGE_TEXT[value] && fixed ? t(PAGE_TEXT[value]) : null);
+      var to = agentDisplayName(value) || (!admin && PAGE_TEXT[value] && fixed ? t(PAGE_TEXT[value]) : null);
       if (to && to !== value) n.nodeValue = n.nodeValue.replace(value, to);
     }
-    document.querySelectorAll('[placeholder*="Claude Code"],[placeholder*="Codex"],[title*="Claude Code"],[title*="Codex"]').forEach(function (el) {
+    var claudeLabel = claudeDisplayName();
+    var claudeOnlyGemini = isGeminiOnlyClaudeCatalog();
+    var attrSelector = claudeOnlyGemini
+      ? '[placeholder*="Claude"],[placeholder*="Codex"],[title*="Claude"],[title*="Codex"]'
+      : '[placeholder*="Claude Code"],[placeholder*="Codex"],[title*="Claude Code"],[title*="Codex"]';
+    document.querySelectorAll(attrSelector).forEach(function (el) {
       ['placeholder', 'title'].forEach(function (a) {
         var v = el.getAttribute(a);
-        if (v) el.setAttribute(a, v.replace(/Claude Code/g, 'Claude').replace(/Codex( CLI)?/g, 'ChatGPT'));
+        if (!v) return;
+        var next = claudeOnlyGemini
+          ? v.replace(/\bClaude( Code)?\b/g, claudeLabel)
+          : v.replace(/Claude Code/g, claudeLabel);
+        next = next.replace(/Codex( CLI)?/g, 'ChatGPT');
+        if (next !== v) el.setAttribute(a, next);
       });
     });
   }
@@ -1434,13 +1626,20 @@
   }
   var BACKEND_META = {
     codex: { name: 'ChatGPT', icon: CHATGPT_ICON, cls: 'wp-pick-icon wp-chatgpt' },
-    claude: { name: 'Claude', icon: CLAUDE_ICON, cls: 'wp-pick-icon' }
+    claude: { name: claudeDisplayName(), icon: claudeDisplayIcon(), cls: 'wp-pick-icon' }
   };
+  function backendMeta(backend) {
+    if (backend === 'claude') {
+      syncClaudeBrandMeta();
+      return BACKEND_META.claude;
+    }
+    return BACKEND_META[backend] || null;
+  }
   var LOCK_SVG = '<svg class="wp-pick-lock" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="5.4" width="7.6" height="5.2" rx="1.4"/><path d="M3.9 5.4V3.9a2.1 2.1 0 0 1 4.2 0v1.5"/></svg>';
   var wantedBackend = null, wantedBackendAt = 0, pendingHomeBackend = null, pendingHomeUntil = 0, lastBackendClickAt = 0;
   function escHtml(s) { return String(s || '').replace(/[&<>"']/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]; }); }
   function backendIconHtml(backend) {
-    var meta = BACKEND_META[backend];
+    var meta = backendMeta(backend);
     return meta ? '<img class="' + meta.cls + '" src="' + meta.icon + '" alt="" aria-hidden="true">' : '';
   }
   function switchBackendHint(backendName) {
@@ -1448,7 +1647,7 @@
     return tpl.replace('{backend}', backendName);
   }
   function clickHomeBackend(backend) {
-    var target = document.querySelector('[data-assistant-backend="' + backend + '"]');
+    var target = homeButtonFor(backend);
     if (!target) return false;
     if (target.dataset && target.dataset.assistantSelected === 'true') return true;
     lastBackendClickAt = Date.now();
@@ -1462,11 +1661,11 @@
     else { pendingHomeBackend = null; if (wantedBackend && now - wantedBackendAt < 2000) target = wantedBackend; else wantedBackend = null; }
     if (!target || !hasBackendAccess(target)) {
       var selected = document.querySelector('[data-assistant-selected="true"]');
-      if (selected && hasBackendAccess(selected.dataset.assistantBackend)) return;
+      if (selected && hasBackendAccess(domButtonBackend(selected))) return;
       target = availableBackends()[0];
     }
     if (!target) return;
-    var btn = document.querySelector('[data-assistant-backend="' + target + '"]');
+    var btn = homeButtonFor(target);
     if (!btn) return;
     if (btn.dataset && btn.dataset.assistantSelected === 'true') {
       if (pendingHomeBackend === target) pendingHomeBackend = null;
@@ -1503,7 +1702,7 @@
         models: modelsFor(c.backend, values(mo), model), efforts: effortsFor(values(eo)) };
     }
     var sel = document.querySelector('[data-assistant-selected="true"]');
-    var domBackend = sel && sel.dataset && sel.dataset.assistantBackend;
+    var domBackend = domButtonBackend(sel);
     if (wantedBackend && (domBackend === wantedBackend || Date.now() - wantedBackendAt >= 2000)) wantedBackend = null;
     var backend = wantedBackend || domBackend;
     if (!hasBackendAccess(backend)) backend = availableBackends()[0];
@@ -1644,7 +1843,7 @@
       var bId = g.id, list = g.list;
       if (idx > 0) { var sep = document.createElement('div'); sep.className = 'wp-pick-sep'; m.appendChild(sep); }
       var locked = !!(st.conv && bId !== st.backend);
-      var meta = BACKEND_META[bId] || { name: bId };
+      var meta = backendMeta(bId) || { name: bId };
       var grp = document.createElement('div');
       grp.className = 'wp-pick-group' + (locked ? ' is-locked' : ''); grp.dataset.backend = bId;
       var head = document.createElement('div'); head.className = 'wp-pick-group-head';
