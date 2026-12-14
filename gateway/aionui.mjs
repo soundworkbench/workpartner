@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { oauthMcpEnvValue, sleepEnabledFor } from "./organization/resolve.mjs";
+import { codexAcpEnvValue, oauthMcpEnvValue, sleepEnabledFor } from "./organization/resolve.mjs";
 
 export const AIONUI_PORT = 25808;
 export const NEXT_PREFIX = "workpartner-next-";
@@ -210,6 +210,7 @@ export function createAionui(o) {
   async function create(user, modelConfig) {
     const options = { modelConfig };
     if (typeof o.desktopEnabled === 'function') options.desktopEnabled = o.desktopEnabled(user) === true;
+    if (typeof o.codexAcpConfig === 'function') options.codexAcpConfig = o.codexAcpConfig(user);
     await runtime.create(user, options);
     log(`新版工作伙伴容器已建 ${user.name || ""}（${user.slug}）`);
   }
@@ -261,6 +262,17 @@ export function createAionui(o) {
     if (info.exists && modelConfig && !(info.env || []).includes(`WORKPARTNER_MODEL_CONFIG=${modelConfig}`)) stale = true;
     const desktopEnabled = typeof user === 'object' && o.desktopEnabled?.(user) === true;
     if (info.exists && desktopEnabled !== (info.env || []).includes('WP_DESKTOP_ENABLED=1')) stale = true;
+    const expectedCodexAcp = typeof o.codexAcpConfig === 'function'
+      ? o.codexAcpConfig(typeof user === 'string' ? { slug: user } : user)
+      : codexAcpEnvValue(o.codexAcp, typeof user === 'string' ? { slug: user } : user);
+    if (info.exists) {
+      const envList = info.env || [];
+      if (expectedCodexAcp) {
+        if (!envList.includes('WP_CODEX_ACP_ENABLED=1') || !envList.includes(`WP_CODEX_ACP_CONFIG=${expectedCodexAcp}`)) stale = true;
+      } else if (envList.some(entry => entry.startsWith('WP_CODEX_ACP_'))) {
+        stale = true;
+      }
+    }
     if (info.exists && o.sharedSkills && !(info.env || []).includes(`WORKPARTNER_SHARED_SKILLS=${o.sharedSkills.container}`)) stale = true;
     if (info.exists && o.sharedSkills && !(info.env || []).includes(`WORKPARTNER_MARKET_PREINSTALLED=${JSON.stringify(o.sharedSkills.preinstalled)}`)) stale = true;
     const orcaEnabled = o.orca?.enabled === true && (o.orca.users?.includes('*') || o.orca.users?.includes(slug));

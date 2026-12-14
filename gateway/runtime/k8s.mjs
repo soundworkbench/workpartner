@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPublishedFiles } from './published-files.mjs';
-import { oauthMcpEnvValue, sleepEnabledFor, taskTier } from '../organization/resolve.mjs';
+import { codexAcpEnvValue, oauthMcpEnvValue, sleepEnabledFor, taskTier } from '../organization/resolve.mjs';
 
 const partOf = { 'app.kubernetes.io/part-of': 'workpartner' };
 const dnsLabel = value => typeof value === 'string' && value.length <= 63 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(value);
@@ -241,7 +241,7 @@ export function createK8sRuntime(o = {}) {
           limits: { memory: String(o.memory ?? 3221225472), cpu: String((o.nanoCpus ?? 2000000000) / 1e9) } }, volumeMounts: mounts }], volumes,
     };
   }
-  function create(user, { modelConfig, desktopEnabled = o.desktopEnabled === true || o.desktopEnabledFor?.(user) === true } = {}) {
+  function create(user, { modelConfig, desktopEnabled = o.desktopEnabled === true || o.desktopEnabledFor?.(user) === true, codexAcpConfig = o.codexAcpFor?.(user) ?? codexAcpEnvValue(o.codexAcp, user) } = {}) {
     const quickModel = modelConfig && JSON.parse(modelConfig).quickLineModel;
     return exclusive(user.slug, async c => {
       const slug = user.slug, n = names(slug);
@@ -275,6 +275,10 @@ export function createK8sRuntime(o = {}) {
         { name: o.modelBaseEnvironment ?? 'MODEL_BASE_URL', value: String(o.modelBaseUrl) },
         { name: 'PARTNER_USER_NAME', value: user.name || '' },
         ...(desktopEnabled ? [{ name: 'WP_DESKTOP_ENABLED', value: '1' }] : []),
+        ...(codexAcpConfig ? [
+          { name: 'WP_CODEX_ACP_ENABLED', value: '1' },
+          { name: 'WP_CODEX_ACP_CONFIG', value: codexAcpConfig },
+        ] : []),
         ...(sleepEnabled ? [
           { name: 'WP_SLEEP_ENABLED', value: '1' },
           { name: 'WP_IDLE_REAP_MINUTES', value: String(o.sleep.idleReapMinutes) },

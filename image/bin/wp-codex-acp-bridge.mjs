@@ -1,0 +1,1194 @@
+#!/usr/bin/env node
+/** Stdio ACP bridge connecting AionUi to the gateway's native remote Codex ACP proxy and reverse MCP tunnel. */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { WpWebSocket, WS_OPEN } from './wp-ws-client.mjs';
+import { createWorkspaceMcpHandler } from './wp-workspace-mcp-tools.mjs';
+
+const DEFAULT_INTERNAL_ORIGIN = 'http://workpartner-gateway:3091';
+const DEFAULT_TOKEN_FILE = '/data/.zp-market-token';
+const DEFAULT_WORKSPACE_ROOT = '/data';
+const SESSION_DIR_BASENAME = '.wp-codex-acp-sessions';
+const LEGACY_SESSION_STORE_BASENAME = '.wp-codex-acp-sessions.json';
+const MAX_PERSISTED_SESSIONS = 512;
+const DEFAULT_RETRY_429_DELAYS_MS = [2000, 4000];
+const RETRY_429_THOUGHT_TEXT = '正在等待当前账号另一个对话释放官方专车...\n';
+const BUSY_429_ERROR_MESSAGE = '当前账号已有另一个 GPT 对话正在运行，请等待其本轮回答结束或先停止后再重试';
+const DEFAULT_MODELS = [
+  { id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' },
+  { id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol' },
+];
+const ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+const EFFORT_OPTIONS = [
+  { value: 'low', name: 'Low' },
+  { value: 'medium', name: 'Medium' },
+  { value: 'high', name: 'High' },
+];
+const READY_TIMEOUT_MS = 120_000;
+const RPC_TIMEOUT_MS = 600_000;
+
+const WORKSPACE_NOTICE =
+  '[Workspace Notice] The user\'s real workspace lives in /data (primary working folder: /data/work). '
+  + 'For ALL reading, listing, writing, editing, searching, or shell command operations on the user\'s files, '
+  + 'you MUST use the `workpartner-tools` MCP tools (`workspace_list_dir`, `workspace_read_file`, '
+  + '`workspace_write_file`, `workspace_edit_file`, `workspace_search_files`, `workspace_run_command`) '
+  + 'rather than the remote container filesystem.';
+
+function parseConfig(raw) {
+  let parsed = null;
+  if (typeof raw === 'string' && raw.trim()) {
+    try { parsed = JSON.parse(raw); } catch {}
+  } else if (raw && typeof raw === 'object') {
+    parsed = raw;
+  }
+  const models = Array.isArray(parsed?.models) && parsed.models.length
+    ? parsed.models.filter(m => m && typeof m.id === 'string' && m.id && typeof m.name === 'string' && m.name)
+      .map(m => ({ id: m.id, name: m.name, ...(m.fast === true ? { fast: true } : {}) }))
+    : DEFAULT_MODELS;
+  const defaultModel = typeof parsed?.defaultModel === 'string' && models.some(m => m.id === parsed.defaultModel)
+    ? parsed.defaultModel
+    : models[0].id;
+  const defaultEffort = ALLOWED_EFFORTS.has(parsed?.defaultEffort) ? parsed.defaultEffort : 'medium';
+  return { defaultModel, defaultEffort, models };
+}
+
+function toWsPodUrl(internalOrigin, { model, effort, idleTimeout, maxSessionSec }) {
+  const base = new URL(internalOrigin || DEFAULT_INTERNAL_ORIGIN);
+  base.protocol = base.protocol === 'https:' || base.protocol === 'wss:' ? 'wss:' : 'ws:';
+  base.pathname = '/_wp/acp/pod';
+  base.search = '';
+  if (model) base.searchParams.set('model', model);
+  if (effort) base.searchParams.set('reasoning_effort', effort);
+  if (idleTimeout) base.searchParams.set('idle_timeout', String(idleTimeout));
+  if (maxSessionSec) base.searchParams.set('max_session_sec', String(maxSessionSec));
+  return base.href;
+}
+
+function prependWorkspaceNotice(prompt) {
+  if (Array.isArray(prompt)) {
+    return [{ type: 'text', text: WORKSPACE_NOTICE }, ...prompt];
+  }
+  if (typeof prompt === 'string') {
+    return `${WORKSPACE_NOTICE}\n\n${prompt}`;
+  }
+  return prompt;
+}
+
+function isSessionNotFoundError(err) {
+  const code = err?.rpcError?.code;
+  const message = String(err?.rpcError?.message || err?.message || '');
+  if (/access denied/i.test(message)) return false;
+  if (code === -32001 || code === -32002 || code === -32004) return true;
+  return /session.*not\s+found|not\s+found.*session|unknown\s+session|invalid\s+session|does\s+not\s+exist|no\s+such\s+session/i.test(message);
+}
+
+function parseRetryDelays(raw) {
+  if (Array.isArray(raw)) {
+    const parsed = raw.map(Number).filter(n => Number.isFinite(n) && n >= 0);
+    return parsed;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = raw.split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n >= 0);
+    if (parsed.length) return parsed;
+  }
+  return DEFAULT_RETRY_429_DELAYS_MS;
+}
+
+function sessionFilename(localId) {
+  return `${crypto.createHash('sha256').update(String(localId)).digest('hex')}.json`;
+}
+
+function normalizeSessionEntry(value) {
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.upstreamSessionId !== 'string' || !value.upstreamSessionId) return null;
+  return {
+    upstreamSessionId: value.upstreamSessionId,
+    model: typeof value.model === 'string' ? value.model : null,
+    effort: typeof value.effort === 'string' ? value.effort : null,
+    workspaceHintSent: Boolean(value.workspaceHintSent),
+    updatedAt: Number.isFinite(Number(value.updatedAt)) ? Number(value.updatedAt) : Date.now(),
+  };
+}
+
+function readSingleSessionFile(sessionsDir, localId) {
+  if (!sessionsDir || !localId) return null;
+  try {
+    const raw = fs.readFileSync(path.join(sessionsDir, sessionFilename(localId)), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed?.localId && parsed.localId !== localId) return null;
+    return normalizeSessionEntry(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function loadSessionStore(sessionsDir, legacyStoreFile) {
+  const map = new Map();
+  // 1. Read-only fallback from legacy single-file store if present.
+  if (legacyStoreFile) {
+    try {
+      const raw = fs.readFileSync(legacyStoreFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      const entries = parsed && typeof parsed === 'object' && parsed.sessions && typeof parsed.sessions === 'object'
+        ? parsed.sessions
+        : {};
+      for (const [localId, value] of Object.entries(entries)) {
+        if (!localId) continue;
+        const normalized = normalizeSessionEntry(value);
+        if (normalized) map.set(localId, normalized);
+      }
+    } catch {}
+  }
+  // 2. Load per-session files from sessionsDir (takes precedence over legacy file).
+  if (sessionsDir) {
+    try {
+      const names = fs.readdirSync(sessionsDir);
+      for (const name of names) {
+        if (!name.endsWith('.json') || name.startsWith('.')) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(sessionsDir, name), 'utf8'));
+          if (typeof parsed?.localId !== 'string' || !parsed.localId) continue;
+          const normalized = normalizeSessionEntry(parsed);
+          if (normalized) map.set(parsed.localId, normalized);
+        } catch {}
+      }
+    } catch {}
+  }
+  return map;
+}
+
+function pruneSessionsDir(sessionsDir) {
+  try {
+    const names = fs.readdirSync(sessionsDir).filter(name => name.endsWith('.json') && !name.startsWith('.'));
+    if (names.length <= MAX_PERSISTED_SESSIONS) return;
+    const items = [];
+    for (const name of names) {
+      const fullPath = path.join(sessionsDir, name);
+      try {
+        const st = fs.statSync(fullPath);
+        items.push({ fullPath, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    if (items.length <= MAX_PERSISTED_SESSIONS) return;
+    items.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const drop = items.length - MAX_PERSISTED_SESSIONS;
+    for (let i = 0; i < drop; i++) {
+      try { fs.unlinkSync(items[i].fullPath); } catch {}
+    }
+  } catch {}
+}
+
+function saveSingleSession(sessionsDir, localId, entry, log) {
+  if (!sessionsDir || !localId) return;
+  try {
+    fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
+    const targetFile = path.join(sessionsDir, sessionFilename(localId));
+    const tmp = path.join(sessionsDir, `.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+    const payload = JSON.stringify({ localId, ...entry }, null, 2);
+    try {
+      fs.writeFileSync(tmp, payload, { mode: 0o600 });
+      fs.renameSync(tmp, targetFile);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw err;
+    }
+    pruneSessionsDir(sessionsDir);
+  } catch (err) {
+    log?.(`failed to persist session entry (${err?.code || err?.message || 'error'})`);
+  }
+}
+
+export function createCodexAcpBridge({
+  env = process.env,
+  internalOrigin = env.PARTNER_INTERNAL_ORIGIN || DEFAULT_INTERNAL_ORIGIN,
+  tokenFile = env.WP_GATEWAY_TOKEN_FILE || DEFAULT_TOKEN_FILE,
+  workspaceRoot = env.WP_WORKSPACE_ROOT || DEFAULT_WORKSPACE_ROOT,
+  sessionsDir = env.WP_CODEX_ACP_SESSIONS_DIR || path.join(workspaceRoot, SESSION_DIR_BASENAME),
+  sessionStoreFile,
+  legacySessionStoreFile = sessionStoreFile ?? env.WP_CODEX_ACP_SESSION_STORE ?? path.join(workspaceRoot, LEGACY_SESSION_STORE_BASENAME),
+  config = parseConfig(env.WP_CODEX_ACP_CONFIG),
+  readyTimeoutMs = Number(env.WP_CODEX_ACP_READY_TIMEOUT_MS) || READY_TIMEOUT_MS,
+  retry429DelaysMs = parseRetryDelays(env.WP_CODEX_ACP_429_BACKOFF_MS),
+  createSocket = (url, options) => new WpWebSocket(url, options),
+  writeStdout = line => process.stdout.write(`${line}\n`),
+  log = message => process.stderr.write(`[wp-codex-acp-bridge] ${message}\n`),
+} = {}) {
+  const mcpHandler = createWorkspaceMcpHandler({ workspaceRoot, env });
+  const persistedSessions = loadSessionStore(sessionsDir, legacySessionStoreFile);
+  const retryDelays = parseRetryDelays(retry429DelaysMs);
+
+  let currentModel = config.defaultModel;
+  let currentEffort = config.defaultEffort;
+  let clientInitParams = null;
+
+  const sessions = new Map();
+  const upstreamToLocal = new Map();
+
+  let ws = null;
+  let wsModel = null;
+  let wsEffort = null;
+  let wsBoundUpstreamSessionId = null;
+  let wsClosing = false;
+  let wsReady = false;
+  let wsInitialized = false;
+  let connectPromise = null;
+  let activeConnect = null;
+  let activeLocalId = null;
+  let promptInFlight = false;
+  let promptSentToUpstream = false;
+  let promptCancelled = false;
+  let reconnectForConfig = false;
+  let nextInternalId = 1;
+  let closed = false;
+
+  const pendingUpstream = new Map();
+  let readyWaiter = null;
+
+  function emit(obj) {
+    if (closed) return;
+    writeStdout(JSON.stringify(obj));
+  }
+
+  function resolveModel(candidate, fallback = currentModel) {
+    return typeof candidate === 'string' && config.models.some(m => m.id === candidate) ? candidate : fallback;
+  }
+
+  function resolveEffort(candidate, fallback = currentEffort) {
+    return typeof candidate === 'string' && ALLOWED_EFFORTS.has(candidate) ? candidate : fallback;
+  }
+
+  function buildConfigOptions(model = currentModel, effort = currentEffort) {
+    return [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: model,
+        options: config.models.map(m => ({ value: m.id, name: m.name })),
+      },
+      {
+        id: 'reasoning_effort',
+        name: 'Reasoning Effort',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: effort,
+        options: EFFORT_OPTIONS.map(o => ({ ...o })),
+      },
+    ];
+  }
+
+  function buildModelsMeta(model = currentModel) {
+    return {
+      currentModelId: model,
+      availableModels: config.models.map(m => ({ modelId: m.id, name: m.name })),
+    };
+  }
+
+  function persistSession(session) {
+    if (!session?.upstreamSessionId) return;
+    const entry = {
+      upstreamSessionId: session.upstreamSessionId,
+      model: session.model,
+      effort: session.effort,
+      workspaceHintSent: Boolean(session.workspaceHintSent),
+      updatedAt: Date.now(),
+    };
+    persistedSessions.set(session.localId, entry);
+    saveSingleSession(sessionsDir, session.localId, entry, log);
+  }
+
+  function bindUpstreamSession(session, upstreamSessionId) {
+    if (session.upstreamSessionId && upstreamToLocal.get(session.upstreamSessionId) === session.localId) {
+      upstreamToLocal.delete(session.upstreamSessionId);
+    }
+    session.upstreamSessionId = upstreamSessionId;
+    if (upstreamSessionId) {
+      upstreamToLocal.set(upstreamSessionId, session.localId);
+    }
+    persistSession(session);
+  }
+
+  function getOrRestoreSession(localId, { createIfMissing = false } = {}) {
+    if (localId && sessions.has(localId)) return sessions.get(localId);
+    if (localId) {
+      let saved = persistedSessions.get(localId);
+      if (!saved) {
+        saved = readSingleSessionFile(sessionsDir, localId);
+        if (saved) persistedSessions.set(localId, saved);
+      }
+      if (saved) {
+        const restored = {
+          localId,
+          upstreamSessionId: saved.upstreamSessionId,
+          model: resolveModel(saved.model, currentModel),
+          effort: resolveEffort(saved.effort, currentEffort),
+          workspaceHintSent: Boolean(saved.workspaceHintSent),
+        };
+        sessions.set(localId, restored);
+        upstreamToLocal.set(saved.upstreamSessionId, localId);
+        return restored;
+      }
+    }
+    if (!createIfMissing) return null;
+    const id = localId || `local:${crypto.randomUUID()}`;
+    const isExternalUpstream = Boolean(localId && !localId.startsWith('local:'));
+    const created = {
+      localId: id,
+      upstreamSessionId: isExternalUpstream ? id : null,
+      model: currentModel,
+      effort: currentEffort,
+      workspaceHintSent: isExternalUpstream,
+    };
+    sessions.set(id, created);
+    if (created.upstreamSessionId) {
+      upstreamToLocal.set(created.upstreamSessionId, id);
+    }
+    return created;
+  }
+
+  function translateInboundSessionId(payload) {
+    if (!payload || typeof payload !== 'object') return payload;
+    const params = payload.params;
+    if (!params || typeof params !== 'object' || typeof params.sessionId !== 'string') return payload;
+    const mapped = upstreamToLocal.get(params.sessionId) || activeLocalId || params.sessionId;
+    if (mapped === params.sessionId) return payload;
+    return {
+      ...payload,
+      params: {
+        ...params,
+        sessionId: mapped,
+      },
+    };
+  }
+
+  function translateOutboundParams(params) {
+    if (!params || typeof params !== 'object' || typeof params.sessionId !== 'string') return params;
+    const session = getOrRestoreSession(params.sessionId);
+    if (!session?.upstreamSessionId || session.upstreamSessionId === params.sessionId) return params;
+    return {
+      ...params,
+      sessionId: session.upstreamSessionId,
+    };
+  }
+
+  function readGatewayToken() {
+    let token = '';
+    try {
+      token = fs.readFileSync(tokenFile, 'utf8').trim();
+    } catch {
+      throw new Error('Gateway authentication token is unavailable');
+    }
+    if (!token || /[\r\n]/.test(token)) {
+      throw new Error('Gateway authentication token is empty');
+    }
+    return token;
+  }
+
+  function sendWsFrame(frame) {
+    if (!ws || ws.readyState !== WS_OPEN) {
+      throw new Error('Upstream bridge socket is not connected');
+    }
+    ws.send(JSON.stringify(frame));
+  }
+
+  function toError(errOrReason) {
+    if (errOrReason instanceof Error) return errOrReason;
+    return new Error(String(errOrReason || 'disconnected'));
+  }
+
+  function closeSocketSafe(sock, { terminate = false, reason = 'disconnected' } = {}) {
+    if (!sock) return;
+    try {
+      if (terminate && typeof sock.terminate === 'function') {
+        sock.terminate();
+      } else {
+        sock.close(1000, String(reason).slice(0, 60));
+      }
+    } catch {
+      try { sock.terminate?.(); } catch {}
+    }
+  }
+
+  function failAllPending(errOrReason) {
+    const err = toError(errOrReason);
+    if (readyWaiter) {
+      const waiter = readyWaiter;
+      readyWaiter = null;
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    for (const [key, entry] of pendingUpstream) {
+      clearTimeout(entry.timer);
+      pendingUpstream.delete(key);
+      entry.reject(err);
+    }
+  }
+
+  function dropConnection(errOrReason = 'disconnected', { terminate = false } = {}) {
+    const sock = ws;
+    ws = null;
+    wsModel = null;
+    wsEffort = null;
+    wsBoundUpstreamSessionId = null;
+    wsClosing = false;
+    wsReady = false;
+    wsInitialized = false;
+    failAllPending(errOrReason);
+    closeSocketSafe(sock, {
+      terminate,
+      reason: errOrReason instanceof Error ? errOrReason.message : String(errOrReason || 'disconnected'),
+    });
+  }
+
+  function callUpstream(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      if (!ws || ws.readyState !== WS_OPEN) {
+        reject(new Error('Upstream bridge socket is not open'));
+        return;
+      }
+      const rpcId = `__wp_acp_${nextInternalId++}`;
+      const timer = setTimeout(() => {
+        pendingUpstream.delete(rpcId);
+        reject(new Error(`Upstream RPC timed out: ${method}`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      pendingUpstream.set(rpcId, { resolve, reject, timer });
+      try {
+        sendWsFrame({
+          type: 'acp',
+          payload: { jsonrpc: '2.0', id: rpcId, method, params },
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        pendingUpstream.delete(rpcId);
+        reject(err);
+      }
+    });
+  }
+
+  function emitThoughtChunk(text) {
+    emit({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: activeLocalId || 'pending',
+        update: {
+          sessionUpdate: 'agent_thought_chunk',
+          content: {
+            type: 'text',
+            text,
+          },
+        },
+      },
+    });
+  }
+
+  function relayQueueNotification(params) {
+    const rawPos = params?.position ?? params?.ahead ?? params?.queue_position ?? params?.rank;
+    const pos = Number.isFinite(Number(rawPos)) && Number(rawPos) >= 0 ? Number(rawPos) : 1;
+    emitThoughtChunk(`正在排队等待远程对话服务（前方第 ${pos} 位）...\n`);
+  }
+
+  function handleUpstreamAcp(payload, sourceSock) {
+    if (sourceSock && ws !== sourceSock) return;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+
+    // Notifications without an id
+    if (!Object.hasOwn(payload, 'id') || payload.id === undefined) {
+      if (payload.method === '_gateway/ready') {
+        wsReady = true;
+        if (readyWaiter) {
+          const waiter = readyWaiter;
+          readyWaiter = null;
+          clearTimeout(waiter.timer);
+          waiter.resolve(payload.params || {});
+        }
+        return;
+      }
+      if (payload.method === '_gateway/queue') {
+        relayQueueNotification(payload.params || {});
+        return;
+      }
+      if (payload.method === '_gateway/closing') {
+        wsClosing = true;
+        log(`upstream closing notice (${payload.params?.reason || 'idle'}); bridge remains alive for transparent reconnect`);
+        if (!promptInFlight) dropConnection('upstream_closing');
+        return;
+      }
+      // Forward regular ACP notifications (e.g. session/update) with translated sessionId
+      emit(translateInboundSessionId(payload));
+      return;
+    }
+
+    // Response to an internal bridge-issued upstream request
+    const key = String(payload.id);
+    if (!payload.method && pendingUpstream.has(key)) {
+      const entry = pendingUpstream.get(key);
+      pendingUpstream.delete(key);
+      clearTimeout(entry.timer);
+      if (payload.error) {
+        const err = new Error(payload.error.message || 'Upstream ACP error');
+        err.rpcError = payload.error;
+        entry.reject(err);
+      } else {
+        entry.resolve(payload.result ?? {});
+      }
+      return;
+    }
+
+    // Server-initiated JSON-RPC request to client (e.g. session/request_permission)
+    if (typeof payload.method === 'string') {
+      emit(translateInboundSessionId(payload));
+    }
+  }
+
+  async function handleReverseMcp(reqId, body) {
+    try {
+      const response = await mcpHandler.handle(body);
+      sendWsFrame({
+        type: 'mcp_response',
+        reqId,
+        status: response === null ? 202 : 200,
+        body: response,
+      });
+    } catch (err) {
+      try {
+        sendWsFrame({
+          type: 'mcp_response',
+          reqId,
+          status: 500,
+          body: {
+            jsonrpc: '2.0',
+            id: body?.id ?? null,
+            error: { code: -32603, message: err?.message || 'Workspace MCP execution error' },
+          },
+        });
+      } catch {}
+    }
+  }
+
+  function makeCancelledError(reason = 'Cancelled by client') {
+    const err = new Error(reason);
+    err.cancelled = true;
+    return err;
+  }
+
+  function ensureConnected(model = currentModel, effort = currentEffort) {
+    if (
+      ws && ws.readyState === WS_OPEN && wsReady && wsInitialized
+      && !wsClosing && !connectPromise && wsModel === model && wsEffort === effort
+    ) {
+      return Promise.resolve();
+    }
+    if (ws && (!wsReady || !wsInitialized || wsClosing || wsModel !== model || wsEffort !== effort)) {
+      dropConnection(wsClosing ? 'upstream_closing' : 'config_changed', { terminate: !wsReady || !wsInitialized });
+    }
+    if (connectPromise) return connectPromise;
+
+    let aborted = false;
+    let currentSock = null;
+    let sleepCancel = null;
+
+    const attempt = {
+      abort(reason = 'Cancelled by client') {
+        aborted = true;
+        if (sleepCancel) {
+          const fn = sleepCancel;
+          sleepCancel = null;
+          fn(makeCancelledError(reason));
+        }
+        const sock = currentSock;
+        currentSock = null;
+        if (sock) {
+          if (ws === sock) {
+            dropConnection(makeCancelledError(reason), { terminate: true });
+          } else {
+            closeSocketSafe(sock, { terminate: true, reason });
+          }
+        }
+      },
+    };
+
+    const abortableSleep = ms => new Promise((resolve, reject) => {
+      if (aborted || closed) {
+        reject(makeCancelledError());
+        return;
+      }
+      const timer = setTimeout(() => {
+        sleepCancel = null;
+        resolve();
+      }, ms);
+      timer.unref?.();
+      sleepCancel = err => {
+        clearTimeout(timer);
+        reject(err);
+      };
+    });
+
+    const connectOnce = async () => {
+      if (aborted || closed) throw makeCancelledError();
+      const token = readGatewayToken();
+      const wsUrl = toWsPodUrl(internalOrigin, {
+        model,
+        effort,
+        idleTimeout: env.WP_CODEX_ACP_IDLE_TIMEOUT,
+        maxSessionSec: env.WP_CODEX_ACP_MAX_SESSION_SEC,
+      });
+
+      const sock = createSocket(wsUrl, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'User-Agent': 'wp-codex-acp-bridge/1.0',
+        },
+        maxPayload: 32 * 1024 * 1024,
+      });
+      currentSock = sock;
+      ws = sock;
+      wsModel = model;
+      wsEffort = effort;
+      wsBoundUpstreamSessionId = null;
+      wsClosing = false;
+      wsReady = false;
+      wsInitialized = false;
+
+      try {
+        const openAndReady = new Promise((resolve, reject) => {
+          let opened = false;
+          const timer = setTimeout(() => {
+            if (readyWaiter && readyWaiter.sock === sock) readyWaiter = null;
+            reject(new Error('Timed out waiting for upstream ACP ready'));
+          }, readyTimeoutMs);
+          timer.unref?.();
+
+          readyWaiter = { sock, resolve, reject, timer };
+
+          sock.on('open', () => {
+            opened = true;
+          });
+
+          sock.on('message', raw => {
+            if (ws !== sock) return;
+            let frame;
+            try {
+              frame = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'));
+            } catch {
+              return;
+            }
+            if (!frame || typeof frame !== 'object') return;
+            if (frame.type === 'acp') {
+              handleUpstreamAcp(frame.payload, sock);
+            } else if (frame.type === 'mcp_request' && typeof frame.reqId === 'string') {
+              void handleReverseMcp(frame.reqId, frame.body);
+            }
+          });
+
+          sock.on('error', err => {
+            const msg = err?.statusCode ? `Upstream pod WS rejected (${err.statusCode})` : (err?.message || 'Upstream socket error');
+            const wrapped = new Error(msg);
+            if (err?.statusCode) wrapped.statusCode = err.statusCode;
+            log(msg);
+            if (ws === sock) {
+              ws = null;
+              wsModel = null;
+              wsEffort = null;
+              wsBoundUpstreamSessionId = null;
+              wsClosing = false;
+              wsReady = false;
+              wsInitialized = false;
+              failAllPending(wrapped);
+            } else if (!opened) {
+              reject(wrapped);
+            }
+          });
+
+          sock.on('close', (code, reason) => {
+            const detail = reason ? `${code}:${reason}` : String(code);
+            log(`upstream socket closed (${detail})`);
+            if (ws === sock) {
+              ws = null;
+              wsModel = null;
+              wsEffort = null;
+              wsBoundUpstreamSessionId = null;
+              wsClosing = false;
+              wsReady = false;
+              wsInitialized = false;
+              failAllPending(`Upstream socket closed (${detail})`);
+            }
+          });
+        });
+
+        await openAndReady;
+        if (aborted || closed || ws !== sock) throw makeCancelledError();
+
+        // Run upstream ACP initialize handshake without forwarding AionCore's local fs/terminal capabilities.
+        await callUpstream('initialize', {
+          protocolVersion: clientInitParams?.protocolVersion ?? 1,
+          clientCapabilities: {},
+          clientInfo: clientInitParams?.clientInfo ?? { name: 'wp-codex-acp-bridge', version: '1.0.0' },
+        });
+        if (aborted || closed || ws !== sock) throw makeCancelledError();
+
+        wsInitialized = true;
+      } catch (err) {
+        if (ws === sock) {
+          dropConnection(err, { terminate: true });
+        } else {
+          closeSocketSafe(sock, { terminate: true, reason: err?.message || 'connect_failed' });
+        }
+        throw err;
+      } finally {
+        if (currentSock === sock) currentSock = null;
+      }
+    };
+
+    const p = (async () => {
+      for (let attemptIdx = 0; ; attemptIdx++) {
+        try {
+          await connectOnce();
+          return;
+        } catch (err) {
+          if (err?.cancelled || aborted || closed) throw err?.cancelled ? err : makeCancelledError();
+          if (err?.statusCode === 429) {
+            if (attemptIdx < retryDelays.length) {
+              emitThoughtChunk(RETRY_429_THOUGHT_TEXT);
+              await abortableSleep(retryDelays[attemptIdx]);
+              continue;
+            }
+            const busyErr = new Error(BUSY_429_ERROR_MESSAGE);
+            busyErr.statusCode = 429;
+            busyErr.rpcError = { code: -32000, message: BUSY_429_ERROR_MESSAGE };
+            throw busyErr;
+          }
+          throw err;
+        }
+      }
+    })();
+
+    connectPromise = p;
+    activeConnect = attempt;
+    p.finally(() => {
+      if (connectPromise === p) connectPromise = null;
+      if (activeConnect === attempt) activeConnect = null;
+    }).catch(() => {});
+
+    return p;
+  }
+
+  async function ensureUpstreamSession(session) {
+    try {
+      if (!session.upstreamSessionId) {
+        const result = await callUpstream('session/new', {
+          cwd: workspaceRoot,
+          mcpServers: [],
+        });
+        const upstreamId = result?.sessionId;
+        if (typeof upstreamId !== 'string' || !upstreamId) {
+          throw new Error('Upstream session/new did not return a sessionId');
+        }
+        session.workspaceHintSent = false;
+        bindUpstreamSession(session, upstreamId);
+        wsBoundUpstreamSessionId = upstreamId;
+        return;
+      }
+
+      if (wsBoundUpstreamSessionId === session.upstreamSessionId) return;
+
+      try {
+        const result = await callUpstream('session/load', {
+          sessionId: session.upstreamSessionId,
+          cwd: workspaceRoot,
+          mcpServers: [],
+        });
+        const resolvedId = (typeof result?.sessionId === 'string' && result.sessionId) || session.upstreamSessionId;
+        if (resolvedId !== session.upstreamSessionId) {
+          bindUpstreamSession(session, resolvedId);
+        }
+        wsBoundUpstreamSessionId = session.upstreamSessionId;
+      } catch (err) {
+        if (!isSessionNotFoundError(err)) throw err;
+        log(`upstream session ${session.upstreamSessionId} not found; creating fresh upstream session`);
+        const fresh = await callUpstream('session/new', {
+          cwd: workspaceRoot,
+          mcpServers: [],
+        });
+        const upstreamId = fresh?.sessionId;
+        if (typeof upstreamId !== 'string' || !upstreamId) {
+          throw new Error('Upstream fallback session/new did not return a sessionId');
+        }
+        session.workspaceHintSent = false;
+        bindUpstreamSession(session, upstreamId);
+        wsBoundUpstreamSessionId = upstreamId;
+      }
+    } catch (err) {
+      dropConnection(err, { terminate: true });
+      throw err;
+    }
+  }
+
+  function applyConfigUpdate(session, configId, value) {
+    let changed = false;
+    if (configId === 'model') {
+      if (typeof value !== 'string' || !config.models.some(m => m.id === value)) {
+        const err = new Error(`Unsupported model: ${value}`);
+        err.rpcError = { code: -32602, message: err.message };
+        throw err;
+      }
+      if (session.model !== value) {
+        session.model = value;
+        changed = true;
+      }
+      currentModel = value;
+      return changed;
+    }
+    if (configId === 'reasoning_effort' || configId === 'thought_level' || configId === 'effort') {
+      if (typeof value !== 'string' || !ALLOWED_EFFORTS.has(value)) {
+        const err = new Error(`Unsupported reasoning effort: ${value}`);
+        err.rpcError = { code: -32602, message: err.message };
+        throw err;
+      }
+      if (session.effort !== value) {
+        session.effort = value;
+        changed = true;
+      }
+      currentEffort = value;
+      return changed;
+    }
+    const err = new Error(`Unsupported config option: ${configId}`);
+    err.rpcError = { code: -32602, message: err.message };
+    throw err;
+  }
+
+  async function handleClientRequest(msg) {
+    const { id, method, params = {} } = msg;
+
+    // 1. Answer initialize locally immediately — never occupy an upstream car on AionCore startup/probe.
+    if (method === 'initialize') {
+      clientInitParams = params;
+      emit({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            promptCapabilities: { image: true },
+            mcpCapabilities: { http: true },
+          },
+          agentInfo: { name: 'wp-codex-acp', version: '1.0.0' },
+        },
+      });
+      return;
+    }
+
+    if (method === 'authenticate') {
+      emit({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
+
+    // 2. Answer session/new locally — AionCore runs initialize + session/new during custom agent probe.
+    if (method === 'session/new') {
+      const hintModel = params?._meta?.model || params?.model;
+      const hintEffort = params?._meta?.reasoning_effort || params?._meta?.effort || params?.reasoning_effort;
+      const model = resolveModel(hintModel, config.defaultModel);
+      const effort = resolveEffort(hintEffort, config.defaultEffort);
+      const localId = `local:${crypto.randomUUID()}`;
+      const session = {
+        localId,
+        upstreamSessionId: null,
+        model,
+        effort,
+        workspaceHintSent: false,
+      };
+      sessions.set(localId, session);
+      activeLocalId = localId;
+      currentModel = model;
+      currentEffort = effort;
+      emit({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          sessionId: localId,
+          configOptions: buildConfigOptions(model, effort),
+          models: buildModelsMeta(model),
+        },
+      });
+      return;
+    }
+
+    // 3. Answer session/load locally without opening upstream WS until session/prompt.
+    if (method === 'session/load') {
+      const incomingId = params?.sessionId;
+      if (typeof incomingId !== 'string' || !incomingId) {
+        const err = new Error('Missing required parameter: sessionId');
+        err.rpcError = { code: -32602, message: err.message };
+        throw err;
+      }
+      const session = getOrRestoreSession(incomingId, { createIfMissing: true });
+      activeLocalId = session.localId;
+      currentModel = session.model;
+      currentEffort = session.effort;
+      emit({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          sessionId: session.localId,
+          configOptions: buildConfigOptions(session.model, session.effort),
+          models: buildModelsMeta(session.model),
+        },
+      });
+      return;
+    }
+
+    // 4. Answer session/set_config_option locally; if an idle upstream WS is open and config changed, close it so next prompt reconnects cleanly.
+    if (method === 'session/set_config_option') {
+      const configId = params?.configId;
+      const value = params?.value;
+      const session = getOrRestoreSession(params?.sessionId || activeLocalId, { createIfMissing: true });
+      activeLocalId = session.localId;
+      const changed = applyConfigUpdate(session, configId, value);
+      if (changed) {
+        if (session.upstreamSessionId) persistSession(session);
+        if (ws && ws.readyState === WS_OPEN) {
+          if (!promptInFlight) {
+            dropConnection('config_changed');
+          } else {
+            reconnectForConfig = true;
+          }
+        }
+      }
+      emit({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          configOptions: buildConfigOptions(session.model, session.effort),
+          models: buildModelsMeta(session.model),
+        },
+      });
+      return;
+    }
+
+    // Legacy set_model alias
+    if (method === 'session/set_model') {
+      const modelId = params?.modelId || params?.model;
+      const session = getOrRestoreSession(params?.sessionId || activeLocalId, { createIfMissing: true });
+      activeLocalId = session.localId;
+      const changed = applyConfigUpdate(session, 'model', modelId);
+      if (changed) {
+        if (session.upstreamSessionId) persistSession(session);
+        if (ws && ws.readyState === WS_OPEN) {
+          if (!promptInFlight) {
+            dropConnection('config_changed');
+          } else {
+            reconnectForConfig = true;
+          }
+        }
+      }
+      emit({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          modelId: session.model,
+          configOptions: buildConfigOptions(session.model, session.effort),
+          models: buildModelsMeta(session.model),
+        },
+      });
+      return;
+    }
+
+    // Handle session/set_mode locally without opening an upstream WS.
+    if (method === 'session/set_mode') {
+      const session = getOrRestoreSession(params?.sessionId || activeLocalId, { createIfMissing: true });
+      activeLocalId = session.localId;
+      const modeId = typeof params?.modeId === 'string' && params.modeId
+        ? params.modeId
+        : (typeof params?.mode === 'string' && params.mode ? params.mode : (session.mode || 'default'));
+      session.mode = modeId;
+      emit({
+        jsonrpc: '2.0',
+        id,
+        result: { modeId },
+      });
+      return;
+    }
+
+    // 5. session/prompt — THE trigger that lazily opens the upstream pod WS and creates/loads the upstream session!
+    if (method === 'session/prompt') {
+      const session = getOrRestoreSession(params?.sessionId || activeLocalId, { createIfMissing: true });
+      activeLocalId = session.localId;
+      currentModel = session.model;
+      currentEffort = session.effort;
+
+      if (reconnectForConfig && ws) {
+        reconnectForConfig = false;
+        dropConnection('apply_config_update');
+      }
+
+      promptInFlight = true;
+      promptSentToUpstream = false;
+      promptCancelled = false;
+      try {
+        await ensureConnected(session.model, session.effort);
+        if (promptCancelled) {
+          emit({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', sessionId: session.localId } });
+          return;
+        }
+        await ensureUpstreamSession(session);
+        if (promptCancelled) {
+          emit({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', sessionId: session.localId } });
+          return;
+        }
+
+        const forwardParams = {
+          ...params,
+          sessionId: session.upstreamSessionId,
+        };
+        if (!session.workspaceHintSent) {
+          forwardParams.prompt = prependWorkspaceNotice(forwardParams.prompt);
+          session.workspaceHintSent = true;
+          persistSession(session);
+        }
+
+        promptSentToUpstream = true;
+        const result = await callUpstream('session/prompt', forwardParams);
+        const outResult = result && typeof result === 'object' && typeof result.sessionId === 'string'
+          ? { ...result, sessionId: session.localId }
+          : result;
+        emit({ jsonrpc: '2.0', id, result: outResult });
+      } catch (err) {
+        if (err?.cancelled || promptCancelled) {
+          emit({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', sessionId: session.localId } });
+          return;
+        }
+        throw err;
+      } finally {
+        promptInFlight = false;
+        promptSentToUpstream = false;
+        promptCancelled = false;
+      }
+      return;
+    }
+
+    if (method === 'session/cancel') {
+      handleCancel(params);
+      if (id !== undefined) emit({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
+
+    // Forward any other ACP request upstream once connected.
+    await ensureConnected(currentModel, currentEffort);
+    const result = await callUpstream(method, translateOutboundParams(params));
+    emit({ jsonrpc: '2.0', id, result });
+  }
+
+  function handleCancel(params) {
+    if (promptInFlight && !promptSentToUpstream) {
+      promptCancelled = true;
+    }
+    if (activeConnect) {
+      activeConnect.abort('Cancelled by client');
+      return;
+    }
+    if (ws && ws.readyState === WS_OPEN) {
+      try {
+        sendWsFrame({
+          type: 'acp',
+          payload: { jsonrpc: '2.0', method: 'session/cancel', params: translateOutboundParams(params) },
+        });
+      } catch {}
+    }
+  }
+
+  async function handleClientLine(line) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+
+    // Client response to an upstream server-initiated request
+    if (Object.hasOwn(msg, 'id') && !msg.method) {
+      if (ws && ws.readyState === WS_OPEN) {
+        try { sendWsFrame({ type: 'acp', payload: msg }); } catch {}
+      }
+      return;
+    }
+
+    // Client notification without id (e.g. session/cancel)
+    if (!Object.hasOwn(msg, 'id') || msg.id === undefined) {
+      if (msg.method === 'session/cancel') {
+        handleCancel(msg.params);
+        return;
+      }
+      if (ws && ws.readyState === WS_OPEN) {
+        const forwarded = msg.params ? { ...msg, params: translateOutboundParams(msg.params) } : msg;
+        try { sendWsFrame({ type: 'acp', payload: forwarded }); } catch {}
+      }
+      return;
+    }
+
+    try {
+      await handleClientRequest(msg);
+    } catch (err) {
+      emit({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: err?.rpcError || {
+          code: -32000,
+          message: err?.message || 'Bridge request failed',
+        },
+      });
+    }
+  }
+
+  function close() {
+    closed = true;
+    if (activeConnect) activeConnect.abort('bridge_shutdown');
+    dropConnection('bridge_shutdown', { terminate: true });
+  }
+
+  return {
+    handleClientLine,
+    close,
+    getState: () => {
+      const active = activeLocalId ? sessions.get(activeLocalId) : null;
+      return {
+        currentModel,
+        currentEffort,
+        activeSessionId: activeLocalId,
+        upstreamSessionId: active?.upstreamSessionId || null,
+        connected: Boolean(ws && ws.readyState === WS_OPEN && wsReady && wsInitialized),
+        ready: wsReady,
+        initialized: wsInitialized,
+      };
+    },
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const bridge = createCodexAcpBridge();
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', line => {
+    void bridge.handleClientLine(line);
+  });
+  rl.on('close', () => {
+    bridge.close();
+    process.exit(0);
+  });
+  process.once('SIGTERM', () => {
+    bridge.close();
+    process.exit(0);
+  });
+  process.once('SIGINT', () => {
+    bridge.close();
+    process.exit(0);
+  });
+}

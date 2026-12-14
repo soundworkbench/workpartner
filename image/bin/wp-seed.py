@@ -9,13 +9,12 @@ import json, os, sys, time, tomllib, urllib.request
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:25808'
 ORDER = ('codex', 'claude')  # 显示顺序；第一个是默认
-FIRST_RUN = '/data/.wp-seed-v2'
-EFFORTS = {'low', 'medium', 'high'}
+FIRST_RUN = os.environ.get('WP_SEED_FIRST_RUN', '/data/.wp-seed-v2')
 
 
 def canonical_effort(value):
     value = 'high' if value in ('xhigh', 'max') else value
-    return value if value in EFFORTS else None
+    return value if value in ('low', 'medium', 'high') else None
 
 
 def call(method, path, body=None, base=BASE, headers=None):
@@ -29,15 +28,143 @@ def call(method, path, body=None, base=BASE, headers=None):
     return data.get('data', data) if isinstance(data, dict) and 'success' in data else data
 
 
-def bare():
+def bare(base=BASE):
     """返回 {后端: 助手}，只含已检测到的 Codex、Claude Code 对应的“裸”助手。"""
-    agents = {a['id']: a.get('backend') for a in call('GET', '/api/agents/management') if a.get('installed')}
+    agents = {a['id']: a.get('backend') for a in call('GET', '/api/agents/management', base=base) if a.get('installed')}
     out = {}
-    for a in call('GET', '/api/assistants'):
+    for a in call('GET', '/api/assistants', base=base):
         backend = agents.get(a.get('agent_id'))
         if a.get('source') == 'generated' and backend in ORDER:
             out.setdefault(backend, a)
     return out
+
+
+def codex_acp_bridge_path():
+    return '/opt/workpartner/bin/wp-codex-acp-bridge.mjs'
+
+
+def codex_acp_spec():
+    return {
+        'name': 'ChatGPT',
+        'command': 'node',
+        'args': [codex_acp_bridge_path()],
+        'env': [],
+        'icon': '/assets/wp-agents/chatgpt.svg',
+    }
+
+
+def is_codex_acp_agent(agent):
+    if not isinstance(agent, dict):
+        return False
+    bridge = codex_acp_bridge_path()
+    args = agent.get('args')
+    if isinstance(args, list) and any(bridge in str(x) for x in args):
+        return True
+    if bridge in str(agent.get('command') or ''):
+        return True
+    for nested_key in ('config', 'custom_config'):
+        cfg = agent.get(nested_key)
+        if isinstance(cfg, dict):
+            nested_args = cfg.get('args')
+            if isinstance(nested_args, list) and any(bridge in str(x) for x in nested_args):
+                return True
+            if bridge in str(cfg.get('command') or ''):
+                return True
+    return False
+
+
+def codex_acp_drifted(agent):
+    spec = codex_acp_spec()
+    if agent.get('name') != spec['name']:
+        return True
+    if agent.get('command') is not None and agent.get('command') != spec['command']:
+        return True
+    if agent.get('args') is not None and list(agent.get('args')) != spec['args']:
+        return True
+    if agent.get('env') is not None and (not isinstance(agent.get('env'), list) or list(agent.get('env')) != spec['env']):
+        return True
+    icon = agent.get('icon') if 'icon' in agent else agent.get('avatar')
+    if icon is not None and icon != spec['icon']:
+        return True
+    return False
+
+
+def find_codex_acp_agent(agents):
+    for agent in agents or []:
+        if is_codex_acp_agent(agent):
+            return agent
+    return None
+
+
+def find_assistant_for_agent(assistants, agent_id):
+    for item in assistants or []:
+        if item.get('agent_id') == agent_id:
+            return item
+    for item in assistants or []:
+        if item.get('id') in (agent_id, f'bare:{agent_id}'):
+            return item
+    return None
+
+
+def parse_codex_acp_config():
+    raw = os.environ.get('WP_CODEX_ACP_CONFIG') or ''
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+def sync_codex_acp(base=BASE, wait_attempts=15, poll_interval=1.0):
+    agents = call('GET', '/api/agents/management', base=base) or []
+    existing = find_codex_acp_agent(agents)
+    enabled = os.environ.get('WP_CODEX_ACP_ENABLED') == '1'
+    if not enabled:
+        if existing and existing.get('enabled') is not False:
+            call('PATCH', f"/api/agents/{existing['id']}/enabled", {'enabled': False}, base=base)
+        return None, None
+
+    spec = codex_acp_spec()
+    if existing is None:
+        created = call('POST', '/api/agents/custom', spec, base=base)
+        agent_id = created.get('id') if isinstance(created, dict) else None
+        agent_backend = created.get('backend') if isinstance(created, dict) else None
+        if not agent_id:
+            refreshed = find_codex_acp_agent(call('GET', '/api/agents/management', base=base) or [])
+            agent_id = refreshed.get('id') if refreshed else None
+            agent_backend = refreshed.get('backend') if refreshed else None
+        if not agent_id:
+            raise RuntimeError('POST /api/agents/custom did not return an agent id')
+        if not isinstance(created, dict) or created.get('enabled') is not True:
+            call('PATCH', f'/api/agents/{agent_id}/enabled', {'enabled': True}, base=base)
+    else:
+        agent_id = existing['id']
+        agent_backend = existing.get('backend')
+        if codex_acp_drifted(existing):
+            call('PUT', f'/api/agents/custom/{agent_id}', spec, base=base)
+        if existing.get('enabled') is not True:
+            call('PATCH', f'/api/agents/{agent_id}/enabled', {'enabled': True}, base=base)
+
+    assistant = None
+    attempts = max(1, int(wait_attempts))
+    for idx in range(attempts):
+        assistant = find_assistant_for_agent(call('GET', '/api/assistants', base=base) or [], agent_id)
+        if assistant is not None:
+            break
+        if idx + 1 < attempts:
+            time.sleep(poll_interval)
+    if assistant is None:
+        raise RuntimeError(f'Timed out waiting for generated assistant for {agent_id}')
+
+    cfg = parse_codex_acp_config()
+    client_cfg = dict(cfg)
+    client_cfg['enabled'] = True
+    client_cfg['agentId'] = agent_id
+    client_cfg['assistantId'] = assistant['id']
+    client_cfg['backend'] = assistant.get('backend') or agent_backend or 'custom'
+    return assistant, client_cfg
 
 
 def model_names(model_id):
@@ -143,12 +270,24 @@ def engine_models():
 
 
 # 后端启动时检测 PATH 上的 codex、claude；等两者都出现（最多约 30 秒）。
-for _ in range(30):
-    found = bare()
+for _idx in range(max(1, int(os.environ.get('WP_SEED_WAIT_ATTEMPTS', '30')))):
+    found = bare(base=BASE)
     if len(found) == len(ORDER):
         break
-    time.sleep(1)
-if not found:
+    if _idx + 1 < max(1, int(os.environ.get('WP_SEED_WAIT_ATTEMPTS', '30'))):
+        time.sleep(float(os.environ.get('WP_SEED_POLL_INTERVAL', '1')))
+
+custom_assistant, codex_acp_client = None, None
+try:
+    custom_assistant, codex_acp_client = sync_codex_acp(
+        base=BASE,
+        wait_attempts=min(max(1, int(os.environ.get('WP_SEED_WAIT_ATTEMPTS', '30'))), 15),
+        poll_interval=float(os.environ.get('WP_SEED_POLL_INTERVAL', '1')),
+    )
+except Exception as e:
+    print(f'同步 ChatGPT ACP 自定义助手失败（{type(e).__name__}: {e}），继续启动', file=sys.stderr)
+
+if not found and not custom_assistant:
     sys.exit('找不到 Codex 和 Claude Code 助手')
 models = key_models()
 config = json.loads(os.environ.get('WORKPARTNER_MODEL_CONFIG') or '{}')
@@ -156,16 +295,19 @@ for backend in ORDER:
     if backend in found and not backend_allowed(backend, models, config):
         found.pop(backend)
         print(f'目录或模型钥匙没有可用 {backend} 模型，助手关闭')
-keep = [found[b]['id'] for b in ORDER if b in found]
+if custom_assistant:
+    keep = [custom_assistant['id']] + [found[b]['id'] for b in ORDER if b in found and b != 'codex']
+else:
+    keep = [found[b]['id'] for b in ORDER if b in found]
 
-for a in call('GET', '/api/assistants'):
+for a in call('GET', '/api/assistants', base=BASE):
     want = a['id'] in keep
     state = {'enabled': want}
     if want:
         state['sort_order'] = -10 + keep.index(a['id'])
     if a.get('enabled') != want or (want and a.get('sort_order') != state['sort_order']):
-        call('PATCH', f"/api/assistants/{a['id']}/state", state)
-client = call('GET', '/api/settings/client') or {}
+        call('PATCH', f"/api/assistants/{a['id']}/state", state, base=BASE)
+client = call('GET', '/api/settings/client', base=BASE) or {}
 update = {'assistants.enabledOrder': keep}
 if os.environ.get('WORKPARTNER_MODEL_CONFIG'):
     update['wp.modelConfig'] = config
@@ -173,12 +315,13 @@ if os.environ.get('WORKPARTNER_MODEL_CONFIG'):
 update['wp.models'] = models
 update['wp.effort'] = engine_efforts()
 update['wp.engineModels'] = engine_models()
+update['wp.codexAcp'] = codex_acp_client
 first = not os.path.exists(FIRST_RUN)
 if first or client.get('guid.lastAssistantId') not in keep:
     update['guid.lastAssistantId'] = keep[0] if keep else None
 if first:
-    call('PATCH', '/api/settings', {'language': os.environ.get('PARTNER_DEFAULT_LANGUAGE', 'zh-CN')})
-call('PUT', '/api/settings/client', update)
+    call('PATCH', '/api/settings', {'language': os.environ.get('PARTNER_DEFAULT_LANGUAGE', 'zh-CN')}, base=BASE)
+call('PUT', '/api/settings/client', update, base=BASE)
 if first:
     open(FIRST_RUN, 'w').close()
 print('助手：' + '、'.join(keep) + f"；默认 {update.get('guid.lastAssistantId', client.get('guid.lastAssistantId'))}")

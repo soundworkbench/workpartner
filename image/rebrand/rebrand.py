@@ -487,10 +487,14 @@ cp('icon-512.png', 'pwa/icon-512.png')
 cp('icon-192.png', 'pwa/icon-192.png')
 cp('apple-touch-icon.png', 'pwa/icon-180.png')
 cp('favicon.svg', 'favicon.svg')
-# 助手图标（ChatGPT、Claude）放 assets/ 下（AionUi 只把 /api/、/assets/ 开头的头像当图片），wp-overlay.js 把界面上原来的 Codex、Claude Code 图标换成这两个
+# 助手图标（ChatGPT、Claude、Gemini）放 assets/ 下（AionUi 只把 /api/、/assets/ 开头的头像当图片），wp-overlay.js 把界面上原来的 Codex、Claude Code 图标换成这些
 os.makedirs(os.path.join(dst, 'assets', 'wp-agents'))
 for _f in ('chatgpt.svg', 'claude.svg'):
     cp(os.path.join('agents', _f), os.path.join('assets', 'wp-agents', _f))
+_brand_gemini = os.path.join(brand, 'agents', 'gemini.svg')
+_fallback_gemini = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'gemini.svg')
+shutil.copyfile(_brand_gemini if os.path.exists(_brand_gemini) else _fallback_gemini,
+                os.path.join(dst, 'assets', 'wp-agents', 'gemini.svg'))
 
 # Organization-owned graphics implement the small host/set/destroy interface used by the overlay.
 pet_js = Path(brand, 'wp-pet.js').read_text()
