@@ -89,7 +89,8 @@ def processes(proc):
         fields = stat[close + 2:].split()
         table[int(entry.name)] = {
             'pid': int(entry.name), 'comm': stat[stat.index('(') + 1:close],
-            'ppid': int(fields[1]), 'state': fields[0], 'argv0': os.path.basename(argv0), 'rss': rss}
+            'ppid': int(fields[1]), 'state': fields[0], 'argv0': os.path.basename(argv0), 'rss': rss,
+            'starttime': int(fields[19]) if len(fields) > 19 else None}
     return table
 
 
@@ -150,6 +151,7 @@ def largest_tool(table):
 def _terminate_web_backend(web_procs, table, proc, wait=WEB_TERM_WAIT_SECONDS):
     """Send SIGTERM (escalating to SIGKILL if needed) to the managed web backend."""
     web_pids = {p['pid'] for p in web_procs}
+    expected_starts = {p['pid']: p.get('starttime') for p in web_procs}
     roots = []
     for process in web_procs:
         ancestors = _ancestry(process['pid'], table)[1:]
@@ -158,6 +160,7 @@ def _terminate_web_backend(web_procs, table, proc, wait=WEB_TERM_WAIT_SECONDS):
 
     my_pgrp = os.getpgrp()
     group_targets = []
+    group_members = {}
     covered_pids = set()
     for root_pid in roots:
         try:
@@ -166,39 +169,68 @@ def _terminate_web_backend(web_procs, table, proc, wait=WEB_TERM_WAIT_SECONDS):
             pgid = None
         if pgid == root_pid and pgid != my_pgrp:
             group_targets.append(root_pid)
+            members = {root_pid}
+            covered_pids.add(root_pid)
             for process in web_procs:
-                if any(node['pid'] == root_pid for node in _ancestry(process['pid'], table)):
-                    covered_pids.add(process['pid'])
+                pid = process['pid']
+                if pid == root_pid:
+                    continue
+                if not any(node['pid'] == root_pid for node in _ancestry(pid, table)):
+                    continue
+                try:
+                    proc_pgid = os.getpgid(pid)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc_pgid = None
+                if proc_pgid == pgid:
+                    covered_pids.add(pid)
+                    members.add(pid)
+            group_members[root_pid] = members
 
-    # Signal non-grouped web processes directly (e.g. children first, then parent).
+    # Processes outside any root's process group (e.g. aioncore in its own pgrp) are signaled directly.
     direct_targets = [
         p['pid'] for p in sorted(web_procs, key=lambda item: item['pid'] in roots)
         if p['pid'] not in covered_pids
     ]
 
-    def send_all(sig):
+    def send_all(sig, only_pids=None):
         sent = False
-        for pgid in group_targets:
-            try:
-                os.killpg(pgid, sig)
-                sent = True
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
         for pid in direct_targets:
+            if only_pids is not None and pid not in only_pids:
+                continue
             try:
                 os.kill(pid, sig)
                 sent = True
             except (ProcessLookupError, PermissionError, OSError):
                 pass
+        for pgid in group_targets:
+            if only_pids is not None and not (group_members.get(pgid, set()) & only_pids):
+                continue
+            try:
+                os.killpg(pgid, sig)
+                sent = True
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
         return sent
+
+    def alive_web_pids():
+        current = processes(proc)
+        still = []
+        for pid in web_pids:
+            item = current.get(pid)
+            if item is None or item.get('state') == 'Z' or not web_service(item):
+                continue
+            expected_start = expected_starts.get(pid)
+            if expected_start is not None and item.get('starttime') != expected_start:
+                continue
+            still.append(pid)
+        return still
 
     if not send_all(signal.SIGTERM):
         return None
 
     deadline = time.monotonic() + max(0.0, wait)
     while True:
-        current = processes(proc)
-        alive = [pid for pid in web_pids if pid in current and current[pid].get('state') != 'Z']
+        alive = alive_web_pids()
         if not alive:
             return 'SIGTERM'
         remaining = deadline - time.monotonic()
@@ -206,7 +238,7 @@ def _terminate_web_backend(web_procs, table, proc, wait=WEB_TERM_WAIT_SECONDS):
             break
         time.sleep(min(0.1, remaining))
 
-    send_all(signal.SIGKILL)
+    send_all(signal.SIGKILL, only_pids=set(alive))
     return 'SIGTERM->SIGKILL'
 
 

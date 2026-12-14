@@ -517,6 +517,87 @@ class SleepManagerTest(unittest.TestCase):
             self.assertTrue(manager.ensure_web_running(now=101.5))
             self.assertEqual(len(launched), 1)
 
+    def test_stop_web_cleans_up_aioncore_in_separate_process_group_and_respects_starttime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc_dir = root / "proc"
+            proc_dir.mkdir()
+            child_script = root / "stuck_aioncore.py"
+            child_script.write_text(
+                "import os, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "print(os.getpid(), flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            wrapper = root / "web_split_pgrp.py"
+            wrapper.write_text(
+                "import os, subprocess, sys, time\n"
+                "py = os.environ['HOLD_PYTHON']\n"
+                "child = subprocess.Popen(['aioncore', sys.argv[1]], executable=py,\n"
+                "                         env=os.environ, stdout=subprocess.PIPE, text=True,\n"
+                "                         start_new_session=True)\n"
+                "child_pid = int(child.stdout.readline())\n"
+                "print(os.getpid(), child_pid, flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            web_root = subprocess.Popen(
+                ["aionui-web", str(wrapper), str(child_script)],
+                executable=sys.executable,
+                env={**os.environ, "HOLD_PYTHON": sys.executable},
+                stdout=subprocess.PIPE, text=True, start_new_session=True,
+            )
+            root_pid, child_pid = map(int, web_root.stdout.readline().split())
+
+            def cleanup():
+                for pid in (child_pid, root_pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if web_root.poll() is None:
+                    web_root.wait(timeout=3)
+                web_root.stdout.close()
+
+            self.addCleanup(cleanup)
+            self.assertEqual(os.getpgid(root_pid), root_pid)
+            self.assertEqual(os.getpgid(child_pid), child_pid)
+            self.assertNotEqual(os.getpgid(child_pid), root_pid)
+            os.symlink(f"/proc/{root_pid}", proc_dir / str(root_pid))
+            os.symlink(f"/proc/{child_pid}", proc_dir / str(child_pid))
+
+            manager = sleep.SleepManager(sleep.Config(1, 60, 30, 25808), proc=proc_dir)
+            manager.web = web_root
+            stderr = io.StringIO()
+            with patch.object(sys, "stderr", stderr):
+                manager._stop_web(leftover_wait=0.2)
+            self.assertEqual(web_root.wait(timeout=3), -signal.SIGTERM)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            self.assertIn("SIGTERM->SIGKILL", stderr.getvalue())
+
+        # Starttime mismatch (PID reuse) must never signal the new process.
+        manager2 = sleep.SleepManager(sleep.Config(1, 60, 30, 25808))
+        manager2.web = type("FakeWeb", (), {"pid": 100, "poll": lambda self: None})()
+        manager2._stop_one = lambda _proc: None
+        before = {
+            100: {"pid": 100, "ppid": 1, "comm": "aionui-web", "argv0": "aionui-web", "state": "S", "starttime": 50, "cmdline": "aionui-web"},
+            500: {"pid": 500, "ppid": 100, "comm": "aioncore", "argv0": "aioncore", "state": "S", "starttime": 100, "cmdline": "aioncore"},
+        }
+        after = {
+            500: {"pid": 500, "ppid": 1, "comm": "aioncore", "argv0": "aioncore", "state": "S", "starttime": 200, "cmdline": "aioncore"},
+        }
+        with patch.object(sleep, "processes", side_effect=[before, after]), \
+                patch.object(sleep.os, "kill") as kill_mock:
+            manager2._stop_web(leftover_wait=0.1)
+        kill_mock.assert_not_called()
+
 
 class ProbeTest(unittest.TestCase):
     def test_probe_detects_bridge_cron_and_latest_activity(self):

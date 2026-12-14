@@ -228,6 +228,73 @@ class MemoryWatchdogTest(unittest.TestCase):
         self.assertIsNotNone(line)
         self.assertIn('OOM兜底', line)
 
+    def test_oom_fallback_kills_aioncore_in_separate_process_group(self):
+        # Mirror production layout: aionui-web and its child aioncore each own a distinct pgrp,
+        # and a stuck aioncore ignores SIGTERM so killpg(aionui-web) alone would leave an orphan.
+        child_script = self.root / 'stuck_aioncore.py'
+        child_script.write_text(
+            'import os, signal, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'block = bytearray(64 * 2 ** 20)\n'
+            'for i in range(0, len(block), 4096): block[i] = 1\n'
+            'print(os.getpid(), flush=True)\n'
+            'time.sleep(60)\n'
+        )
+        wrapper = self.root / 'web_split_pgrp.py'
+        wrapper.write_text(
+            'import os, subprocess, sys, time\n'
+            'py = os.environ["HOLD_PYTHON"]\n'
+            'child = subprocess.Popen(["aioncore", sys.argv[1]], executable=py,\n'
+            '                         env=os.environ, stdout=subprocess.PIPE, text=True,\n'
+            '                         start_new_session=True)\n'
+            'child_pid = int(child.stdout.readline())\n'
+            'print(os.getpid(), child_pid, flush=True)\n'
+            'time.sleep(60)\n'
+        )
+        web_root = subprocess.Popen(['aionui-web', str(wrapper), str(child_script)], executable=sys.executable,
+                                    env={**os.environ, 'HOLD_PYTHON': sys.executable},
+                                    stdout=subprocess.PIPE, text=True, start_new_session=True)
+        root_pid, child_pid = map(int, web_root.stdout.readline().split())
+
+        def cleanup():
+            for pid in (child_pid, root_pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if web_root.poll() is None:
+                web_root.wait(timeout=3)
+            web_root.stdout.close()
+
+        self.addCleanup(cleanup)
+        self.assertEqual(os.getpgid(root_pid), root_pid)
+        self.assertEqual(os.getpgid(child_pid), child_pid)
+        self.assertNotEqual(os.getpgid(child_pid), root_pid)
+        os.symlink(f'/proc/{root_pid}', self.proc / str(root_pid))
+        os.symlink(f'/proc/{child_pid}', self.proc / str(child_pid))
+        bridge = self.hold(16, 'cc-connect')
+
+        state = watchdog.WatchdogState()
+        self.usage(170 * MIB, limit=180 * MIB)
+        env = {'WP_SLEEP_ENABLED': '1', 'WP_WATCHDOG_WEB_TERM_WAIT_SECONDS': '0.2'}
+        with patch.dict(os.environ, env, clear=False):
+            self.assertIsNone(watchdog.check(self.cgroup, self.proc, state=state, now=1.0))
+            self.assertIsNone(watchdog.check(self.cgroup, self.proc, state=state, now=1.2))
+            line = watchdog.check(self.cgroup, self.proc, state=state, now=1.4)
+        self.assertEqual(web_root.wait(timeout=3), -signal.SIGTERM)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        self.assertIsNone(bridge.poll())
+        self.assertIsNotNone(line)
+        self.assertIn('SIGTERM->SIGKILL', line)
+
     def test_oom_fallback_guardrails(self):
         # 1. Disabled when WP_SLEEP_ENABLED != '1'.
         self.fake(10, 'aionui-web', 1, 'aionui-web', 100)

@@ -564,8 +564,79 @@ class SleepManager:
             try: process.wait(timeout=1)
             except subprocess.TimeoutExpired: pass
 
+    def _alive_leftovers(self, leftovers: list[tuple[int, int | None]]) -> list[tuple[int, int | None]]:
+        if not leftovers:
+            return []
+        current = processes(self.proc)
+        still_alive: list[tuple[int, int | None]] = []
+        for pid, expected_start in leftovers:
+            item = current.get(pid)
+            if item is None or item.get("state") == "Z":
+                continue
+            if not _is_web_backend_binary(item):
+                continue
+            if expected_start is not None and item.get("starttime") != expected_start:
+                continue
+            still_alive.append((pid, expected_start))
+        return still_alive
+
+    def _stop_web(self, table: dict[int, dict[str, Any]] | None = None, leftover_wait: float = 2.0):
+        """停止受管网页后台；若独立进程组的 aioncore 仍存活，补发 SIGTERM/SIGKILL 防锁库。"""
+        if self.web is None:
+            return
+        web_pid = self.web.pid
+        proc_table = processes(self.proc) if table is None else table
+        leftovers = [
+            (item["pid"], item.get("starttime"))
+            for item in web_backend_processes(proc_table, web_pid=web_pid)
+            if item["pid"] != web_pid
+        ]
+        self._stop_one(self.web)
+        alive = self._alive_leftovers(leftovers)
+        if not alive:
+            return
+        initial_pids = [pid for pid, _ in alive]
+        for pid, _ in alive:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + max(0.0, leftover_wait)
+        while True:
+            alive = self._alive_leftovers(alive)
+            if not alive:
+                pids_text = ",".join(str(p) for p in initial_pids)
+                print(
+                    f"网页内存自恢复：已清理独立进程组残留网页后端（pid {pids_text}，信号 SIGTERM）",
+                    file=sys.stderr, flush=True,
+                )
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.1, remaining))
+        killed_pids = []
+        for pid, _ in alive:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed_pids.append(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if killed_pids:
+            kill_deadline = time.monotonic() + 0.5
+            while time.monotonic() < kill_deadline:
+                if not self._alive_leftovers(alive):
+                    break
+                time.sleep(0.05)
+            pids_text = ",".join(str(p) for p in killed_pids)
+            print(
+                f"网页内存自恢复：已强制清理独立进程组残留网页后端（pid {pids_text}，信号 SIGTERM->SIGKILL）",
+                file=sys.stderr, flush=True,
+            )
+
     def stop_services(self):
-        self._stop_one(self.web); self._stop_one(self.preview)
+        self._stop_web()
+        self._stop_one(self.preview)
         self.web = self.preview = None
         self._reset_web_memory_state()
 
@@ -720,7 +791,7 @@ class SleepManager:
                 self._reset_web_memory_state()
                 return False
             prev_recycle_at = self._last_web_recycle_at
-            self._stop_one(self.web)
+            self._stop_web(table=table)
             self.web = None
             self._restart_delay = 1.0
             self._restart_at = 0.0
