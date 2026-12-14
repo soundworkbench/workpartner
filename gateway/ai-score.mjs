@@ -3,13 +3,14 @@ import path from 'node:path';
 import { aiScoreEnabledFor } from './organization/resolve.mjs';
 import { renderAiScorePage } from './ai-score-page.mjs';
 import { aiScoreClient } from './ai-score-client.mjs';
+import { jsonResponse } from './compress.mjs';
 
 const PAGE = '/_wp/ai-score', API = '/_wp/api/ai-score';
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/, DATE = /^\d{4}-\d{2}-\d{2}$/;
 const validDate = value => typeof value === 'string' && DATE.test(value) && (() => { const d = new Date(`${value}T00:00:00Z`); return d.toISOString().slice(0, 10) === value; })();
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
-const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(body)); };
+const json = (req, res, status, body) => { jsonResponse(req, res, status, body, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); return true; };
 async function readJson(req, limit = 262144) {
   const chunks = []; let size = 0;
   for await (const chunk of req) { const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)); size += part.length; if (size > limit) throw fail(413, '请求过大'); chunks.push(part); }
@@ -141,7 +142,7 @@ export function createAiScore({ organization, organizationData = () => organizat
         return { ...rowInput, total, level: rowInput.level || scoreLevel(total), levelLabel: rowInput.levelLabel || rowInput.level || scoreLevel(total), receivedAt: new Date(now()).toISOString(), audit };
       });
       const state = load(user); for (const row of rows) state.records = state.records.filter(r => r.date !== row.date).concat(row);
-      save(user, state); return json(res, 200, { ok: true, saved: rows.length, dates: rows.map(row => row.date) });
+      save(user, state); return json(req, res, 200, { ok: true, saved: rows.length, dates: rows.map(row => row.date) });
     });
   }
   async function handle(req, res, url) {
@@ -151,10 +152,10 @@ export function createAiScore({ organization, organizationData = () => organizat
       const user = (authenticate || sessionAuthenticate)(req), session = sessionAuthenticate(req);
       if (url.pathname === PAGE) { if (req.method !== 'GET') throw fail(405, '方法不支持'); if (!user && !session) { res.writeHead(302, { location: '/_wp/login?next=%2F_wp%2Fai-score', 'cache-control': 'no-store' }); res.end(); return true; } if (!user || !enabled(user)) { const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'"; res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': csp, 'x-content-type-options': 'nosniff' }); res.end('<!doctype html><meta charset="utf-8"><title>我的 AI 评分</title><main style="font:16px system-ui;text-align:center;margin:20vh auto">当前账号尚未开通 AI 评分。<br><a class="refresh" href="/_wp/ai-score">刷新</a></main>'); return true; } const embed = url.searchParams.get('embed') === '1' || url.searchParams.get('_wp_embed') === '1'; const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'"; res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': csp, 'x-content-type-options': 'nosniff' }); res.end(renderAiScorePage(view(user), { embed })); return true; }
       if (!user) throw fail(session ? 403 : 401, session ? '评分功能未启用' : '请先登录'); if (!enabled(user)) throw fail(403, '评分功能未启用');
-      if (url.pathname === API + '/me' && req.method === 'GET') return json(res, 200, { ...view(user, { nullWhenEmpty: true }), enabled: true, user: { name: user.name ?? '', slug: user.slug }, autoPopupDaily: config().autoPopupDaily === true });
-      if (url.pathname === API + '/push-test' && req.method === 'POST') { const origin = organization.server.publicOrigin || `https://${organization.server.publicHost}`; if (req.headers.origin !== origin) throw fail(403, '请求来源无效'); if (!sendCard) throw fail(503, '推送不可用'); const body = await readJson(req); const date = body.date; if (date !== undefined && !validDate(date)) throw fail(400, '日期无效'); await sendCard(user.unionId, { ...view(user), ...(date ? { date } : {}) }); return json(res, 200, { ok: true }); }
+      if (url.pathname === API + '/me' && req.method === 'GET') return json(req, res, 200, { ...view(user, { nullWhenEmpty: true }), enabled: true, user: { name: user.name ?? '', slug: user.slug }, autoPopupDaily: config().autoPopupDaily === true });
+      if (url.pathname === API + '/push-test' && req.method === 'POST') { const origin = organization.server.publicOrigin || `https://${organization.server.publicHost}`; if (req.headers.origin !== origin) throw fail(403, '请求来源无效'); if (!sendCard) throw fail(503, '推送不可用'); const body = await readJson(req); const date = body.date; if (date !== undefined && !validDate(date)) throw fail(400, '日期无效'); await sendCard(user.unionId, { ...view(user), ...(date ? { date } : {}) }); return json(req, res, 200, { ok: true }); }
       throw fail(404, '没有找到');
-    } catch (e) { json(res, e.status || 503, { error: e.status ? e.message : '评分服务暂时不可用' }); return true; }
+    } catch (e) { json(req, res, e.status || 503, { error: e.status ? e.message : '评分服务暂时不可用' }); return true; }
   }
   let timer, running = false;
   async function schedulerTick() {

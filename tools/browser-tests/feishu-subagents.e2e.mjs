@@ -21,7 +21,7 @@ function runtimeFixture(enabled = true) {
   const reply = (value, exitCode = 0) => ({ exitCode, stdout: JSON.stringify(value) });
   const config = { features: { feishuBot: true }, feishuBot: { allow: ['member'], subAgents: { allow: enabled ? ['member'] : [] } } };
   const handler = createFeishuBot({ organization: { server: { publicOrigin: ORIGIN }, runtime: { uid: 1001 } },
-    organizationData: () => config, authenticate: () => ({ slug: 'member', unionId: 'union-member', backend: 'aionui' }),
+    organizationData: () => config, cacheEnabled: true, authenticate: () => ({ slug: 'member', unionId: 'union-member', backend: 'aionui' }),
     runtime: { exec: async (slug, cmd, options) => {
       calls.push({ slug, cmd, options });
       assert.equal(options.user, '1001');
@@ -48,7 +48,7 @@ function runtimeFixture(enabled = true) {
     async attach(page) {
       await page.route('**/_wp/feishu-bot/**', async route => {
         const request = route.request(), url = new URL(request.url());
-        requests.push({ method: request.method(), path: url.pathname, body: request.postData() });
+        requests.push({ method: request.method(), path: url.pathname, search: url.search, body: request.postData() });
         const req = Readable.from(request.postData() ? [Buffer.from(request.postData())] : []);
         req.method = request.method(); req.headers = await request.allHeaders();
         let status, headers, body;
@@ -137,6 +137,7 @@ test('create, QR polling, connect, rename, restart and confirmed deletion call t
     await page.locator(D).getByText('已连接，可以在飞书里找「研究智能体」了', { exact: true }).waitFor();
     await page.locator(D).getByRole('button', { name: '关闭弹层' }).click();
     assert.equal(await card(page, 's00000003').getByRole('link', { name: '去对话' }).getAttribute('href'), 'https://applink.feishu.cn/client/bot/open?appId=cli_Createds00000003');
+    assert.equal(fixture.requests.filter(r => r.path.endsWith('/bots')).at(-1).search, '', 'connected card uses /bots without refresh=1');
     await menu(page, 's00000003', '改名');
     assert.equal(await page.locator(D).getByLabel('名字', { exact: true }).inputValue(), '研究智能体');
     await page.locator(D).getByLabel('名字', { exact: true }).fill('智能体1');

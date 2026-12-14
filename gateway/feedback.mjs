@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { feedbackClient } from './feedback-client.mjs';
+import { jsonResponse } from './compress.mjs';
 
 const API = '/_wp/api/feedback', PAGE = '/_wp/feedback';
 const statuses = { open: '已提交', need_info: '待补充', pending_approval: '需求待审批', in_progress: '处理中', done: '已完成', rejected: '不做', duplicate: '重复' };
@@ -10,7 +11,6 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 const empty = () => ({ version: 1, seq: 0, nextNo: 1, items: {} });
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const id = () => crypto.randomUUID();
-const json = (res, status, data) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(data)); };
 const missing = res => { res.writeHead(404); res.end(); };
 // Prefer codes; stringify the fallback message so errors remain one line. Never log requests or state.
 const logError = (route, error) => console.error(`[feedback ${route}] ${JSON.stringify(error.code || error.message)}`);
@@ -197,6 +197,7 @@ export function createFeedback({ organization, organizationData, authenticate, s
     });
   }
   const handle = async (req, res, url) => {
+    const json = (response, status, data) => jsonResponse(req, response, status, data, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
     const page = url.pathname === PAGE;
     if (!page && url.pathname !== API && !url.pathname.startsWith(API + '/')) return false;
     if (unavailable) { json(res, 503, { error: '反馈功能暂时不可用' }); return true; }

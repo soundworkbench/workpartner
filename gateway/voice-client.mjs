@@ -177,7 +177,9 @@ function installVoice(resample, encodeWav) {
           if (event.button !== 0 || press || button.disabled) return;
           event.preventDefault(); event.stopPropagation();
           if (unsupported) { hint(unsupported); return; }
-          press = { id: event.pointerId, button, at: Date.now(), stopping: Boolean(current), outside: false };
+          // AudioContext startup can block this handler; queued pointer events retain
+          // the actual gesture duration instead of counting that initialization delay.
+          press = { id: event.pointerId, button, at: event.timeStamp, stopping: Boolean(current), outside: false };
           button.setPointerCapture(event.pointerId);
           if (!current) start(area);
           render();
@@ -192,7 +194,7 @@ function installVoice(resample, encodeWav) {
           const gesture = press; press = null; event.preventDefault(); event.stopPropagation();
           const rect = button.getBoundingClientRect();
           gesture.outside ||= event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
-          if (gesture.outside) cancel(); else if (gesture.stopping || Date.now() - gesture.at >= 300) finish();
+          if (gesture.outside) cancel(); else if (gesture.stopping || event.timeStamp - gesture.at >= 300) finish();
         });
         button.addEventListener('pointercancel', cancel);
         button.addEventListener('click', event => {
