@@ -806,6 +806,20 @@ test('GET /_wp/market/shared/awards returns strict CSP HTML with client fetch an
   assert.match(awardsText, /第 2 名空缺/);
   assert.match(awardsText, /指定部门不参奖/);
   assert.match(awardsText, /往期冠军/);
+  // Rules card is directly visible right below the podium (not inside a collapsed <details>).
+  const podiumIndex = contentEl.children.findIndex(n => n.className === 'podium');
+  const rulesCardIndex = contentEl.children.findIndex(n => n.className === 'rules-card');
+  assert.ok(podiumIndex >= 0);
+  assert.equal(rulesCardIndex, podiumIndex + 1);
+  const rulesCard = contentEl.children[rulesCardIndex];
+  assert.equal(rulesCard.tagName, 'section');
+  assert.equal(findAll(rulesCard, n => n.className === 'rules-title')[0].textContent, '评奖规则');
+  assert.equal(findAll(rulesCard, n => n.tagName === 'li').length, 2);
+  // With <= 5 excluded items, no overflow <details> is added; only history uses <details>.
+  const awardsDetails = findAll(contentEl, n => n.tagName === 'details');
+  assert.equal(awardsDetails.length, 1);
+  assert.match(allText(awardsDetails[0]), /往期获奖记录/);
+
   segDau.click();
   const dauText = allText(contentEl);
   assert.match(dauText, /热门技能日活榜/);
@@ -813,9 +827,49 @@ test('GET /_wp/market/shared/awards returns strict CSP HTML with client fetch an
   assert.match(dauText, /上周（周一~周日）/);
   assert.match(dauText, /指定部门不参奖/);
   assert.equal(findAll(contentEl, n => n.className.includes('tab-btn')).length, 4);
+  const dauDetails = findAll(contentEl, n => n.tagName === 'details');
+  assert.equal(dauDetails.length, 1);
+  assert.equal(findAll(dauDetails[0], n => n.tagName === 'summary')[0].textContent, '查看评奖规则');
+  assert.equal(findAll(dauDetails[0], n => n.tagName === 'li').length, 2);
   refreshBtn.click();
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(fetches, 2);
+
+  // When excluded exceeds 5 items, the first 5 render directly and the rest fold into <details>.
+  const manyExcluded = awardsSnapshot();
+  manyExcluded.awards.excluded = Array.from({ length: 7 }, (_, i) => ({
+    overallRank: i === 0 ? null : i + 2,
+    name: `excluded-${i + 1}`,
+    displayName: `不参奖技能 ${i + 1}`,
+    authorName: `作者 ${i + 1}`,
+    prizePersonDays: 20 - i,
+    prizeUniqueUsers: i < 5 ? 5 : 2,
+    reason: i === 0 ? 'preinstalled' : i < 5 ? 'department' : 'below_min_users',
+    reasonLabel: i === 0 ? '系统预装' : i < 5 ? '指定部门不参奖' : '未满3人',
+  }));
+  await f.store.saveDau(it, manyExcluded);
+  const manyPayload = JSON.parse((await f.raw('/dau', { cookie: 'alice' })).text);
+  const content2 = new El('div');
+  const segAwards2 = new El('button'); segAwards2.dataset.view = 'awards';
+  const segDau2 = new El('button'); segDau2.dataset.view = 'dau';
+  runInNewContext(scriptMatch[1], {
+    document: {
+      createElement: tag => new El(tag),
+      querySelector: sel => sel === 'main' ? mainEl : null,
+      querySelectorAll: sel => sel === '.seg-btn' ? [segAwards2, segDau2] : [],
+      getElementById: id => ({ 'updated-at': updatedEl, status: statusEl, 'board-content': content2, 'refresh-btn': refreshBtn })[id] || null,
+    },
+    fetch: async () => ({ ok: true, status: 200, json: async () => structuredClone(manyPayload) }),
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const exclSec = findAll(content2, n => n.tagName === 'section' && allText(n).includes('本期照常计入排名但不参与发奖'))[0];
+  assert.ok(exclSec);
+  const visibleExclRows = exclSec.children.find(n => n.className === 'rows').children;
+  assert.equal(visibleExclRows.length, 5);
+  const moreFold = exclSec.children.find(n => n.tagName === 'details');
+  assert.ok(moreFold);
+  assert.equal(findAll(moreFold, n => n.tagName === 'summary')[0].textContent, '展开其余 2 项不参奖记录');
+  assert.equal(findAll(moreFold, n => n.className.includes('row-excluded')).length, 2);
 });
 
 test('DAU validation enforces awards and extended window schemas and rejects invalid payloads', async t => {

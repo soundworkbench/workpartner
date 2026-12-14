@@ -210,6 +210,15 @@
           podium.appendChild(cardNode);
         }
         body.appendChild(podium);
+        var rules = Array.isArray(awards.rules) ? awards.rules : [];
+        if (rules.length) {
+          var rulesCard = element('section', 'wp-awards-rules-card');
+          rulesCard.appendChild(element('h3', 'wp-awards-rules-title', english ? 'Award rules' : '评奖规则'));
+          var rulesList = element('ul', 'wp-awards-rules');
+          rules.forEach(function (rule) { rulesList.appendChild(element('li', '', rule)); });
+          rulesCard.appendChild(rulesList);
+          body.appendChild(rulesCard);
+        }
         var runnerUps = Array.isArray(awards.runnerUps) ? awards.runnerUps : [];
         if (runnerUps.length) {
           var runnerSec = element('div', 'wp-awards-section wp-awards-runners');
@@ -228,17 +237,29 @@
         if (excluded.length) {
           var exclSec = element('div', 'wp-awards-section wp-awards-excluded');
           exclSec.appendChild(element('h3', 'wp-awards-section-title', english ? 'Ranked but excluded from awards' : '本期照常计入排名但不参与发奖'));
-          var exclList = element('div', 'wp-dau-list');
-          excluded.forEach(function (item) {
+          function buildExcludedRow(item) {
             var row = element('div', 'wp-dau-row wp-awards-excluded-row');
             var rankLabel = typeof item.overallRank === 'number' && item.overallRank > 0 ? '#' + item.overallRank : (english ? 'Built-in' : '预装');
             var reasonText = item.reasonLabel || reasonFallback(item.reason, minUsers) || (english ? 'Excluded' : '不参奖');
             row.append(element('span', 'wp-dau-rank', rankLabel), element('span', 'wp-dau-name', item.displayName || item.name),
               element('span', 'wp-dau-author', item.authorName || ''), element('span', 'wp-dau-metrics', metrics(item)),
               element('span', 'wp-awards-badge', reasonText));
-            exclList.appendChild(row);
-          });
+            return row;
+          }
+          var exclList = element('div', 'wp-dau-list');
+          excluded.slice(0, 5).forEach(function (item) { exclList.appendChild(buildExcludedRow(item)); });
           exclSec.appendChild(exclList);
+          if (excluded.length > 5) {
+            var moreExcluded = excluded.slice(5);
+            var moreDetails = element('details', 'wp-awards-details wp-awards-excluded-more');
+            moreDetails.appendChild(element('summary', 'wp-awards-summary', english
+              ? 'Show ' + moreExcluded.length + ' more excluded skills'
+              : '展开其余 ' + moreExcluded.length + ' 项不参奖记录'));
+            var moreList = element('div', 'wp-dau-list wp-awards-excluded-more-list');
+            moreExcluded.forEach(function (item) { moreList.appendChild(buildExcludedRow(item)); });
+            moreDetails.appendChild(moreList);
+            exclSec.appendChild(moreDetails);
+          }
           body.appendChild(exclSec);
         }
         var history = Array.isArray(awards.history) ? awards.history : [];
@@ -267,19 +288,6 @@
         }
         historyDetails.appendChild(historyBody);
         body.appendChild(historyDetails);
-        var rulesDetails = element('details', 'wp-awards-details');
-        rulesDetails.appendChild(element('summary', 'wp-awards-summary', english ? 'Award rules' : '查看评奖规则'));
-        var rulesBody = element('div', 'wp-awards-fold-body');
-        var rules = Array.isArray(awards.rules) ? awards.rules : [];
-        if (rules.length) {
-          var ul = element('ul', 'wp-awards-rules');
-          rules.forEach(function (rule) { ul.appendChild(element('li', '', rule)); });
-          rulesBody.appendChild(ul);
-        } else {
-          rulesBody.appendChild(element('p', 'wp-dau-sub', english ? 'No rules published yet.' : '暂无规则说明。'));
-        }
-        rulesDetails.appendChild(rulesBody);
-        body.appendChild(rulesDetails);
       }
       function drawDau() {
         titleNode.textContent = english ? 'Top Active Skills' : '热门技能日活榜';
@@ -330,6 +338,17 @@
         }
         if (preinstalled.length) body.appendChild(element('p', 'wp-dau-preinstalled',
           (english ? 'Preinstalled skills (excluded from awards): ' : '预装技能单列（不占发奖名额）：') + preinstalled.map(function (item) { return (item.displayName || item.name) + ' ' + metrics(item); }).join(english ? '; ' : '；')));
+        var dauRules = hasAwards && Array.isArray(awards.rules) ? awards.rules : [];
+        if (dauRules.length) {
+          var dauRulesDetails = element('details', 'wp-awards-details');
+          dauRulesDetails.appendChild(element('summary', 'wp-awards-summary', english ? 'View award rules' : '查看评奖规则'));
+          var dauRulesBody = element('div', 'wp-awards-fold-body');
+          var dauRulesList = element('ul', 'wp-awards-rules');
+          dauRules.forEach(function (rule) { dauRulesList.appendChild(element('li', '', rule)); });
+          dauRulesBody.appendChild(dauRulesList);
+          dauRulesDetails.appendChild(dauRulesBody);
+          body.appendChild(dauRulesDetails);
+        }
       }
       function draw() {
         viewButtons.forEach(function (vtab) {

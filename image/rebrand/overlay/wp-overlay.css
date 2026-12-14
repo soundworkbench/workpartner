@@ -684,9 +684,14 @@ html body .message-item.text.justify-start + .message-item.text.justify-start { 
 .wp-dau-preinstalled{margin-top:16px;padding-top:12px;border-top:1px solid var(--border-base)}
 .wp-awards-section{margin-top:18px;padding-top:14px;border-top:1px solid var(--border-base)}
 .wp-awards-section-title{margin:0;font-size:13px;font-weight:600;color:var(--text-primary)}
+.wp-awards-rules-card{margin-top:14px;padding:12px 16px;border:1px solid var(--border-base);border-radius:10px;background:var(--bg-2)}
+.wp-awards-rules-title{margin:0 0 6px;font-size:13px;font-weight:600;color:var(--text-primary)}
 .wp-awards-details{margin-top:12px;padding:10px 14px;border:1px solid var(--border-base);border-radius:10px;background:var(--bg-2)}
 .wp-awards-summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--text-primary)}
 .wp-awards-fold-body{margin-top:8px}
+.wp-awards-excluded-more{margin-top:10px;padding:8px 12px}
+.wp-awards-excluded-more-list{margin-top:8px}
+.wp-awards-excluded-more-list .wp-dau-row:last-child{border-bottom:0;padding-bottom:2px}
 .wp-awards-rules{margin:0;padding-left:0;list-style:none;display:grid;gap:4px;font-size:12px;line-height:1.6;color:var(--text-secondary)}
 .wp-awards-history-week{padding:8px 0;border-top:1px solid var(--border-base)}
 .wp-awards-history-week:first-child{border-top:0;padding-top:0}

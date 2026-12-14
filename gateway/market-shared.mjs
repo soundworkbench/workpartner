@@ -1337,12 +1337,14 @@ function renderAwardsPage(prefix) {
     '--accent:#111827;--accent-fg:#fff;--gold:#d97706;--silver:#64748b;--bronze:#b45309;',
     '--warn-bg:#fef3c7;--warn-fg:#92400e;--warn-line:#fde68a;',
     '--ok-bg:#d1fae5;--ok-fg:#065f46;--ok-line:#a7f3d0;',
-    '--pill-bg:#eef2f6;--pill-fg:#475569;--banner-bg:#eef2ff;--banner-fg:#3730a3;--banner-line:#c7d2fe}',
+    '--pill-bg:#eef2f6;--pill-fg:#475569;--banner-bg:#eef2ff;--banner-fg:#3730a3;--banner-line:#c7d2fe;',
+    '--rules-bg:#f8fafc;--rules-line:#dde3ec}',
     '@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--sub:#1f242d;--line:#2b3240;',
     '--ink:#f3f4f6;--muted:#9ca3af;--accent:#f3f4f6;--accent-fg:#111827;',
     '--warn-bg:#3b2b0a;--warn-fg:#fcd34d;--warn-line:#78350f;',
     '--ok-bg:#063628;--ok-fg:#6ee7b7;--ok-line:#065f46;',
-    '--pill-bg:#272f3d;--pill-fg:#cbd5e1;--banner-bg:#1e2242;--banner-fg:#c7d2fe;--banner-line:#3730a3}}',
+    '--pill-bg:#272f3d;--pill-fg:#cbd5e1;--banner-bg:#1e2242;--banner-fg:#c7d2fe;--banner-line:#3730a3;',
+    '--rules-bg:#1c212c;--rules-line:#2e3748}}',
     '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}',
     '.wrap{max-width:1040px;margin:0 auto;padding:24px 20px 48px}',
     '.banner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;',
@@ -1391,7 +1393,10 @@ function renderAwardsPage(prefix) {
     '.fold summary{cursor:pointer;font-size:13px;font-weight:600;list-style:none;display:flex;align-items:center;justify-content:space-between}',
     '.fold summary::-webkit-details-marker{display:none}.fold summary::after{content:"▸";font-size:12px;color:var(--muted);transition:transform .15s}',
     '.fold[open] summary::after{transform:rotate(90deg)}.fold-body{margin-top:10px;font-size:13px;color:var(--muted)}',
-    '.rules-list{margin:0;padding-left:0;list-style:none;display:grid;gap:6px;color:var(--ink);font-size:13px}',
+    '.fold-more{margin-top:10px;padding:8px 12px}.fold-more .rows{margin-top:8px}.fold-more .row:last-child{border-bottom:0;padding-bottom:2px}',
+    '.rules-card{margin-top:14px;padding:12px 16px;border:1px solid var(--rules-line);border-radius:12px;background:var(--rules-bg)}',
+    '.rules-title{margin:0 0 6px;font-size:13px;font-weight:600;color:var(--ink)}',
+    '.rules-list{margin:0;padding-left:0;list-style:none;display:grid;gap:5px;color:var(--ink);font-size:13px;line-height:1.55}',
     '.history-week{padding:10px 0;border-top:1px solid var(--line)}.history-week:first-child{border-top:0;padding-top:2px}',
     '.history-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-weight:600;color:var(--ink);margin-bottom:6px}',
     '.history-time{font-size:12px;font-weight:400;color:var(--muted)}.history-items{display:grid;gap:4px;font-size:12px;color:var(--muted)}',
@@ -1469,6 +1474,16 @@ function renderAwards(awards){
   }
   contentEl.appendChild(podium);
 
+  var rules=Array.isArray(awards.rules)?awards.rules:[];
+  if(rules.length){
+    var rulesCard=el('section','rules-card');
+    rulesCard.appendChild(el('h2','rules-title','评奖规则'));
+    var rulesUl=el('ul','rules-list');
+    rules.forEach(function(rule){rulesUl.appendChild(el('li','',rule));});
+    rulesCard.appendChild(rulesUl);
+    contentEl.appendChild(rulesCard);
+  }
+
   var runners=Array.isArray(awards.runnerUps)?awards.runnerUps:[];
   if(runners.length){
     var rSec=el('section','section');
@@ -1492,8 +1507,7 @@ function renderAwards(awards){
   if(excluded.length){
     var eSec=el('section','section');
     eSec.appendChild(el('h2','section-title','本期照常计入排名但不参与发奖'));
-    var eList=el('div','rows');
-    excluded.forEach(function(item){
+    function excludedRow(item){
       var row=el('div','row row-excluded');
       var rankText=typeof item.overallRank==='number'&&item.overallRank>0?'#'+item.overallRank:'预装';
       row.appendChild(el('span','row-rank',rankText));
@@ -1505,9 +1519,20 @@ function renderAwards(awards){
       var rc=el('div','reason-cell');
       rc.appendChild(el('span','pill pill-muted',item.reasonLabel||reasonFallback(item.reason,minUsers)||'不参奖'));
       row.appendChild(rc);
-      eList.appendChild(row);
-    });
+      return row;
+    }
+    var eList=el('div','rows');
+    excluded.slice(0,5).forEach(function(item){eList.appendChild(excludedRow(item));});
     eSec.appendChild(eList);
+    if(excluded.length>5){
+      var moreExcluded=excluded.slice(5);
+      var moreDetails=el('details','fold fold-more');
+      moreDetails.appendChild(el('summary','','展开其余 '+moreExcluded.length+' 项不参奖记录'));
+      var moreList=el('div','rows');
+      moreExcluded.forEach(function(item){moreList.appendChild(excludedRow(item));});
+      moreDetails.appendChild(moreList);
+      eSec.appendChild(moreDetails);
+    }
     contentEl.appendChild(eSec);
   }
 
@@ -1534,20 +1559,6 @@ function renderAwards(awards){
   }
   hDetails.appendChild(hBody);
   contentEl.appendChild(hDetails);
-
-  var rulesDetails=el('details','fold');
-  rulesDetails.appendChild(el('summary','','查看评奖规则'));
-  var rBody=el('div','fold-body');
-  var rules=Array.isArray(awards.rules)?awards.rules:[];
-  if(rules.length){
-    var ul=el('ul','rules-list');
-    rules.forEach(function(rule){ul.appendChild(el('li','',rule));});
-    rBody.appendChild(ul);
-  }else{
-    rBody.appendChild(el('p','','暂无规则说明。'));
-  }
-  rulesDetails.appendChild(rBody);
-  contentEl.appendChild(rulesDetails);
 }
 function renderDau(data){
   contentEl.replaceChildren();
@@ -1612,6 +1623,17 @@ function renderDau(data){
     contentEl.appendChild(el('p','preinstalled','预装技能单列（不占发奖名额）：'+preinstalled.map(function(item){
       return (item.displayName||item.name)+' '+metricsText(item);
     }).join('；')));
+  }
+  var dauRules=data&&data.awards&&Array.isArray(data.awards.rules)?data.awards.rules:[];
+  if(dauRules.length){
+    var drDetails=el('details','fold');
+    drDetails.appendChild(el('summary','','查看评奖规则'));
+    var drBody=el('div','fold-body');
+    var drUl=el('ul','rules-list');
+    dauRules.forEach(function(rule){drUl.appendChild(el('li','',rule));});
+    drBody.appendChild(drUl);
+    drDetails.appendChild(drBody);
+    contentEl.appendChild(drDetails);
   }
 }
 function draw(){
