@@ -421,3 +421,126 @@ test('DAU English copy, preinstalled-only activity, missing windows and top-ten 
     assert.equal(findClass(preinstalled.host, 'wp-dau-podium-card').length, 0);
   } finally { preinstalled.dispose(); }
 });
+
+test('DAU ranking breaks ties by prizeUniqueUsers descending before name ascending', async () => {
+  const dau = {
+    version: 1,
+    windows: {
+      last7d: {
+        start: '2026-12-01',
+        end: '2026-12-07',
+        eligible: [
+          { name: 'alpha', displayName: 'Alpha', authorName: 'A', prizePersonDays: 10, prizeUniqueUsers: 2 },
+          { name: 'zeta', displayName: 'Zeta', authorName: 'Z', prizePersonDays: 10, prizeUniqueUsers: 6 },
+          { name: 'beta', displayName: 'Beta', authorName: 'B', prizePersonDays: 10, prizeUniqueUsers: 6 },
+        ],
+        preinstalled: [],
+      },
+    },
+  };
+  const view = await submissionView({ dau });
+  try {
+    const names = findClass(find(view.host, 'wp-skills-leaderboard')[0], 'wp-dau-podium-card')
+      .map(card => find(card, 'wp-dau-name')[0].textContent);
+    assert.deepEqual(names, ['Beta', 'Zeta', 'Alpha']);
+  } finally { view.dispose(); }
+});
+
+function awardsLeaderboardSnapshot() {
+  const base = leaderboardSnapshot();
+  return {
+    version: 1,
+    generatedAt: '2026-12-14T10:00:00+08:00',
+    windows: {
+      ...base.windows,
+      thisWeek: {
+        start: '2026-12-14',
+        end: '2026-12-14',
+        eligible: [
+          { name: 'meeting-notes', displayName: '会议整理', authorName: '作者甲', prizePersonDays: 15, prizeUniqueUsers: 8 },
+          { name: 'dept-skill', displayName: '部门工具', authorName: '作者乙', prizePersonDays: 12, prizeUniqueUsers: 6, awardReason: 'department', awardReasonLabel: '指定部门不参奖' },
+        ],
+        preinstalled: base.windows.last7d.preinstalled,
+      },
+      lastWeek: {
+        start: '2026-12-07',
+        end: '2026-12-13',
+        eligible: [
+          { name: 'meeting-notes', displayName: '会议整理', authorName: '作者甲', prizePersonDays: 25, prizeUniqueUsers: 19 },
+        ],
+        preinstalled: [],
+      },
+    },
+    awards: {
+      period: { start: '2026-12-07', end: '2026-12-13', label: '2026-12-07 ~ 2026-12-13' },
+      status: 'preview',
+      minUniqueUsers: 3,
+      rules: ['1) 按有效日活人次排序', '2) 需满 3 位同事使用'],
+      winners: [
+        { rank: 1, name: 'meeting-notes', displayName: '会议整理', authorName: '作者甲', prizePersonDays: 25, prizeUniqueUsers: 19, installs: 50 },
+        { rank: 2, name: 'second', displayName: '技能二', authorName: '作者乙', prizePersonDays: 14, prizeUniqueUsers: 6, installs: 18 },
+      ],
+      runnerUps: [
+        { rank: 4, name: 'runner', displayName: '候补技能', authorName: '作者丙', prizePersonDays: 8, prizeUniqueUsers: 4 },
+      ],
+      excluded: [
+        { overallRank: 2, name: 'dept-skill', displayName: '部门工具', authorName: '作者乙', prizePersonDays: 18, prizeUniqueUsers: 9, reason: 'department', reasonLabel: '指定部门不参奖' },
+        { overallRank: null, name: 'image', displayName: '生图和改图', authorName: '', prizePersonDays: 100, prizeUniqueUsers: 20, reason: 'preinstalled', reasonLabel: '' },
+      ],
+      history: [],
+    },
+  };
+}
+
+test('DAU leaderboard upgrades seamlessly to dual view when dau.awards is present and supports switching', async () => {
+  const view = await submissionView({ dau: awardsLeaderboardSnapshot(), company: [{ name: 'meeting-notes', displayName: '会议整理', author: '作者甲', installs: 50 }] });
+  try {
+    const board = find(view.host, 'wp-skills-leaderboard')[0];
+    assert.ok(board);
+    // Default view is Last Week Awards.
+    assert.equal(find(board, 'wp-dau-title')[0].textContent, '技能上架限时有奖 · 上周奖金榜');
+    assert.equal(findClass(board, 'wp-awards-status')[0].textContent, '待确认公示');
+    const podium = findClass(board, 'wp-dau-podium-card');
+    assert.equal(podium.length, 3);
+    assert.equal(find(podium[0], 'wp-dau-name')[0].textContent, '会议整理');
+    assert.equal(find(podium[2], 'wp-dau-name')[0].textContent, '第 3 名空缺');
+    assert.equal(findClass(board, 'wp-awards-runners').length, 1);
+    assert.equal(findClass(board, 'wp-awards-excluded').length, 1);
+    const badges = find(board, 'wp-awards-badge').map(node => node.textContent);
+    assert.deepEqual(badges, ['指定部门不参奖', '系统预装']);
+    const details = findTag(board, 'details');
+    assert.equal(details.length, 2);
+    assert.match(find(details[0], 'wp-dau-sub')[0].textContent, /首期核算/);
+    assert.equal(findTag(details[1], 'li').length, 2);
+    assert.equal(find(board, 'wp-dau-tabs')[0].hidden, true);
+
+    // Switch to Top Active Skills view: defaults to thisWeek and shows reason tags.
+    const viewTabs = findClass(board, 'wp-dau-view-tab');
+    viewTabs.find(tab => tab.dataset.view === 'dau').click();
+    assert.equal(find(board, 'wp-dau-title')[0].textContent, '热门技能日活榜');
+    assert.equal(find(board, 'wp-dau-tabs')[0].hidden, false);
+    const periodTabs = findClass(board, 'wp-dau-tab');
+    assert.deepEqual(periodTabs.map(tab => tab.dataset.period), ['thisWeek', 'lastWeek', 'today', 'last30d']);
+    assert.equal(periodTabs[0]['aria-pressed'], 'true');
+    assert.deepEqual(find(board, 'wp-dau-reason-tag').map(node => node.textContent), ['指定部门不参奖']);
+
+    // Switch to lastWeek tab without extra network requests.
+    periodTabs.find(tab => tab.dataset.period === 'lastWeek').click();
+    assert.equal(find(board, 'wp-dau-count')[0].textContent, '25 人次');
+    assert.deepEqual(view.requests, ['/_wp/market/skills', '/_wp/market/shared']);
+  } finally { view.dispose(); }
+});
+
+test('DAU dual view English copy and thisWeek-only company usage badge fallback', async () => {
+  const dau = awardsLeaderboardSnapshot();
+  dau.awards.status = 'confirmed';
+  dau.awards.history = [{ start: '2026-11-30', end: '2026-12-06', label: '2026-11-30 ~ 2026-12-06', winners: [{ rank: 1, name: 'prev', displayName: 'Prev', authorName: 'A', prizePersonDays: 10, prizeUniqueUsers: 4 }] }];
+  delete dau.windows.last7d;
+  const view = await submissionView({ locale: 'en-US', dau, company: [{ name: 'meeting-notes', displayName: 'Meeting Notes', author: 'A', installs: 10 }] });
+  try {
+    const board = find(view.host, 'wp-skills-leaderboard')[0];
+    assert.equal(find(board, 'wp-dau-title')[0].textContent, 'Skill Launch Awards · Last Week');
+    assert.equal(findClass(board, 'wp-awards-status')[0].textContent, 'Confirmed');
+    assert.match(find(find(view.host, 'wp-skills-section')[1], 'wp-skill-meta')[0].textContent, /15 active\/wk/);
+  } finally { view.dispose(); }
+});

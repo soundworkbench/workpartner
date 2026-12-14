@@ -120,21 +120,173 @@
       });
     }
     function appendVersion(node, skill) { node.appendChild(element('p', 'wp-skill-meta', copy.semver + ': ' + versionLabel(skill))); }
-    var dauPeriod = 'last7d';
+    var dauPeriod = 'last7d', dauView = 'awards';
     function leaderboard(dau) {
       var windows = dau && dau.windows, english = context.locale === 'en-US';
-      function active(items) { return (items || []).filter(function (item) { return item.prizePersonDays > 0; }).sort(function (a, b) { return b.prizePersonDays - a.prizePersonDays || a.name.localeCompare(b.name); }); }
-      if (!windows || !['today', 'last7d', 'last30d'].some(function (key) {
+      var awards = dau && dau.awards && typeof dau.awards === 'object' ? dau.awards : null;
+      var hasAwards = Boolean(awards);
+      function active(items) {
+        return (items || []).filter(function (item) { return item.prizePersonDays > 0; }).sort(function (a, b) {
+          return b.prizePersonDays - a.prizePersonDays || (b.prizeUniqueUsers || 0) - (a.prizeUniqueUsers || 0) || a.name.localeCompare(b.name);
+        });
+      }
+      function reasonFallback(reason, minUsers) {
+        if (reason === 'preinstalled') return english ? 'Preinstalled' : '系统预装';
+        if (reason === 'department') return english ? 'Excluded department' : '指定部门不参奖';
+        if (reason === 'already_awarded') return english ? 'Previously awarded' : '往期已获奖';
+        if (reason === 'below_min_users') return english ? 'Under ' + (minUsers || 3) + ' users' : '未满' + (minUsers || 3) + '人';
+        return '';
+      }
+      var checkKeys = hasAwards ? ['thisWeek', 'lastWeek', 'today', 'last7d', 'last30d'] : ['today', 'last7d', 'last30d'];
+      if (!hasAwards && (!windows || !checkKeys.some(function (key) {
         var period = windows[key] || {}; return active((period.eligible || []).concat(period.preinstalled || [])).length > 0;
-      })) return;
+      }))) return;
       var area = element('section', 'wp-skills-leaderboard'), head = element('div', 'wp-dau-head'), heading = element('div', 'wp-dau-heading');
-      var subtitle = element('p', 'wp-dau-sub'), tabs = element('div', 'wp-dau-tabs'), body = element('div', 'wp-dau-body'), tabButtons = [];
-      heading.append(element('h2', 'wp-dau-title', english ? 'Top Active Skills' : '热门技能日活榜'), subtitle);
+      var titleRow = element('div', 'wp-dau-title-row'), titleNode = element('h2', 'wp-dau-title', english ? 'Top Active Skills' : '热门技能日活榜');
+      var statusBadge = element('span', 'wp-awards-status'); statusBadge.hidden = true;
+      var subtitle = element('p', 'wp-dau-sub'), tabs = element('div', 'wp-dau-tabs'), body = element('div', 'wp-dau-body'), tabButtons = [], viewButtons = [];
       tabs.setAttribute('aria-label', english ? 'Leaderboard period' : '日活榜时段');
-      head.append(heading, tabs); area.append(head, body); list.appendChild(area);
       function metrics(item) { return item.prizePersonDays + (english ? ' person-days / ' : ' 人次 / ') + item.prizeUniqueUsers + (english ? ' people' : ' 人'); }
-      function draw() {
-        var period = windows[dauPeriod] || {}, ranked = active(period.eligible).slice(0, 10), preinstalled = active(period.preinstalled);
+      var periodSpecs;
+      if (hasAwards && windows && (windows.thisWeek || windows.lastWeek)) {
+        periodSpecs = [
+          ['thisWeek', english ? 'This week' : '本周（周一至今）'],
+          ['lastWeek', english ? 'Last week' : '上周（周一~周日）'],
+          ['today', english ? 'Today' : '今日'],
+          ['last30d', english ? 'Last 30 days' : '近30天']
+        ].filter(function (entry) { return Object.prototype.hasOwnProperty.call(windows, entry[0]); });
+      } else {
+        periodSpecs = [['last7d', english ? 'This week (7 days)' : '本周（近7天）'], ['today', english ? 'Today' : '今日'], ['last30d', english ? 'Last 30 days' : '近30天']];
+      }
+      if (periodSpecs.length && !periodSpecs.some(function (entry) { return entry[0] === dauPeriod; })) dauPeriod = periodSpecs[0][0];
+      if (hasAwards) {
+        var viewSwitch = element('div', 'wp-dau-views');
+        viewSwitch.setAttribute('role', 'tablist');
+        viewSwitch.setAttribute('aria-label', english ? 'Leaderboard views' : '榜单视图');
+        [['awards', english ? 'Last Week Awards' : '上周奖金榜'], ['dau', english ? 'Top Active Skills' : '热门日活榜']].forEach(function (entry) {
+          var vtab = button(viewSwitch, entry[1], function () { dauView = entry[0]; draw(); }, 'wp-dau-view-tab');
+          vtab.dataset.view = entry[0];
+          viewButtons.push(vtab);
+        });
+        area.appendChild(viewSwitch);
+        titleRow.append(titleNode, statusBadge);
+        heading.append(titleRow, subtitle);
+      } else {
+        heading.append(titleNode, subtitle);
+      }
+      head.append(heading, tabs); area.append(head, body); list.appendChild(area);
+      function drawAwards() {
+        var minUsers = typeof awards.minUniqueUsers === 'number' ? awards.minUniqueUsers : 3;
+        var confirmed = awards.status === 'confirmed';
+        titleNode.textContent = english ? 'Skill Launch Awards · Last Week' : '技能上架限时有奖 · 上周奖金榜';
+        statusBadge.hidden = false;
+        statusBadge.className = 'wp-awards-status ' + (confirmed ? 'wp-awards-status-confirmed' : 'wp-awards-status-preview');
+        statusBadge.textContent = confirmed ? (english ? 'Confirmed' : '已确认定榜') : (english ? 'Pending confirmation' : '待确认公示');
+        var periodLabel = (awards.period && (awards.period.label || (awards.period.start + ' ~ ' + awards.period.end))) || '';
+        subtitle.textContent = (periodLabel ? (english ? 'Period: ' + periodLabel + ' · ' : '结算周期：' + periodLabel + ' · ') : '')
+          + (english ? 'Excludes authors & scheduled tasks · min ' + minUsers + ' colleagues' : '剔除作者本人与定时任务 · 需满 ' + minUsers + ' 位同事使用');
+        tabs.hidden = true;
+        body.replaceChildren();
+        var medals = english ? ['#1 Champion', '#2 Runner-up', '#3 Third'] : ['🥇 冠军 #1', '🥈 亚军 #2', '🥉 季军 #3'];
+        var winners = Array.isArray(awards.winners) ? awards.winners : [];
+        var podium = element('div', 'wp-dau-podium');
+        for (var i = 0; i < 3; i++) {
+          var w = winners[i];
+          var cardNode = element('article', 'wp-dau-podium-card wp-dau-rank-' + (i + 1) + (w ? '' : ' wp-awards-empty-slot'));
+          cardNode.appendChild(element('span', 'wp-dau-rank', medals[i]));
+          if (w) {
+            cardNode.append(
+              element('h3', 'wp-dau-name', w.displayName || w.name),
+              element('p', 'wp-dau-author', w.authorName || ''),
+              element('p', 'wp-dau-count', w.prizePersonDays + (english ? ' person-days' : ' 人次')),
+              element('p', 'wp-dau-users', w.prizeUniqueUsers + (english ? ' colleagues' : ' 位同事') + (typeof w.installs === 'number' ? (english ? ' · ' + w.installs + ' installs' : ' · ' + w.installs + ' 人已安装') : ''))
+            );
+          } else {
+            cardNode.append(
+              element('h3', 'wp-dau-name', english ? 'Slot #' + (i + 1) + ' open' : '第 ' + (i + 1) + ' 名空缺'),
+              element('p', 'wp-dau-author', english ? 'Fewer than 3 eligible skills met the ' + minUsers + '-colleague threshold.' : '本期满足“至少 ' + minUsers + ' 位同事使用”且具备参奖资格的技能不足 3 个')
+            );
+          }
+          podium.appendChild(cardNode);
+        }
+        body.appendChild(podium);
+        var runnerUps = Array.isArray(awards.runnerUps) ? awards.runnerUps : [];
+        if (runnerUps.length) {
+          var runnerSec = element('div', 'wp-awards-section wp-awards-runners');
+          runnerSec.appendChild(element('h3', 'wp-awards-section-title', english ? 'Eligible runner-ups' : '顺延候补（符合参奖条件）'));
+          var runnerList = element('div', 'wp-dau-list');
+          runnerUps.forEach(function (item) {
+            var row = element('div', 'wp-dau-row');
+            row.append(element('span', 'wp-dau-rank', '#' + item.rank), element('span', 'wp-dau-name', item.displayName || item.name),
+              element('span', 'wp-dau-author', item.authorName || ''), element('span', 'wp-dau-metrics', metrics(item)));
+            runnerList.appendChild(row);
+          });
+          runnerSec.appendChild(runnerList);
+          body.appendChild(runnerSec);
+        }
+        var excluded = Array.isArray(awards.excluded) ? awards.excluded : [];
+        if (excluded.length) {
+          var exclSec = element('div', 'wp-awards-section wp-awards-excluded');
+          exclSec.appendChild(element('h3', 'wp-awards-section-title', english ? 'Ranked but excluded from awards' : '本期照常计入排名但不参与发奖'));
+          var exclList = element('div', 'wp-dau-list');
+          excluded.forEach(function (item) {
+            var row = element('div', 'wp-dau-row wp-awards-excluded-row');
+            var rankLabel = typeof item.overallRank === 'number' && item.overallRank > 0 ? '#' + item.overallRank : (english ? 'Built-in' : '预装');
+            var reasonText = item.reasonLabel || reasonFallback(item.reason, minUsers) || (english ? 'Excluded' : '不参奖');
+            row.append(element('span', 'wp-dau-rank', rankLabel), element('span', 'wp-dau-name', item.displayName || item.name),
+              element('span', 'wp-dau-author', item.authorName || ''), element('span', 'wp-dau-metrics', metrics(item)),
+              element('span', 'wp-awards-badge', reasonText));
+            exclList.appendChild(row);
+          });
+          exclSec.appendChild(exclList);
+          body.appendChild(exclSec);
+        }
+        var history = Array.isArray(awards.history) ? awards.history : [];
+        var historyDetails = element('details', 'wp-awards-details');
+        historyDetails.appendChild(element('summary', 'wp-awards-summary', history.length
+          ? (english ? 'Past winners (' + history.length + ')' : '往期获奖记录（' + history.length + ' 期）')
+          : (english ? 'Past winners' : '往期获奖记录')));
+        var historyBody = element('div', 'wp-awards-fold-body');
+        if (!history.length) {
+          historyBody.appendChild(element('p', 'wp-dau-sub', english ? 'First award period. Confirmed winners will be archived here.' : '当前为首期核算，确认发奖后将在此归档历史记录'));
+        } else {
+          history.forEach(function (week) {
+            var box = element('div', 'wp-awards-history-week');
+            var hHead = element('div', 'wp-awards-history-head');
+            hHead.appendChild(element('span', '', week.label || (week.start + ' ~ ' + week.end)));
+            if (week.confirmedAt) hHead.appendChild(element('span', 'wp-awards-history-time', (english ? 'Confirmed: ' : '确认时间：') + week.confirmedAt));
+            box.appendChild(hHead);
+            var hList = element('div', 'wp-awards-history-list');
+            (week.winners || []).forEach(function (w) {
+              hList.appendChild(element('p', 'wp-dau-sub', (medals[w.rank - 1] || ('#' + w.rank)) + ' · ' + (w.displayName || w.name)
+                + (w.authorName ? (english ? ' (' + w.authorName + ')' : '（' + w.authorName + '）') : '') + ' — ' + metrics(w)));
+            });
+            box.appendChild(hList);
+            historyBody.appendChild(box);
+          });
+        }
+        historyDetails.appendChild(historyBody);
+        body.appendChild(historyDetails);
+        var rulesDetails = element('details', 'wp-awards-details');
+        rulesDetails.appendChild(element('summary', 'wp-awards-summary', english ? 'Award rules' : '查看评奖规则'));
+        var rulesBody = element('div', 'wp-awards-fold-body');
+        var rules = Array.isArray(awards.rules) ? awards.rules : [];
+        if (rules.length) {
+          var ul = element('ul', 'wp-awards-rules');
+          rules.forEach(function (rule) { ul.appendChild(element('li', '', rule)); });
+          rulesBody.appendChild(ul);
+        } else {
+          rulesBody.appendChild(element('p', 'wp-dau-sub', english ? 'No rules published yet.' : '暂无规则说明。'));
+        }
+        rulesDetails.appendChild(rulesBody);
+        body.appendChild(rulesDetails);
+      }
+      function drawDau() {
+        titleNode.textContent = english ? 'Top Active Skills' : '热门技能日活榜';
+        statusBadge.hidden = true;
+        tabs.hidden = false;
+        var period = (windows && windows[dauPeriod]) || {}, ranked = active(period.eligible).slice(0, 10), preinstalled = active(period.preinstalled);
+        var minUsers = awards && typeof awards.minUniqueUsers === 'number' ? awards.minUniqueUsers : 3;
         subtitle.textContent = (period.start && period.end ? period.start + ' ~ ' + period.end + ' · ' : '') + (english ? 'Excludes authors and scheduled tasks' : '剔除作者本人与定时任务');
         tabButtons.forEach(function (tab) { var selected = tab.dataset.period === dauPeriod; tab.className = 'wp-dau-tab' + (selected ? ' wp-dau-tab-active' : ''); tab.setAttribute('aria-pressed', String(selected)); });
         body.replaceChildren();
@@ -142,19 +294,35 @@
         else {
           var podium = element('div', 'wp-dau-podium');
           ranked.slice(0, 3).forEach(function (item, index) {
-            var card = element('article', 'wp-dau-podium-card wp-dau-rank-' + (index + 1));
-            card.append(element('span', 'wp-dau-rank', '#' + (index + 1)), element('h3', 'wp-dau-name', item.displayName || item.name),
-              element('p', 'wp-dau-author', item.authorName), element('p', 'wp-dau-count', item.prizePersonDays + (english ? ' person-days' : ' 人次')),
+            var cardNode = element('article', 'wp-dau-podium-card wp-dau-rank-' + (index + 1));
+            var tag = hasAwards ? (item.awardReasonLabel || reasonFallback(item.awardReason, minUsers) || item.awardTag || '') : '';
+            cardNode.appendChild(element('span', 'wp-dau-rank', '#' + (index + 1)));
+            if (tag) {
+              var nameRow = element('div', 'wp-dau-name-row');
+              nameRow.append(element('h3', 'wp-dau-name', item.displayName || item.name), element('span', 'wp-dau-reason-tag', tag));
+              cardNode.appendChild(nameRow);
+            } else {
+              cardNode.appendChild(element('h3', 'wp-dau-name', item.displayName || item.name));
+            }
+            cardNode.append(element('p', 'wp-dau-author', item.authorName), element('p', 'wp-dau-count', item.prizePersonDays + (english ? ' person-days' : ' 人次')),
               element('p', 'wp-dau-users', item.prizeUniqueUsers + (english ? ' colleagues' : ' 位同事')));
-            podium.appendChild(card);
+            podium.appendChild(cardNode);
           });
           body.appendChild(podium);
           if (ranked.length > 3) {
             var rows = element('div', 'wp-dau-list');
             ranked.slice(3).forEach(function (item, index) {
               var row = element('div', 'wp-dau-row');
-              row.append(element('span', 'wp-dau-rank', '#' + (index + 4)), element('span', 'wp-dau-name', item.displayName || item.name),
-                element('span', 'wp-dau-author', item.authorName), element('span', 'wp-dau-metrics', metrics(item)));
+              var tag = hasAwards ? (item.awardReasonLabel || reasonFallback(item.awardReason, minUsers) || item.awardTag || '') : '';
+              row.appendChild(element('span', 'wp-dau-rank', '#' + (index + 4)));
+              if (tag) {
+                var nameRow = element('div', 'wp-dau-name-row');
+                nameRow.append(element('span', 'wp-dau-name', item.displayName || item.name), element('span', 'wp-dau-reason-tag', tag));
+                row.appendChild(nameRow);
+              } else {
+                row.appendChild(element('span', 'wp-dau-name', item.displayName || item.name));
+              }
+              row.append(element('span', 'wp-dau-author', item.authorName), element('span', 'wp-dau-metrics', metrics(item)));
               rows.appendChild(row);
             });
             body.appendChild(rows);
@@ -163,7 +331,16 @@
         if (preinstalled.length) body.appendChild(element('p', 'wp-dau-preinstalled',
           (english ? 'Preinstalled skills (excluded from awards): ' : '预装技能单列（不占发奖名额）：') + preinstalled.map(function (item) { return (item.displayName || item.name) + ' ' + metrics(item); }).join(english ? '; ' : '；')));
       }
-      [['last7d', english ? 'This week (7 days)' : '本周（近7天）'], ['today', english ? 'Today' : '今日'], ['last30d', english ? 'Last 30 days' : '近30天']].forEach(function (entry) {
+      function draw() {
+        viewButtons.forEach(function (vtab) {
+          var selected = vtab.dataset.view === dauView;
+          vtab.className = 'wp-dau-view-tab' + (selected ? ' wp-dau-view-tab-active' : '');
+          vtab.setAttribute('aria-pressed', String(selected));
+        });
+        if (hasAwards && dauView === 'awards') drawAwards();
+        else drawDau();
+      }
+      periodSpecs.forEach(function (entry) {
         var tab = button(tabs, entry[1], function () { dauPeriod = entry[0]; draw(); }, 'wp-dau-tab'); tab.dataset.period = entry[0]; tabButtons.push(tab);
       });
       draw();
@@ -199,7 +376,10 @@
       latestMarket = market;
       sharingEnabled = market.submissionsEnabled;
       list.replaceChildren(); leaderboard(market.dau);
-      var week = market.dau && market.dau.windows && market.dau.windows.last7d, weeklyUsage = new Map();
+      var windowsObj = market.dau && market.dau.windows;
+      var week = windowsObj && (windowsObj.last7d || windowsObj.thisWeek);
+      var weekFromThisWeek = Boolean(windowsObj && !windowsObj.last7d && windowsObj.thisWeek);
+      var weeklyUsage = new Map();
       if (week) (week.eligible || []).concat(week.preinstalled || []).forEach(function (item) { weeklyUsage.set(item.name, item.prizePersonDays); });
       var official = section(copy.official), company = section(copy.company), mine = section(copy.mine);
       // Preinstalled display names come from the Chinese translation table; English keeps the skill's own name and description.
@@ -210,7 +390,11 @@
         var authored = (market.mine || []).some(function (s) { return s.name === skill.name; }), superseded = skill.status === 'superseded' || (market.mine || []).some(function (s) { return s.name === skill.name && s.status === 'superseded'; });
         var personalConflict = personal.some(function (s) { return s.name === skill.name && !s.shared && !s.preinstalled; });
         var installed = personal.some(function (s) { return s.name === skill.name && s.shared; }), companyBadge = superseded ? statusLabel('superseded') : authored ? copy.myShare : installed ? copy.installedBadge : copy.company, node = card(company, skill, companyBadge);
-        var usage = weeklyUsage.get(skill.name), usageLabel = usage > 0 ? (context.locale === 'en-US' ? ' · ' + usage + ' active/7d' : ' · 近7天 ' + usage + ' 人次') : '';
+        var usage = weeklyUsage.get(skill.name), usageLabel = usage > 0
+          ? (context.locale === 'en-US'
+            ? ' · ' + usage + (weekFromThisWeek ? ' active/wk' : ' active/7d')
+            : ' · ' + (weekFromThisWeek ? '本周 ' : '近7天 ') + usage + ' 人次')
+          : '';
         node.appendChild(element('p', 'wp-skill-meta', copy.author + skill.author + ' · ' + skill.installs + copy.installs + ' · ' + copy.semver + ': ' + versionLabel(skill) + usageLabel));
         if (personalConflict) node.appendChild(element('p', 'wp-skills-error', copy.nameConflict));
         if (!authored && !installed && !personalConflict) {

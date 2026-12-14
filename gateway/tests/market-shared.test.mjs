@@ -6,6 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { Readable } from 'node:stream';
 import { spawnSync } from 'node:child_process';
+import { runInNewContext } from 'node:vm';
 import { buildDauLeaderboardCard, marketNotifications } from '../market-notifications.mjs';
 import { createSharedSkillStore, createSharedSkillsHandler, inspectSkill } from '../market-shared.mjs';
 const alice = { slug: 'alice', unionId: 'author-a', name: '作者甲', backend: 'aionui' };
@@ -605,4 +606,293 @@ test('DAU writes replace snapshots atomically and keep the previous snapshot on 
   assert.deepEqual(f.store.dau(it, { audit: true }), snapshot);
   await f.store.saveDau(it, replacement);
   assert.equal(f.store.dau(bob).generatedAt, replacement.generatedAt);
+});
+
+function awardsSnapshot() {
+  const base = dauSnapshot();
+  const taggedItem = {
+    ...base.windows.last7d.eligible[0],
+    name: 'skill-dept',
+    displayName: '效率助手',
+    awardTag: 'excluded',
+    awardReason: 'department',
+    awardReasonLabel: '指定部门不参奖',
+  };
+  const thisWeek = {
+    start: '2026-12-14',
+    end: '2026-12-14',
+    eligible: [base.windows.last7d.eligible[0], taggedItem],
+    preinstalled: structuredClone(base.windows.last7d.preinstalled),
+  };
+  const lastWeek = {
+    start: '2026-12-07',
+    end: '2026-12-13',
+    eligible: [base.windows.last7d.eligible[0], taggedItem],
+    preinstalled: structuredClone(base.windows.last7d.preinstalled),
+  };
+  return {
+    ...base,
+    windows: { ...base.windows, thisWeek, lastWeek },
+    awards: {
+      period: { start: '2026-12-07', end: '2026-12-13', label: '2026-12-07 ~ 2026-12-13' },
+      status: 'preview',
+      minUniqueUsers: 3,
+      rules: ['1) 按有效日活人次排序，同人次比使用人数', '2) 需满 3 位同事使用方可获奖'],
+      winners: [
+        { rank: 1, name: 'meeting-notes', displayName: '会议整理', authorName: '作者甲', prizePersonDays: 25, prizeUniqueUsers: 19, installs: 50 },
+      ],
+      runnerUps: [
+        { rank: 4, name: 'skill-runner', displayName: '候补技能', authorName: '作者乙', prizePersonDays: 9, prizeUniqueUsers: 4, installs: 12 },
+      ],
+      excluded: [
+        { overallRank: 2, name: 'skill-dept', displayName: '效率助手', authorName: '作者甲', prizePersonDays: 18, prizeUniqueUsers: 9, reason: 'department', reasonLabel: '指定部门不参奖' },
+        { overallRank: null, name: 'image', displayName: '生图和改图', authorName: '', prizePersonDays: 100, prizeUniqueUsers: 20, reason: 'preinstalled', reasonLabel: '系统预装' },
+      ],
+      history: [
+        {
+          start: '2026-11-30',
+          end: '2026-12-06',
+          label: '2026-11-30 ~ 2026-12-06',
+          confirmedAt: '2026-12-07T10:00:00+08:00',
+          winners: [
+            { rank: 1, name: 'past-winner', displayName: '往期冠军', authorName: '作者甲', prizePersonDays: 20, prizeUniqueUsers: 10 },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+async function rawRequest(t, extra = {}) {
+  const f = fixture(t, extra);
+  const handler = createSharedSkillsHandler({
+    store: f.store, execute: f.execute, origin: 'https://partner.example',
+    authenticate: req => ({ alice, bob, it })[req.headers.cookie] || null,
+    tokenAuthenticate: req => req.headers.authorization === 'Bearer approver' ? it : null,
+  });
+  const server = http.createServer(async (req, res) => {
+    if (!await handler(req, res, new URL(req.url, 'http://local'))) { res.writeHead(404); res.end(); }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  return {
+    ...f,
+    raw: async (route, { method = 'GET', cookie = '', headers = {} } = {}) => {
+      const pathname = route.startsWith('/_wp/') ? route : `/_wp/market/shared${route}`;
+      const response = await fetch(`http://127.0.0.1:${server.address().port}${pathname}`, {
+        method, redirect: 'manual', headers: { ...(cookie ? { cookie } : {}), ...headers },
+      });
+      return { status: response.status, headers: response.headers, text: await response.text() };
+    },
+  };
+}
+
+test('awardsUsers allowlist gates awards payload, extended windows and /awards page by unionId, slug or wildcard', async t => {
+  const snapshot = awardsSnapshot();
+  // 1) Closed awardsUsers, open dauUsers: ordinary DAU users keep legacy shape without awards/thisWeek/lastWeek.
+  const dauOnly = await rawRequest(t, { dauUsers: ['*'], awardsUsers: [] });
+  await dauOnly.store.saveDau(it, snapshot);
+  const bobList = dauOnly.store.list(bob);
+  assert.ok(bobList.dau);
+  assert.equal(Object.hasOwn(bobList.dau, 'awards'), false);
+  assert.deepEqual(Object.keys(bobList.dau.windows).sort(), ['last30d', 'last7d', 'today']);
+  assert.equal((await dauOnly.raw('/awards', { cookie: 'bob' })).status, 403);
+  const bobDauRes = await dauOnly.raw('/dau', { cookie: 'bob' });
+  assert.equal(bobDauRes.status, 200);
+  const bobDau = JSON.parse(bobDauRes.text);
+  assert.equal(Object.hasOwn(bobDau, 'awards'), false);
+  assert.deepEqual(Object.keys(bobDau.windows).sort(), ['last30d', 'last7d', 'today']);
+
+  // 2) Unauthenticated /awards redirects 302 to login; non-GET returns 405 for authorized users.
+  const anon = await dauOnly.raw('/awards');
+  assert.equal(anon.status, 302);
+  assert.equal(anon.headers.get('location'), '/_wp/login?next=%2F_wp%2Fmarket%2Fshared%2Fawards');
+  assert.equal(anon.headers.get('cache-control'), 'no-store');
+  assert.equal((await dauOnly.raw('/awards', { method: 'POST', cookie: '' })).status, 401);
+  // Approver not in awardsUsers is also rejected with 403 on GET /awards (consistent with store.dau/list); POST returns 405.
+  assert.equal((await dauOnly.raw('/awards', { cookie: 'it' })).status, 403);
+  assert.equal((await dauOnly.raw('/awards', { method: 'POST', cookie: 'it' })).status, 405);
+
+  // 3) awardsUsers by unionId (even when dauUsers is empty): grants /dau, list().dau with awards, and /awards page.
+  const byUnion = await rawRequest(t, { dauUsers: [], awardsUsers: [alice.unionId] });
+  await byUnion.store.saveDau(it, snapshot);
+  assert.equal(Object.hasOwn(byUnion.store.list(bob), 'dau'), false);
+  assert.equal((await byUnion.raw('/dau', { cookie: 'bob' })).status, 403);
+  assert.equal((await byUnion.raw('/awards', { cookie: 'bob' })).status, 403);
+  assert.equal((await byUnion.raw('/dau', { cookie: 'it' })).status, 403);
+  assert.equal((await byUnion.raw('/dau?audit=1', { cookie: 'it' })).status, 200);
+  const aliceList = byUnion.store.list(alice);
+  assert.ok(aliceList.dau?.awards);
+  assert.ok(aliceList.dau.windows.thisWeek);
+  assert.ok(aliceList.dau.windows.lastWeek);
+  assert.equal(aliceList.dau.windows.thisWeek.eligible[1].awardReasonLabel, '指定部门不参奖');
+  const aliceDau = JSON.parse((await byUnion.raw('/dau', { cookie: 'alice' })).text);
+  assert.deepEqual(aliceDau, aliceList.dau);
+
+  // 4) awardsUsers by slug and wildcard.
+  const bySlug = await rawRequest(t, { dauUsers: [], awardsUsers: ['bob'] });
+  await bySlug.store.saveDau(it, snapshot);
+  assert.ok(bySlug.store.list(bob).dau?.awards);
+  assert.equal((await bySlug.raw('/awards', { cookie: 'bob' })).status, 200);
+  assert.equal((await bySlug.raw('/awards', { cookie: 'alice' })).status, 403);
+
+  const wildcard = await rawRequest(t, { dauUsers: [], awardsUsers: ['*'] });
+  await wildcard.store.saveDau(it, snapshot);
+  for (const user of [alice, bob, it]) {
+    assert.ok(wildcard.store.list(user).dau?.awards);
+    assert.equal((await wildcard.raw('/awards', { cookie: user.slug })).status, 200);
+    assert.equal((await wildcard.raw('/dau', { cookie: user.slug })).status, 200);
+  }
+});
+
+test('GET /_wp/market/shared/awards returns strict CSP HTML with client fetch and zero audit leakage', async t => {
+  const f = await rawRequest(t, { dauUsers: [], awardsUsers: ['alice'] });
+  await f.store.saveDau(it, awardsSnapshot());
+  const page = await f.raw('/awards', { cookie: 'alice' });
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(page.headers.get('cache-control'), 'no-store');
+  assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(page.headers.get('content-security-policy'), [
+    "default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'",
+    "connect-src 'self'", "frame-ancestors 'none'", "base-uri 'none'",
+  ].join('; '));
+  assert.match(page.text, /测试预览页 · 仅授权成员可见/);
+  assert.match(page.text, /\/_wp\/market\/shared\/dau/);
+  assert.match(page.text, /\/#\/market/);
+  assert.match(page.text, /上周奖金榜/);
+  assert.match(page.text, /热门日活榜/);
+  assert.doesNotMatch(page.text, /dailyAudit|authorSlug|totalPvcsScanned|cronOnlyPersonDays|authorPersonDays|读者乙|innerHTML/);
+
+  // Execute the page's inline script against the real /dau response to verify runtime DOM rendering.
+  const scriptMatch = /<script>([\s\S]*)<\/script>/.exec(page.text);
+  assert.ok(scriptMatch);
+  const dauPayload = JSON.parse((await f.raw('/dau', { cookie: 'alice' })).text);
+  class El {
+    constructor(tag) { this.tagName = tag; this.className = ''; this.textContent = ''; this.children = []; this.dataset = {}; this.listeners = {}; }
+    appendChild(child) { this.children.push(child); return child; }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(name, value) { this[name] = value; }
+    addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
+    click() { for (const fn of this.listeners.click || []) fn({}); }
+  }
+  const allText = node => [node.textContent, ...node.children.map(allText)].filter(Boolean).join('\n');
+  const findAll = (node, pred) => [...(pred(node) ? [node] : []), ...node.children.flatMap(child => findAll(child, pred))];
+  const mainEl = new El('main'); mainEl.dataset.endpoint = '/_wp/market/shared/dau';
+  const updatedEl = new El('span'); const statusEl = new El('p'); const contentEl = new El('div'); const refreshBtn = new El('button');
+  const segAwards = new El('button'); segAwards.dataset.view = 'awards';
+  const segDau = new El('button'); segDau.dataset.view = 'dau';
+  let fetches = 0;
+  runInNewContext(scriptMatch[1], {
+    document: {
+      createElement: tag => new El(tag),
+      querySelector: sel => sel === 'main' ? mainEl : null,
+      querySelectorAll: sel => sel === '.seg-btn' ? [segAwards, segDau] : [],
+      getElementById: id => ({ 'updated-at': updatedEl, status: statusEl, 'board-content': contentEl, 'refresh-btn': refreshBtn })[id] || null,
+    },
+    fetch: async url => {
+      assert.equal(url, '/_wp/market/shared/dau');
+      fetches++;
+      return { ok: true, status: 200, json: async () => structuredClone(dauPayload) };
+    },
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(fetches, 1);
+  assert.match(updatedEl.textContent, /2026-12-07T18:26:53\+08:00/);
+  const awardsText = allText(contentEl);
+  assert.match(awardsText, /技能上架限时有奖 · 上周奖金榜/);
+  assert.match(awardsText, /会议整理/);
+  assert.match(awardsText, /第 2 名空缺/);
+  assert.match(awardsText, /指定部门不参奖/);
+  assert.match(awardsText, /往期冠军/);
+  segDau.click();
+  const dauText = allText(contentEl);
+  assert.match(dauText, /热门技能日活榜/);
+  assert.match(dauText, /本周（周一至今）/);
+  assert.match(dauText, /上周（周一~周日）/);
+  assert.match(dauText, /指定部门不参奖/);
+  assert.equal(findAll(contentEl, n => n.className.includes('tab-btn')).length, 4);
+  refreshBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(fetches, 2);
+});
+
+test('DAU validation enforces awards and extended window schemas and rejects invalid payloads', async t => {
+  const f = await dauHttp(t, { dauUsers: ['*'], awardsUsers: ['*'] });
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: 'it', body: awardsSnapshot() })).status, 200);
+
+  const invalid = [];
+  const push = mutate => { const copy = awardsSnapshot(); mutate(copy); invalid.push(copy); };
+  push(p => { p.awards = null; });
+  push(p => { p.awards = []; });
+  push(p => { p.awards.status = 'draft'; });
+  push(p => { p.awards.period.start = '2026-02-30'; });
+  push(p => { p.awards.period.end = '12-13'; });
+  push(p => { p.awards.minUniqueUsers = -1; });
+  push(p => { p.awards.minUniqueUsers = 2.5; });
+  push(p => { p.awards.rules = ['']; });
+  push(p => { p.awards.rules = ['x'.repeat(301)]; });
+  push(p => { p.awards.winners = 'none'; });
+  push(p => { p.awards.winners[0].rank = 0; });
+  push(p => { p.awards.winners[0].name = '../bad'; });
+  push(p => { p.awards.winners[0].prizePersonDays = -2; });
+  push(p => { p.awards.winners[0].prizeUniqueUsers = '5'; });
+  push(p => { p.awards.winners[0].installs = -1; });
+  push(p => { p.awards.runnerUps[0].rank = -1; });
+  push(p => { p.awards.excluded[0].reason = 'invalid_reason'; });
+  push(p => { p.awards.excluded[0].overallRank = -1; });
+  push(p => { p.awards.excluded[0].overallRank = 1.5; });
+  push(p => { p.awards.excluded[0].overallRank = '2'; });
+  push(p => { p.awards.excluded[0].reasonLabel = 'x'.repeat(81); });
+  push(p => { p.awards.history[0].start = '2026-13-01'; });
+  push(p => { p.awards.history[0].winners[0].name = 'Bad_Name'; });
+  push(p => { p.windows.thisWeek.start = 'invalid'; });
+  push(p => { p.windows.lastWeek.eligible[0].awardReason = 'unknown'; });
+  push(p => { p.windows.lastWeek.eligible[0].awardReasonLabel = 'x'.repeat(81); });
+  push(p => { p.windows.lastWeek.eligible[0].awardTag = 'x'.repeat(65); });
+
+  for (const body of invalid) {
+    const res = await f.request('/dau', { method: 'POST', cookie: 'it', body });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.message, '日活统计数据格式无效。');
+  }
+
+  // overallRank: 0 is accepted by validation (e.g. preinstalled skills) and normalized to null on sanitization.
+  const zeroRank = awardsSnapshot();
+  zeroRank.awards.excluded[1].overallRank = 0;
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: 'it', body: zeroRank })).status, 200);
+  const loaded = (await f.request('/dau', { cookie: 'alice' })).body;
+  assert.equal(loaded.awards.excluded[1].overallRank, null);
+});
+
+test('DAU sanitization deeply strips private and audit fields from awards and extended windows', async t => {
+  const f = fixture(t, { dauUsers: ['bob'], awardsUsers: ['alice'] });
+  const snapshot = awardsSnapshot();
+  snapshot.awards.secretTop = 'leak-top';
+  snapshot.awards.period.dailyAudit = 'leak-period';
+  snapshot.awards.winners[0].authorSlug = 'leak-winner-slug';
+  snapshot.awards.winners[0].dailyAudit = { '2026-12-07': [{ slug: 'secret' }] };
+  snapshot.awards.runnerUps[0].totalPersonDays = 999;
+  snapshot.awards.excluded[0].authorSlug = 'leak-excluded-slug';
+  snapshot.awards.history[0].secretWeek = 'leak-week';
+  snapshot.awards.history[0].winners[0].authorSlug = 'leak-history-slug';
+  snapshot.windows.thisWeek.extraAudit = 'leak-window';
+  snapshot.windows.thisWeek.eligible[0].authorSlug = 'leak-thisweek-slug';
+  await f.store.saveDau(it, snapshot);
+
+  const aliceDau = f.store.dau(alice);
+  assert.ok(aliceDau.awards);
+  assert.ok(aliceDau.windows.thisWeek);
+  assert.ok(aliceDau.windows.lastWeek);
+  assert.doesNotMatch(JSON.stringify(aliceDau), /leak-|secret|dailyAudit|authorSlug|totalPersonDays|authorPersonDays|cronOnlyPersonDays|totalPvcsScanned|读者乙/);
+  assert.deepEqual(Object.keys(aliceDau.awards).sort(), ['excluded', 'history', 'minUniqueUsers', 'period', 'rules', 'runnerUps', 'status', 'winners']);
+  assert.deepEqual(Object.keys(aliceDau.awards.winners[0]).sort(), ['authorName', 'displayName', 'installs', 'name', 'prizePersonDays', 'prizeUniqueUsers', 'rank']);
+  assert.deepEqual(Object.keys(aliceDau.awards.excluded[0]).sort(), ['authorName', 'displayName', 'name', 'overallRank', 'prizePersonDays', 'prizeUniqueUsers', 'reason', 'reasonLabel']);
+
+  // Bob is only in dauUsers (not awardsUsers): receives legacy DAU without awards/thisWeek/lastWeek or award tags.
+  const bobDau = f.store.dau(bob);
+  assert.equal(Object.hasOwn(bobDau, 'awards'), false);
+  assert.deepEqual(Object.keys(bobDau.windows).sort(), ['last30d', 'last7d', 'today']);
+  assert.doesNotMatch(JSON.stringify(bobDau), /awardReason|awardTag|leak-|dailyAudit|authorSlug/);
 });
