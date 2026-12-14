@@ -252,7 +252,7 @@ function bootOverlay({ clientSettings, agentsManagement, assistantsList, homeBut
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     setAttribute() {},
     getAttribute: () => null,
-    style: {},
+    style: { getPropertyValue: () => '', setProperty() {} },
     querySelectorAll: () => [],
     querySelector: () => null,
   };
@@ -513,3 +513,157 @@ test('assets & packaging: gemini.svg exists in rebrand and default org, rebrand.
   const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'image/Dockerfile'), 'utf8');
   assert.match(dockerfile, /wp-codex-acp-bridge\.mjs/);
 });
+
+test('wp-overlay.js: delayed /api/settings/client still replaces placeholder/title Claude -> Gemini and waits in renamedResponse', async () => {
+  let resolveSettings;
+  const settingsPromise = new Promise(resolve => { resolveSettings = resolve; });
+
+  const inputAttrs = {
+    placeholder: 'Ask Claude Code anything...',
+    title: 'Claude Code helper',
+  };
+  const mockInput = {
+    getAttribute: k => (k in inputAttrs ? inputAttrs[k] : null),
+    setAttribute: (k, v) => { inputAttrs[k] = String(v); },
+  };
+
+  let domReadyCb = null;
+  const storage = new Map();
+  const docEl = {
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {},
+    getAttribute: () => null,
+    style: { getPropertyValue: () => '', setProperty() {} },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  };
+  const bodyEl = {
+    appendChild() {},
+    contains: () => false,
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  };
+  const mockDocument = {
+    documentElement: docEl,
+    body: bodyEl,
+    head: { appendChild() {} },
+    title: 'WorkPartner',
+    hidden: false,
+    activeElement: null,
+    addEventListener(ev, cb) { if (ev === 'DOMContentLoaded') domReadyCb = cb; },
+    removeEventListener() {},
+    createElement: tag => ({
+      tagName: tag.toUpperCase(),
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      setAttribute() {},
+      getAttribute: () => null,
+      appendChild() {},
+      remove() {},
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ top: 0, left: 0, right: 100, bottom: 30, width: 100, height: 30 }),
+    }),
+    createTreeWalker: () => ({ nextNode: () => null }),
+    querySelector: () => null,
+    querySelectorAll: sel => {
+      if (sel.includes('placeholder*="Claude"') || sel.includes('placeholder*="Claude Code"')) return [mockInput];
+      return [];
+    },
+  };
+
+  const jsonResponse = data => new Response(JSON.stringify({ success: true, data }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+
+  const baseFetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url === '/api/settings/client') {
+      const cfg = await settingsPromise;
+      return jsonResponse(cfg);
+    }
+    if (url === '/api/assistants') {
+      return jsonResponse([
+        { id: 'bare:claude-bare', agent_id: 'claude-bare', name: 'Claude Code', avatar: '/logos/claude.svg', backend: 'claude' },
+      ]);
+    }
+    if (url === '/_wp/api/effort') return new Response('', { status: 404 });
+    return jsonResponse([]);
+  };
+
+  const sandbox = {
+    console, Date, Math, JSON, Object, Array, Map, Set, WeakMap, WeakSet, Promise, RegExp, Error, URL, Response, Headers,
+    setTimeout: fn => { const id = setTimeout(fn, 0); id.unref?.(); return id; },
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: fn => { const id = setTimeout(fn, 0); id.unref?.(); return id; },
+    cancelAnimationFrame: () => {},
+    queueMicrotask,
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { hash: '#/guid', pathname: '/', search: '', href: 'http://workpartner.invalid/#/guid', replace() {} },
+    history: { replaceState() {}, pushState() {} },
+    navigator: { language: 'zh-CN', userAgent: 'test' },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+    localStorage: {
+      getItem: k => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: k => storage.delete(k),
+    },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    NodeFilter: { SHOW_TEXT: 4 },
+    document: mockDocument,
+    fetch: baseFetch,
+    addEventListener() {},
+    removeEventListener() {},
+    WpSmoothText: { SmoothText: class {}, repairStreamingMarkdown: x => x },
+    wpSettings: { get: () => ({ language: 'zh-CN' }), subscribe: () => () => {}, ready: Promise.resolve() },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const rawSrc = fs.readFileSync(OVERLAY_SCRIPT, 'utf8')
+    .replace('  /* __WP_COPY__ */', 'var COPY = { "zh-CN": { model: "模型", effort: "推理强度", low: "快速", medium: "标准", high: "深度" } };')
+    .replaceAll('__WP_WORKDIR__', '/data/work')
+    .replaceAll('__WP_PERMISSION__', 'bypassPermissions');
+
+  vm.createContext(sandbox);
+  vm.runInContext(rawSrc, sandbox, { filename: 'wp-overlay.js' });
+
+  // Fire DOMContentLoaded BEFORE /api/settings/client resolves -> initially rewrites "Claude Code" -> "Claude"
+  if (domReadyCb) domReadyCb();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(inputAttrs.placeholder, 'Ask Claude anything...');
+  assert.equal(inputAttrs.title, 'Claude helper');
+
+  // Fire /api/assistants BEFORE settings resolve -> must wait for settings and return Gemini
+  const earlyAssistantsPromise = sandbox.fetch('/api/assistants').then(r => r.json());
+
+  // Now resolve /api/settings/client with Gemini-only catalog
+  resolveSettings({
+    'wp.modelConfig': {
+      catalog: {
+        codex: [],
+        claude: [{ id: 'gemini/gemini-3.5-pro', key: 'gemini/gemini-3.5-pro', name: 'Gemini 3.5 Pro', also: [] }],
+      },
+      defaults: { claude: 'gemini/gemini-3.5-pro', effort: 'medium' },
+    },
+    'wp.models': ['gemini/gemini-3.5-pro'],
+  });
+
+  const earlyAssistants = await earlyAssistantsPromise;
+  assert.equal(earlyAssistants.data[0].name, 'Gemini');
+  assert.equal(earlyAssistants.data[0].avatar, '/assets/wp-agents/gemini.svg');
+
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(inputAttrs.placeholder, 'Ask Gemini anything...');
+  assert.equal(inputAttrs.title, 'Gemini helper');
+});
+

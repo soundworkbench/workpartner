@@ -585,10 +585,16 @@ export function createCodexAcpBridge({
     ) {
       return Promise.resolve();
     }
+    if (connectPromise) {
+      if (wsModel === model && wsEffort === effort) return connectPromise;
+      const prevAttempt = connectAttempt;
+      if (prevAttempt) prevAttempt.abort('config_changed');
+    }
     if (ws && (!wsReady || !wsInitialized || wsClosing || wsModel !== model || wsEffort !== effort)) {
       dropConnection(wsClosing ? 'upstream_closing' : 'config_changed', { terminate: !wsReady || !wsInitialized });
     }
-    if (connectPromise) return connectPromise;
+    wsModel = model;
+    wsEffort = effort;
 
     let aborted = false;
     let currentSock = null;
@@ -717,7 +723,9 @@ export function createCodexAcpBridge({
               wsClosing = false;
               wsReady = false;
               wsInitialized = false;
-              failAllPending(`Upstream socket closed (${detail})`);
+              const closeErr = new Error(`Upstream socket closed (${detail})`);
+              if (code === 4029) closeErr.statusCode = 429;
+              failAllPending(closeErr);
             }
           });
         });

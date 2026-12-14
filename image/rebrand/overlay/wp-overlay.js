@@ -674,7 +674,8 @@
   }
   function renamedResponse(r) {
     if (!/json/.test(r.headers.get('content-type') || '')) return r;
-    return r.clone().text().then(function (t) {
+    var ready = modelSettingsLoaded ? Promise.resolve() : modelSettingsReady;
+    return ready.then(function () { return r.clone().text(); }).then(function (t) {
       var j = JSON.parse(t);
       var d = j && j.data;
       if (d && Array.isArray(d.items)) d.items.forEach(remember); else if (d && d.id) remember(d);
@@ -1162,10 +1163,19 @@
       if (to && to !== value) n.nodeValue = n.nodeValue.replace(value, to);
     }
     var claudeLabel = claudeDisplayName();
-    document.querySelectorAll('[placeholder*="Claude Code"],[placeholder*="Codex"],[title*="Claude Code"],[title*="Codex"]').forEach(function (el) {
+    var claudeOnlyGemini = isGeminiOnlyClaudeCatalog();
+    var attrSelector = claudeOnlyGemini
+      ? '[placeholder*="Claude"],[placeholder*="Codex"],[title*="Claude"],[title*="Codex"]'
+      : '[placeholder*="Claude Code"],[placeholder*="Codex"],[title*="Claude Code"],[title*="Codex"]';
+    document.querySelectorAll(attrSelector).forEach(function (el) {
       ['placeholder', 'title'].forEach(function (a) {
         var v = el.getAttribute(a);
-        if (v) el.setAttribute(a, v.replace(/Claude Code/g, claudeLabel).replace(/Codex( CLI)?/g, 'ChatGPT'));
+        if (!v) return;
+        var next = claudeOnlyGemini
+          ? v.replace(/\bClaude( Code)?\b/g, claudeLabel)
+          : v.replace(/Claude Code/g, claudeLabel);
+        next = next.replace(/Codex( CLI)?/g, 'ChatGPT');
+        if (next !== v) el.setAttribute(a, next);
       });
     });
   }

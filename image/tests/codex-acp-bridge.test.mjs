@@ -1307,3 +1307,99 @@ test('wp-codex-acp-bridge HTTP 429 retry: emits thought chunk, recovers on retry
   assert.equal(b2.getState().connected, false);
 });
 
+test('wp-codex-acp-bridge concurrent connectPromise & close 4029: second call during handshake reuses socket instead of dropping it, and close 4029 retries', async t => {
+  const dir = makeTempDir('wp-bridge-conc-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-conc\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let connections = 0;
+  let close4029Remaining = 1;
+  let releaseReady;
+  const readyGate = new Promise(resolve => { releaseReady = resolve; });
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', ws => {
+    connections += 1;
+    if (close4029Remaining > 0) {
+      close4029Remaining -= 1;
+      ws.close(4029, 'busy');
+      return;
+    }
+    readyGate.then(() => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+      }
+    });
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+      } else if (msg.method === 'session/new') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: 'up-conc-1' } } }));
+      } else if (msg.method === 'session/prompt') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', sessionId: msg.params.sessionId } } }));
+      } else if (msg.method === 'session/ping_custom') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { ok: true } } }));
+      }
+    });
+  });
+
+  const out = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    retry429DelaysMs: [10, 10],
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => bridge.close());
+
+  await bridge.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  await bridge.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } }));
+  const localId = out.find(m => m.id === 2).result.sessionId;
+
+  // Start prompt (first attempt gets close 4029 -> retries -> waits on readyGate)
+  const p1 = bridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'hello concurrent' }] },
+  }));
+
+  // Wait until second socket is connected and waiting on _gateway/ready
+  for (let i = 0; i < 40 && connections < 2; i++) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.equal(connections, 2);
+
+  // Fire a second forwarded request while connectPromise is still in flight
+  const p2 = bridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/ping_custom',
+    params: { sessionId: localId },
+  }));
+
+  await new Promise(resolve => setTimeout(resolve, 20));
+  releaseReady();
+
+  await Promise.all([p1, p2]);
+  assert.equal(connections, 2, 'Concurrent request during handshake must reuse in-flight connectPromise');
+  assert.equal(out.find(m => m.id === 3)?.result?.stopReason, 'end_turn');
+  assert.equal(out.find(m => m.id === 4)?.result?.ok, true);
+});
+
+
