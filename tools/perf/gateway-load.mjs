@@ -62,8 +62,11 @@ try {
     const first = await request(route, { 'accept-encoding': 'br, gzip' });
     assert.equal(first.status, 200);
     const second = await request(route, { 'accept-encoding': 'br, gzip', 'if-none-match': first.headers.etag || '' });
+    assert.equal(second.status, 304);
+    assert.equal(second.body.length, 0);
+    assert.equal(second.headers['cache-control'], 'private, no-cache');
     rows.push([route, '200（版本化 JS immutable，其他 private, no-cache）', fields(first)]);
-    rows.push([`${route} 条件请求`, '304，无正文', fields(second)]);
+    rows.push([`${route} 条件请求`, '304，private, no-cache，无正文', fields(second)]);
     if (first.headers['content-encoding'] === 'br') {
       assert.deepEqual(brotliDecompressSync(first.body), rawReply.body);
       const ratio = ((1 - first.body.length / rawReply.body.length) * 100).toFixed(1);

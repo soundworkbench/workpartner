@@ -49,7 +49,9 @@ export function aionuiResponseHeaders(upstream, etag, status = 200, requestUrl =
   const policy = String(headers['cache-control'] || '');
   const contentType = headers['content-type'] ?? Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
   if (!policy) headers['cache-control'] = 'private, no-cache';
-  if (['GET', 'HEAD'].includes(method) && status === 200 && immutableAsset(requestUrl, contentType)
+  if (['GET', 'HEAD'].includes(method) && status === 200
+    && typeof contentType === 'string' && contentType.trim() !== ''
+    && immutableAsset(requestUrl, contentType)
     && !/(?:^|,)\s*(?:private|no-store|no-transform)(?:\s*(?:=|,|$))/i.test(policy)
     && (!policy || /(?:^|,)\s*(?:public|immutable)\s*(?:,|$)/i.test(policy))) {
     // 资源需登录访问，只允许浏览器私有缓存，避免共享缓存泄露。

@@ -290,7 +290,7 @@ for (const [policy, expected] of [
   ['public, no-transform', 'public, no-transform'],
 ]) {
   test(`immutable respects upstream policy ${policy}`, () => {
-    const headers = policy ? { 'cache-control': policy } : {};
+    const headers = { 'content-type': 'application/javascript', ...(policy ? { 'cache-control': policy } : {}) };
     assert.equal(aionuiResponseHeaders(headers, '"x"', 200, '/assets/app-AbCd1234%2Eimm.js?q=1')['cache-control'], expected);
     assert.equal(aionuiResponseHeaders(headers, '"x"', 200, '/assets/app-AbCd1234.js?wp=0123456789abcdef')['cache-control'], expected);
   });
@@ -333,9 +333,18 @@ for (const [method, status, requestUrl] of [
   ['GET', 200, '/assets/%ZZ.imm.js'],
 ]) {
   test(`immutable is excluded for ${method} ${status} ${requestUrl}`, () => {
-    assert.equal(aionuiResponseHeaders({}, '"x"', status, requestUrl, method)['cache-control'], 'private, no-cache');
+    assert.equal(aionuiResponseHeaders({ 'content-type': 'application/javascript' }, '"x"', status, requestUrl, method)['cache-control'], 'private, no-cache');
   });
 }
+
+test('immutable is never granted for 304 responses or 200 responses missing Content-Type', () => {
+  for (const route of ['/assets/index.js?wp=0123456789abcdef', '/assets/app-AbCd1234.imm.js']) {
+    assert.equal(aionuiResponseHeaders({}, undefined, 304, route, 'GET')['cache-control'], 'private, no-cache', `304 empty ${route}`);
+    assert.equal(aionuiResponseHeaders({ 'content-type': 'application/javascript' }, undefined, 304, route, 'GET')['cache-control'], 'private, no-cache', `304 js ${route}`);
+    assert.equal(aionuiResponseHeaders({}, '"x"', 200, route, 'GET')['cache-control'], 'private, no-cache', `200 missing ct ${route}`);
+    assert.equal(aionuiResponseHeaders({ 'content-type': '   ' }, '"x"', 200, route, 'GET')['cache-control'], 'private, no-cache', `200 blank ct ${route}`);
+  }
+});
 
 test('immutable validates Content-Type to prevent caching SPA fallback HTML', () => {
   // SPA fallback returning 200 text/html for missing ?wp= JS must stay private, no-cache.
@@ -388,7 +397,7 @@ test('mergeVary preserves wildcard * and compressible rejects obfuscated /api pa
   assert.equal(mergeVary('cookie, *', 'accept-encoding'), '*');
   assert.equal(mergeVary('cookie', 'accept-encoding'), 'cookie, accept-encoding');
   const headers = { 'content-type': 'application/json', 'content-length': '2048' };
-  for (const url of ['//api/x', '/\\api/x', '/%2fapi/x', '/%61pi/x', '/%2F%41PI/x', '/api/x']) {
+  for (const url of ['//api/x', '/\\api/x', '/%5capi/x', '/%5Capi/x', '/api%5cx', '/%2fapi/x', '/%61pi/x', '/%2F%41PI/x', '/api/x']) {
     assert.equal(compressible(headers, 200, { method: 'GET', url, headers: {} }, 'br'), false, url);
   }
   assert.equal(compressible(headers, 200, { method: 'GET', url: '/assets/data.json', headers: {} }, 'br'), true);
@@ -516,6 +525,7 @@ test('real gateway response chain handles compression, caching, voice client.js,
         const response = spec.error && !login ? new Readable({ read() { this.push(payload.subarray(0, 100)); this.destroy(new Error('upstream interrupted')); } }) : Readable.from([payload]);
         response.statusCode = login ? 200 : (spec.status || 200);
         response.headers = login ? { 'set-cookie': ['session=synthetic'] } : { 'content-type': 'application/javascript', 'content-length': String(payload.length), ...spec.headers };
+        if (!login && spec.noContentType) delete response.headers['content-type'];
         callback(response);
       }); done();
     } });
@@ -569,7 +579,8 @@ test('real gateway response chain handles compression, caching, voice client.js,
     const before = hits;
     const cached = await request(undefined, { 'if-none-match': marked.headers.etag });
     assert.equal(cached.status, 304); assert.equal(hits, before);
-    assert.equal(cached.headers['cache-control'], marked.headers['cache-control']);
+    assert.equal(cached.headers['cache-control'], 'private, no-cache');
+    assert.equal(cached.headers.etag, marked.headers.etag);
     for (const status of [200, 304]) {
       spec = { status, headers: { etag: '"orca-asset"' } };
       const forwarded = hits;
@@ -595,7 +606,25 @@ test('real gateway response chain handles compression, caching, voice client.js,
     const second = await request(versioned, { 'accept-encoding': 'br', 'if-none-match': first.headers.etag });
     assert.equal(second.status, 304);
     assert.equal(hits, forwarded);
-    assert.equal(second.headers['cache-control'], 'private, max-age=31536000, immutable');
+    assert.equal(second.headers['cache-control'], 'private, no-cache');
+    assert.equal(second.headers.etag, first.headers.etag);
+
+    // SPA fallback HTML and missing Content-Type on versioned routes never get upgraded to immutable on 200 or 304.
+    spec = { headers: { 'content-type': 'text/html; charset=utf-8' } };
+    const fallbackRoute = '/assets/missing.js?wp=0123456789abcdef';
+    const fallback200 = await request(fallbackRoute, { 'accept-encoding': 'br' });
+    assert.equal(fallback200.status, 200);
+    assert.equal(fallback200.headers['cache-control'], 'private, no-cache');
+    const fallback304 = await request(fallbackRoute, { 'accept-encoding': 'br', 'if-none-match': fallback200.headers.etag });
+    assert.equal(fallback304.status, 304);
+    assert.equal(fallback304.headers['cache-control'], 'private, no-cache');
+
+    spec = { noContentType: true };
+    for (const route of ['/assets/no-ct.js?wp=0123456789abcdef', '/assets/no-ct-AbCd1234.imm.js']) {
+      const noCt = await request(route, { 'accept-encoding': 'identity' });
+      assert.equal(noCt.status, 200, route);
+      assert.equal(noCt.headers['cache-control'], 'private, no-cache', route);
+    }
 
     for (const route of ['/assets/index-AbCd1234.css', '/assets/index-AbCd1234.css?wp=0123456789abcdef', '/sw.js', '/index.html', '/?classic']) {
       spec = { headers: { 'content-type': route.endsWith('.css') ? 'text/css' : route.endsWith('.js') ? 'application/javascript' : 'text/html' } };
@@ -641,7 +670,8 @@ test('real gateway response chain handles compression, caching, voice client.js,
     const forwarded = hits;
     const second = await request(undefined, { 'accept-encoding': encoding, 'if-none-match': first.headers.etag });
     assert.equal(second.status, 304); assert.equal(second.body.length, 0); assert.match(second.headers.vary, /accept-encoding/);
-    assert.equal(second.headers['cache-control'], first.headers['cache-control']);
+    assert.equal(second.headers['cache-control'], 'private, no-cache');
+    assert.equal(second.headers.etag, first.headers.etag);
     assert.equal(hits, forwarded, 'a cached conditional request must not reach the upstream');
     assert.equal(second.headers['content-encoding'], undefined);
     assert.equal(second.headers['content-length'], undefined);
@@ -710,10 +740,12 @@ test('real gateway response chain handles compression, caching, voice client.js,
     assert.equal(second.headers['content-encoding'], undefined); assert.equal(second.headers['content-length'], undefined);
   });
 
-  await t.test('marked asset 304 uses its path cache policy', async () => {
+  await t.test('marked asset 304 does not upgrade cache policy to immutable', async () => {
     spec = { headers: { 'cache-control': 'private, no-store' } }; const first = await request();
     assert.equal(first.headers['cache-control'], 'private, no-store');
-    const second = await request(undefined, { 'if-none-match': first.headers.etag }); assert.equal(second.headers['cache-control'], 'private, max-age=31536000, immutable');
+    const second = await request(undefined, { 'if-none-match': first.headers.etag });
+    assert.equal(second.status, 304);
+    assert.equal(second.headers['cache-control'], 'private, no-cache');
   });
 
   await t.test('client.js supports voice + aiScore with br/gzip, 304, allowlist change invalidation and outsider/anonymous isolation', async () => {

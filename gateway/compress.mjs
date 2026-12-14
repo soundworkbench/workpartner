@@ -32,7 +32,7 @@ export function compressible(headers, status, req, encoding) {
   const rawUrl = String(req.url || '/');
   if (rawUrl.startsWith('//') || rawUrl.startsWith('/\\')) return false;
   let pathname;
-  try { pathname = decodeURIComponent(new URL(rawUrl, 'http://gateway').pathname); } catch { return false; }
+  try { pathname = decodeURIComponent(new URL(rawUrl, 'http://gateway').pathname).replace(/\\/g, '/'); } catch { return false; }
   if (req.headers?.range !== undefined || /^\/+api(?:\/|$)/i.test(pathname) || headers['set-cookie'] !== undefined
     || /(?:^|,)\s*no-transform\s*(?:,|$)/i.test(String(headers['cache-control'] || ''))) return false;
   if (headers['content-encoding'] !== undefined || String(headers['x-accel-buffering'] || '').toLowerCase() === 'no') return false;

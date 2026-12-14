@@ -261,7 +261,11 @@ function conditionalHeaders(headers) {
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !['content-length', 'content-encoding', 'transfer-encoding', 'content-type'].includes(name.toLowerCase())));
 }
 
-function sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, statusCode, upstreamHeaders, stream) {
+function sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, statusCode, upstreamHeaders, stream, lost = r.lost) {
+  if (res.destroyed || res.closed || res.writableEnded) {
+    stream.destroy();
+    return;
+  }
   const responseHeaders = r.responseHeaders(upstreamHeaders, etag, statusCode, req.url, req.method);
   const useCompression = compressible(upstreamHeaders, statusCode, req, requestedEncoding);
   const responseEtag = encodedEtag(responseHeaders.etag, useCompression ? requestedEncoding : null);
@@ -277,7 +281,7 @@ function sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, st
     stream.on("data", chunk => { size += chunk.length; if (size <= 65536) parts.push(chunk); });
     stream.on("end", () => { if (size <= 65536) chatTitles.created(r, Buffer.concat(parts).toString()); });
   }
-  proxyPipeline(stream, res, { transform: useCompression ? compressor(requestedEncoding) : null, lost: r.lost });
+  proxyPipeline(stream, res, { transform: useCompression ? compressor(requestedEncoding) : null, lost });
 }
 
 function proxy(req, res, r, body, retried) {
@@ -288,32 +292,59 @@ function proxy(req, res, r, body, retried) {
   const matched = String(req.headers['if-none-match'] || '').split(',').map(value => value.trim())
     .find(value => variants.some(candidate => etagMatches({ headers: { 'if-none-match': value } }, candidate)));
   if (matched && req.headers.range === undefined) {
-    const headers = r.responseHeaders({}, matched, 200, req.url, req.method);
+    if (res.destroyed || res.closed || res.writableEnded) return;
+    const headers = r.responseHeaders({}, undefined, 304, req.url, req.method);
+    headers.etag = matched;
     headers.vary = mergeVary(headers.vary, 'accept-encoding');
     res.writeHead(304, conditionalHeaders(headers));
     return res.end();
   }
 
+  if (res.destroyed || res.closed || res.writableEnded) return;
   const requestedEncoding = encodingFor(req);
   const titleCreate = r.backend === "aionui" && req.method === "POST" && /^\/api\/conversations(?:\?|$)/.test(req.url);
   const headers = r.headers(req, r.cookie);
   if (titleCreate) headers["accept-encoding"] = "identity";
   // The buffered body is what is sent upstream, so its length is the only length the workspace may be told.
   if (headers["content-length"] !== undefined) headers["content-length"] = String(body.length);
+  let clientAborted = false;
+  let upstreamResponse = false;
+  let routeLost = false;
+  const markLost = () => { if (!routeLost) { routeLost = true; r.lost(); } };
+  let onClientClose;
   const up = http.request({ ...r.up.address, path: req.url, method: req.method,
     headers }, async (ur) => {
+    upstreamResponse = true;
+    res.off('close', onClientClose);
+    if (clientAborted || res.destroyed || res.closed || res.writableEnded) {
+      ur.destroy();
+      return;
+    }
     if (ur.statusCode === 401 && !retried) {
       ur.resume();
       r.cookie = await r.relogin();
+      if (res.destroyed || res.closed || res.writableEnded) return;
       return proxy(req, res, r, body, true);
     }
     if (ur.statusCode === 503 && String(ur.headers['x-wp-waking'] || '') === '1' && isNavigation(req)) {
       ur.resume();
       return preparing(req, res, "正在唤醒你的工作伙伴", "马上就好，页面会自动刷新。", true);
     }
-    sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, ur.statusCode, ur.headers, ur);
+    sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, ur.statusCode, ur.headers, ur, markLost);
   });
-  up.on("error", () => { r.lost(); if (!res.headersSent) preparing(req, res, "正在准备你的工作伙伴", "马上就好，页面会自动刷新。"); else res.destroy(); });
+  onClientClose = () => {
+    if (res.writableFinished) return;
+    clientAborted = true;
+    if (!upstreamResponse) up.destroy();
+  };
+  res.once('close', onClientClose);
+  up.on("error", () => {
+    res.off('close', onClientClose);
+    if (clientAborted || res.destroyed || res.closed || res.writableEnded) return;
+    markLost();
+    if (!res.headersSent) preparing(req, res, "正在准备你的工作伙伴", "马上就好，页面会自动刷新。");
+    else res.destroy();
+  });
   up.end(body);
 }
 
