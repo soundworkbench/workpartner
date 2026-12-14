@@ -284,6 +284,46 @@ function sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, st
   proxyPipeline(stream, res, { transform: useCompression ? compressor(requestedEncoding) : null, lost });
 }
 
+const HOLD_BODY_BYTES = 4096;
+const CONTINUE_WAIT_MS = 3000;
+const UPLOAD_IDLE_MS = Number(process.env.WP_UPLOAD_IDLE_MS) || 90_000;
+const UPLOAD_QUEUE_WAIT_MS = Number(process.env.WP_UPLOAD_QUEUE_WAIT_MS) || 180_000;
+const uploadQueues = new Map();
+
+// One multipart upload per person reaches the workspace at a time; others wait their turn, at most UPLOAD_QUEUE_WAIT_MS.
+// Resolves to a release function, or null when the browser left or the wait ran out (the response is already sent).
+function uploadTurn(slug, res, label) {
+  const queue = uploadQueues.get(slug) || [];
+  uploadQueues.set(slug, queue);
+  return new Promise((resolve) => {
+    const entry = { start: null };
+    const leave = () => {
+      const i = queue.indexOf(entry);
+      if (i >= 0) queue.splice(i, 1);
+      if (i === 0) queue[0]?.start();
+      if (!queue.length) uploadQueues.delete(slug);
+    };
+    const timer = setTimeout(() => {
+      leave();
+      console.error(`[upload] ${label}: waited ${UPLOAD_QUEUE_WAIT_MS / 1000}s behind earlier uploads; failed`);
+      if (!res.headersSent) {
+        res.writeHead(503, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "retry-after": "10" });
+        res.end(JSON.stringify({ success: false, code: "UPLOAD_BUSY", msg: "Earlier uploads are still in progress. Please try again shortly." }));
+      }
+      resolve(null);
+    }, UPLOAD_QUEUE_WAIT_MS);
+    const gone = () => { if (entry.started) return; clearTimeout(timer); leave(); resolve(null); };
+    res.on("close", gone);
+    entry.start = () => {
+      entry.started = true; clearTimeout(timer); res.off("close", gone);
+      let released = false;
+      resolve(() => { if (!released) { released = true; leave(); } });
+    };
+    queue.push(entry);
+    if (queue.length === 1) entry.start();
+  });
+}
+
 function proxy(req, res, r, body, retried) {
   // Only the resolved container's image + URL validates static content. Encoding variants
   // share that content, even if compression is now disabled or Accept-Encoding changed.
@@ -307,6 +347,13 @@ function proxy(req, res, r, body, retried) {
   if (titleCreate) headers["accept-encoding"] = "identity";
   // The buffered body is what is sent upstream, so its length is the only length the workspace may be told.
   if (headers["content-length"] !== undefined) headers["content-length"] = String(body.length);
+  // AionUi 2.1.47's TCP pre-router (aionui-web spliceToTcpEndpoint, fixed upstream in 2.1.57 / iOfficeAI/AionUi#4066)
+  // drops body bytes that arrive on a new connection before it has dialled its internal server. Holding the body
+  // until the workspace answers 100 Continue guarantees that splice is in place before any body byte is sent.
+  const gated = r.backend === "aionui" && body.length > HOLD_BODY_BYTES;
+  if (gated) { delete headers["transfer-encoding"]; headers["content-length"] = String(body.length); headers.expect = "100-continue"; }
+  const label = `${r.user?.slug || "unknown"}: ${req.method} ${req.url.split("?")[0]} ${body.length} bytes`;
+  let stalled = false;
   let clientAborted = false;
   let upstreamResponse = false;
   let routeLost = false;
@@ -315,6 +362,7 @@ function proxy(req, res, r, body, retried) {
   const up = http.request({ ...r.up.address, path: req.url, method: req.method,
     headers }, async (ur) => {
     upstreamResponse = true;
+    if (gated) up.setTimeout(0);
     res.off('close', onClientClose);
     if (clientAborted || res.destroyed || res.closed || res.writableEnded) {
       ur.destroy();
@@ -326,6 +374,7 @@ function proxy(req, res, r, body, retried) {
       if (res.destroyed || res.closed || res.writableEnded) return;
       return proxy(req, res, r, body, true);
     }
+    if (gated && ur.statusCode >= 400) console.error(`[upload] ${label}: workspace answered ${ur.statusCode}`);
     if (ur.statusCode === 503 && String(ur.headers['x-wp-waking'] || '') === '1' && isNavigation(req)) {
       ur.resume();
       return preparing(req, res, "正在唤醒你的工作伙伴", "马上就好，页面会自动刷新。", true);
@@ -338,14 +387,31 @@ function proxy(req, res, r, body, retried) {
     if (!upstreamResponse) up.destroy();
   };
   res.once('close', onClientClose);
-  up.on("error", () => {
+  up.on("error", (error) => {
     res.off('close', onClientClose);
     if (clientAborted || res.destroyed || res.closed || res.writableEnded) return;
-    markLost();
-    if (!res.headersSent) preparing(req, res, "正在准备你的工作伙伴", "马上就好，页面会自动刷新。");
-    else res.destroy();
+    if (gated) console.error(`[upload] ${label}: ${stalled ? `no progress for ${UPLOAD_IDLE_MS / 1000}s` : error.code || error.message}; failed`);
+    if (!stalled) markLost();
+    if (res.headersSent) return res.destroy();
+    if (!gated) return preparing(req, res, "正在准备你的工作伙伴", "马上就好，页面会自动刷新。");
+    res.writeHead(stalled ? 504 : 502, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", connection: "close" });
+    res.end(JSON.stringify({ success: false, code: stalled ? "UPLOAD_TIMEOUT" : "UPLOAD_FAILED", msg: "The upload did not reach your workspace. Please try again." }));
   });
-  up.end(body);
+  if (!gated) return up.end(body);
+  // A stuck workspace must not hold the browser forever: no byte moving either way for UPLOAD_IDLE_MS fails the upload.
+  up.setTimeout(UPLOAD_IDLE_MS, () => { stalled = true; up.destroy(); });
+  let sent = false;
+  const send = () => { if (!sent) { sent = true; clearTimeout(fallback); up.end(body); } };
+  // A workspace that ignores Expect still gets the body; by then the splice has long been dialled.
+  const fallback = setTimeout(send, CONTINUE_WAIT_MS);
+  up.on("continue", send);
+  up.on("response", (ur) => {
+    clearTimeout(fallback);
+    // Answered before the body was asked for (such as 401): the body is never sent, so this socket cannot be reused.
+    if (!sent) { sent = true; ur.on("end", () => up.destroy()); }
+  });
+  up.on("close", () => clearTimeout(fallback));
+  up.flushHeaders();
 }
 
 // 网关以本人身份直接调 旧版后端 接口的兼容逻辑在组织的可选扩展中。
@@ -551,6 +617,12 @@ const server = http.createServer(async (req, res) => {
         }
         const titleWrite = chatTitles.before(req, r, body);
         if (titleWrite) await titleWrite;
+        if (r.backend === "aionui" && /^multipart\//i.test(String(req.headers["content-type"] || ""))) {
+          const release = await uploadTurn(r.user.slug, res, `${r.user.slug}: ${req.method} ${req.url.split("?")[0]} ${body.length} bytes`);
+          if (!release) return;
+          res.on("close", release);
+          if (res.destroyed) return release();
+        }
         await proxy(req, res, r, body);
       } catch (e) {
         console.log("出错", e.message);
