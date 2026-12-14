@@ -1,6 +1,6 @@
 """Exercise seed model discovery against an HTTP endpoint that rejects default clients."""
 import ast
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import copy
 import tempfile
@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import patch
+import urllib.error
 import urllib.request
 
 SOURCE = Path(sys.argv.pop(1))
@@ -68,6 +70,53 @@ class ModelDiscovery(unittest.TestCase):
             self.assertEqual(headers['x-api-key'], 'fixture-key')
             self.assertEqual(headers['anthropic-version'], '2023-06-01')
             self.assertEqual(headers['Content-Type'], 'application/json')
+
+    def test_call_retries_transient_timeout_but_not_4xx(self):
+        attempts = {'put': 0, 'forbidden': 0}
+
+        class FlakyEndpoint(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_PUT(self):
+                attempts['put'] += 1
+                if attempts['put'] == 1:
+                    time.sleep(0.35)
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'success': True, 'data': {'ok': True}}).encode())
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                attempts['forbidden'] += 1
+                self.send_response(403)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), FlakyEndpoint)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+
+        tree = ast.parse(SOURCE.read_text())
+        definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                       and node.name in ('call', 'model_names', 'key_models')]
+        scope = {'BASE': base, 'json': json, 'os': os, 'sys': sys, 'urllib': urllib}
+        exec(compile(ast.Module(definitions, []), str(SOURCE), 'exec'), scope)
+
+        with patch.dict(os.environ, {'WP_SEED_HTTP_TIMEOUT': '0.1', 'WP_SEED_HTTP_RETRIES': '3', 'WP_SEED_HTTP_BACKOFF': '0.01'}):
+            result = scope['call']('PUT', '/api/settings/client', {'k': 'v'}, base=base)
+            self.assertEqual(result, {'ok': True})
+            self.assertEqual(attempts['put'], 2)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                scope['call']('GET', '/api/forbidden', base=base)
+            self.assertEqual(ctx.exception.code, 403)
+            self.assertEqual(attempts['forbidden'], 1)
 
 
 class SeedAssistants(unittest.TestCase):
