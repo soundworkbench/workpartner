@@ -54,7 +54,10 @@ function setup({ expose = true, files: sharedFiles, manifestGate, readDelay = 0,
         if (!dirs.has(body.path.slice(0, body.path.lastIndexOf('/'))) || db.failWrite && body.path.endsWith(db.failWrite)) status = 500;
         else files.set(body.path, body.data);
         data = true;
-      } else if (url === '/api/conversations?limit=10000') data = { items: db.empty ? [] : [c] };
+      } else if (url === '/api/conversations?limit=10000') data = { items: db.empty ? [] : [c, ...(db.more || [])] };
+      else if (db.messageGate && /^\/api\/conversations\/more-\d+\/messages\?limit=1&content_mode=compact$/.test(url)) {
+        db.messageGate.started++; await db.messageGate.promise; data = { items: [{ created_at: db.messageAt }] };
+      }
       else if (url === '/api/conversations' && init.method === 'POST') { assert.equal(body.extra.workspace, '/data/work'); assert.equal(body.extra.is_health_check, true); data = { ...body, id: 'setup', project_id: 'native-root' }; }
       else if (url === '/api/conversations/setup' && init.method === 'DELETE') { db.temporaryDeleted = true; data = true; }
       else if (url === '/api/projects/native-root') data = { explorer: { workspace_pe_id: 'root-entry' } };
@@ -67,7 +70,7 @@ function setup({ expose = true, files: sharedFiles, manifestGate, readDelay = 0,
   };
   context.window = context;
   vm.createContext(context); vm.runInContext(logic, context);
-  const hooks = `window.__test = {state, loadProjects, persistProject, saveProjects, moveConversation, deleteProject, loadConversations, pinConversation, fileWrite};
+  const hooks = `window.__test = {state, loadProjects, persistProject, saveProjects, moveConversation, deleteProject, loadConversations, pollConversations, pinConversation, fileWrite};
     renderSoon = function () {}; toast = function (message, undo) { window.__notices.push({message, undo}); }; confirmProject = async function () { return true; };`;
   context.__notices = notices;
   vm.runInContext(expose ? script.replace('  function start() {', hooks + '\n  function start() {') : script, context);
@@ -157,6 +160,22 @@ test('pin and move preserve activity and unrelated flags, then pick up a new mes
   assert.equal(context.WpProjectsLogic.activityTime(api.state.conversations[0]), db.messageAt);
 });
 
+
+test('history is published before slow per-chat activity lookups finish and polls do not restart them', async () => {
+  const { api, db, requests } = setup();
+  let release; db.messageGate = { started: 0, promise: new Promise(resolve => { release = resolve; }) };
+  db.more = Array.from({ length: 40 }, (_, i) => ({ id: 'more-' + i, updated_at: 2000 + i, extra: { wp_activity_at: 1500 + i } }));
+  const loading = api.loadConversations();
+  for (let i = 0; i < 20 && api.state.conversations.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(api.state.conversations.length, 41);
+  assert.ok(db.messageGate.started > 0 && db.messageGate.started <= 6, 'activity lookups are bounded');
+  const lists = () => requests.filter(r => r.url === '/api/conversations?limit=10000').length;
+  const before = lists(); api.pollConversations(); assert.equal(lists(), before);
+  release(); await loading;
+  assert.equal(db.messageGate.started, 40);
+  assert.equal(api.state.conversations.find(c => c.id === 'more-0').wp_last_message_at, db.messageAt);
+  await api.loadConversations(); assert.equal(db.messageGate.started, 40, 'unchanged chats reuse cached activity');
+});
 
 test('empty account bootstraps a native root only for directory creation, then removes the helper conversation', async () => {
   const { api, db } = setup(); db.empty = true;

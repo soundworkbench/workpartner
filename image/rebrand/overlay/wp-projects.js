@@ -134,29 +134,48 @@
     });
     delete state.files[project.id]; await loadFiles(project);
   }
-  var messageTimes = new Map();
-  async function loadConversations() {
-    var serial = ++conversationLoadSerial;
-    try {
-      var value = await json('/api/conversations?limit=10000'), items = value && (value.items || value.data && value.data.items);
-      if (!Array.isArray(items)) items = Array.isArray(value) ? value : [];
-      var seen = new Set();
-      var conversations = items.filter(function (c) {
-        if (!c || !c.id || seen.has(c.id) || c.extra && (c.extra.team_id || c.extra.teamId || c.extra.is_health_check)) return false;
-        seen.add(c.id); return true;
-      });
-      await Promise.all(conversations.filter(function (c) { return c.extra && c.extra.wp_activity_at; }).map(async function (c) {
-        var revision = c.modified_at || c.updated_at, cached = messageTimes.get(c.id);
-        if (!cached || cached.revision !== revision) {
-          try { cached = { revision: revision, time: await conversationActivity(c) }; messageTimes.set(c.id, cached); } catch (e) { return; }
-        }
-        c.wp_last_message_at = cached.time;
-      }));
-      if (serial !== conversationLoadSerial) return;
-      state.conversations = conversations;
-      renderSoon();
-    } catch (e) { /* Native history remains usable if this optional projection is unavailable. */ }
+  var messageTimes = new Map(), conversationLoading = null, ACTIVITY_CONCURRENCY = 6;
+  async function eachLimited(items, limit, worker) {
+    var next = 0;
+    async function lane() { while (next < items.length) { var item = items[next++]; await worker(item); } }
+    var lanes = []; for (var i = 0; i < Math.min(limit, items.length); i++) lanes.push(lane());
+    await Promise.all(lanes);
   }
+  function loadConversations() {
+    var serial = ++conversationLoadSerial;
+    var run = (async function () {
+      try {
+        var value = await json('/api/conversations?limit=10000'), items = value && (value.items || value.data && value.data.items);
+        if (!Array.isArray(items)) items = Array.isArray(value) ? value : [];
+        var seen = new Set();
+        var conversations = items.filter(function (c) {
+          if (!c || !c.id || seen.has(c.id) || c.extra && (c.extra.team_id || c.extra.teamId || c.extra.is_health_check)) return false;
+          seen.add(c.id); return true;
+        });
+        // Publish the list first so history is visible after a single request;
+        // per-conversation message times only refine ordering afterwards.
+        var stale = [];
+        conversations.forEach(function (c) {
+          if (!c.extra || !c.extra.wp_activity_at) return;
+          var cached = messageTimes.get(c.id);
+          if (cached && cached.revision === (c.modified_at || c.updated_at)) c.wp_last_message_at = cached.time; else stale.push(c);
+        });
+        if (serial !== conversationLoadSerial) return;
+        state.conversations = conversations; renderSoon();
+        if (!stale.length) return;
+        await eachLimited(stale, ACTIVITY_CONCURRENCY, async function (c) {
+          var revision = c.modified_at || c.updated_at;
+          try { var time = await conversationActivity(c); messageTimes.set(c.id, { revision: revision, time: time }); c.wp_last_message_at = time; } catch (e) {}
+        });
+        if (serial === conversationLoadSerial) renderSoon();
+      } catch (e) { /* Native history remains usable if this optional projection is unavailable. */ }
+    })();
+    conversationLoading = run;
+    run.then(function () { if (conversationLoading === run) conversationLoading = null; });
+    return run;
+  }
+  // A slow refresh must not be restarted by the next poll tick.
+  function pollConversations() { if (!conversationLoading) loadConversations(); }
   async function loadFiles(project) {
     if (Object.prototype.hasOwnProperty.call(state.files, project.id)) return;
     state.files[project.id] = null;
@@ -446,7 +465,7 @@
   function start() {
     domObserver = new MutationObserver(function (records) { if (!rendering && records.some(function (r) { return !r.target.closest?.('.wp-projects-root,.wp-project-home,.wp-project-backdrop,.wp-project-menu,.wp-project-toast') && Array.from(r.addedNodes).concat(Array.from(r.removedNodes)).some(function (n) { return n.nodeType !== 1 || !n.matches('.wp-archive-entry,.wp-project-toast'); }); })) renderSoon(); });
     domObserver.observe(document.body, { childList: true, subtree: true });
-    loadProjects(); loadConversations(); setInterval(loadConversations, 5000); renderSoon();
+    loadProjects(); loadConversations(); setInterval(pollConversations, 5000); renderSoon();
   }
   if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
 })();
