@@ -763,6 +763,7 @@ test('GET /_wp/market/shared/awards returns strict CSP HTML with client fetch an
   assert.match(page.text, /\/#\/market/);
   assert.match(page.text, /上周奖金榜/);
   assert.match(page.text, /热门日活榜/);
+  assert.doesNotMatch(page.text, /人已安装/);
   assert.doesNotMatch(page.text, /dailyAudit|authorSlug|totalPvcsScanned|cronOnlyPersonDays|authorPersonDays|读者乙|innerHTML/);
 
   // Execute the page's inline script against the real /dau response to verify runtime DOM rendering.
@@ -803,6 +804,10 @@ test('GET /_wp/market/shared/awards returns strict CSP HTML with client fetch an
   const awardsText = allText(contentEl);
   assert.match(awardsText, /技能上架限时有奖 · 上周奖金榜/);
   assert.match(awardsText, /会议整理/);
+  assert.match(awardsText, /19 位同事使用 · 不含作者/);
+  assert.doesNotMatch(awardsText, /人已安装/);
+  const podiumUsers = findAll(contentEl, n => n.className === 'users').map(n => n.textContent);
+  assert.deepEqual(podiumUsers, ['19 位同事使用 · 不含作者']);
   assert.match(awardsText, /第 2 名空缺/);
   assert.match(awardsText, /指定部门不参奖/);
   assert.match(awardsText, /往期冠军/);
@@ -949,4 +954,149 @@ test('DAU sanitization deeply strips private and audit fields from awards and ex
   assert.equal(Object.hasOwn(bobDau, 'awards'), false);
   assert.deepEqual(Object.keys(bobDau.windows).sort(), ['last30d', 'last7d', 'today']);
   assert.doesNotMatch(JSON.stringify(bobDau), /awardReason|awardTag|leak-|dailyAudit|authorSlug/);
+});
+
+test('installedCounts calibrates list counts for all users, preserves live deltas, clamps at 0 and never leaks in DAU', async t => {
+  // Non-allowlisted users (empty dauUsers & awardsUsers) still receive calibrated install counts.
+  const f = await dauHttp(t, { dauUsers: [], awardsUsers: [] });
+  const first = await f.store.submit(alice, await f.local(alice, '会议记录技能'), meta);
+  await f.store.review(it, first.name, first.version, 'approve');
+  const pendingUpdate = await f.store.submit(alice, await f.local(alice, '会议记录技能更新版'), { ...meta, description: '更新版' });
+  assert.equal(pendingUpdate.status, 'pending');
+
+  const secondBundle = { ...await f.local(alice, '第二技能'), name: 'second-skill' };
+  const second = await f.store.submit(alice, secondBundle, { ...meta, displayName: '第二技能' });
+  await f.store.review(it, second.name, second.version, 'approve');
+
+  // Market install only for second-skill so raw catalog has second-skill=1, meeting-notes=0.
+  await f.store.install(bob, second.name, async () => ({ changed: true }));
+  assert.deepEqual(f.store.list(bob).company.map(item => [item.name, item.installs]), [
+    ['second-skill', 1],
+    ['meeting-notes', 0],
+  ]);
+
+  // Legacy dau.json without installedCounts keeps catalog counts intact.
+  const legacy = awardsSnapshot();
+  delete legacy.awards.winners[0].installs;
+  await f.store.saveDau(it, legacy);
+  assert.deepEqual(f.store.list(bob).company.map(item => [item.name, item.installs]), [
+    ['second-skill', 1],
+    ['meeting-notes', 0],
+  ]);
+
+  // Push dau.json with calibrated installedCounts (including an unexpected extra property that must be stripped).
+  const calibrated = awardsSnapshot();
+  calibrated.installedCounts = {
+    'meeting-notes': { workspaceUsers: 18, marketBaseline: 0, extraSecret: 'must-strip' },
+    'second-skill': { workspaceUsers: 2, marketBaseline: 1 },
+  };
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: 'it', body: calibrated })).status, 200);
+
+  // Saved dau.json preserves cleaned installedCounts without extra fields.
+  const onDiskDau = JSON.parse(fs.readFileSync(path.join(f.options.stateDir, 'dau.json'), 'utf8'));
+  assert.deepEqual(onDiskDau.installedCounts, {
+    'meeting-notes': { workspaceUsers: 18, marketBaseline: 0 },
+    'second-skill': { workspaceUsers: 2, marketBaseline: 1 },
+  });
+
+  // Non-allowlisted user sees calibrated counts and reordered company list, with no dau payload attached.
+  const bobList = f.store.list(bob);
+  assert.equal(Object.hasOwn(bobList, 'dau'), false);
+  assert.deepEqual(bobList.company.map(item => [item.name, item.installs]), [
+    ['meeting-notes', 18],
+    ['second-skill', 2],
+  ]);
+
+  // Author's mine list and approver's pending/reviewed lists all reflect calibrated counts.
+  const aliceMine = f.store.list(alice).mine;
+  assert.ok(aliceMine.filter(row => row.name === 'meeting-notes').every(row => row.installs === 18));
+  assert.equal(aliceMine.find(row => row.name === 'second-skill').installs, 2);
+  const itList = f.store.list(it);
+  assert.equal(itList.pending.find(row => row.name === 'meeting-notes').installs, 18);
+  assert.equal(itList.reviewed.find(row => row.name === 'meeting-notes').installs, 18);
+
+  // catalog.json on disk is never mutated by calibration reads.
+  const readCatalog = () => JSON.parse(fs.readFileSync(path.join(f.options.stateDir, 'catalog.json'), 'utf8'));
+  assert.equal(readCatalog().skills['meeting-notes'].installs, 0);
+  assert.equal(readCatalog().skills['second-skill'].installs, 1);
+
+  // Live install (+1) and uninstall (-1) apply deltas on top of calibrated counts.
+  await f.store.install(bob, 'meeting-notes', async () => ({ changed: true }));
+  assert.equal(readCatalog().skills['meeting-notes'].installs, 1);
+  assert.equal(f.store.list(bob).company.find(item => item.name === 'meeting-notes').installs, 19);
+
+  await f.store.uninstall(bob, 'meeting-notes', async () => ({ shared: true }));
+  assert.equal(readCatalog().skills['meeting-notes'].installs, 0);
+  assert.equal(f.store.list(bob).company.find(item => item.name === 'meeting-notes').installs, 18);
+
+  // Clamps at 0 when uninstalls drop effective installs below zero (e.g. direct host dau.json update).
+  const dauFile = path.join(f.options.stateDir, 'dau.json');
+  const clamped = awardsSnapshot();
+  clamped.installedCounts = { 'second-skill': { workspaceUsers: 1, marketBaseline: 3 } };
+  fs.writeFileSync(dauFile, JSON.stringify(clamped));
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(dauFile, future, future);
+  await f.store.uninstall(bob, 'second-skill', async () => ({ shared: true }));
+  assert.equal(readCatalog().skills['second-skill'].installs, 0);
+  assert.equal(f.store.list(bob).company.find(item => item.name === 'second-skill').installs, 0);
+  // Unlisted skill falls back to raw catalog installs.
+  assert.equal(f.store.list(bob).company.find(item => item.name === 'meeting-notes').installs, 0);
+
+  // Privacy: installedCounts is never exposed in public, awards, or audit DAU endpoints.
+  const open = await dauHttp(t, { dauUsers: ['*'], awardsUsers: ['*'] });
+  await open.store.saveDau(it, calibrated);
+  for (const response of [
+    open.store.list(bob).dau,
+    open.store.dau(bob),
+    open.store.dau(it, { audit: true }),
+    (await open.request('/dau', { cookie: 'bob' })).body,
+    (await open.request('/dau?audit=1', { cookie: 'it' })).body,
+  ]) {
+    assert.equal(Object.hasOwn(response, 'installedCounts'), false);
+    assert.doesNotMatch(JSON.stringify(response), /installedCounts|workspaceUsers|marketBaseline|must-strip/);
+  }
+});
+
+test('DAU validation enforces installedCounts schema and entry limits', async t => {
+  const f = await dauHttp(t, { dauUsers: ['*'], awardsUsers: ['*'] });
+  const invalid = [];
+  const push = value => {
+    const copy = dauSnapshot();
+    copy.installedCounts = value;
+    invalid.push(copy);
+  };
+  push(null);
+  push([]);
+  push('invalid');
+  push(42);
+  push({ Bad_Key: { workspaceUsers: 1, marketBaseline: 0 } });
+  push({ '../escape': { workspaceUsers: 1, marketBaseline: 0 } });
+  push({ '': { workspaceUsers: 1, marketBaseline: 0 } });
+  push({ 'meeting-notes': null });
+  push({ 'meeting-notes': [] });
+  push({ 'meeting-notes': { workspaceUsers: -1, marketBaseline: 0 } });
+  push({ 'meeting-notes': { workspaceUsers: 1.5, marketBaseline: 0 } });
+  push({ 'meeting-notes': { workspaceUsers: '1', marketBaseline: 0 } });
+  push({ 'meeting-notes': { workspaceUsers: 1, marketBaseline: -1 } });
+  push({ 'meeting-notes': { workspaceUsers: 1 } });
+  push({ 'meeting-notes': { marketBaseline: 0 } });
+  const tooMany = {};
+  for (let i = 0; i < 501; i++) tooMany[`skill-${i}`] = { workspaceUsers: 1, marketBaseline: 0 };
+  push(tooMany);
+
+  for (const body of invalid) {
+    const res = await f.request('/dau', { method: 'POST', cookie: 'it', body });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.message, '日活统计数据格式无效。');
+  }
+
+  // Empty object and exactly 500 entries are accepted.
+  const emptyCounts = dauSnapshot();
+  emptyCounts.installedCounts = {};
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: 'it', body: emptyCounts })).status, 200);
+
+  const atLimit = dauSnapshot();
+  atLimit.installedCounts = {};
+  for (let i = 0; i < 500; i++) atLimit.installedCounts[`skill-${i}`] = { workspaceUsers: i, marketBaseline: 0 };
+  assert.equal((await f.request('/dau', { method: 'POST', cookie: 'it', body: atLimit })).status, 200);
 });
