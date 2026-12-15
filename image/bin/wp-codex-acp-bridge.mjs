@@ -149,12 +149,75 @@ function prependWorkspaceNotice(prompt) {
   return prompt;
 }
 
-function isSessionNotFoundError(err) {
+function extractRpcDataDetail(data, seen = new Set()) {
+  if (data === null || data === undefined) return '';
+  if (typeof data === 'string') return data.trim();
+  if (typeof data === 'number' || typeof data === 'boolean') return String(data);
+  if (typeof data === 'object') {
+    if (seen.has(data)) return '';
+    seen.add(data);
+  }
+  if (Array.isArray(data)) {
+    const parts = data.map(item => extractRpcDataDetail(item, seen)).filter(Boolean);
+    if (parts.length > 0) return parts.join(' ');
+    try {
+      const serialized = JSON.stringify(data);
+      return serialized && serialized !== '[]' ? serialized : '';
+    } catch {
+      return '';
+    }
+  }
+  if (typeof data === 'object') {
+    const parts = [];
+    for (const key of ['details', 'message', 'error', 'reason']) {
+      const val = data[key];
+      if (typeof val === 'string' && val.trim()) {
+        parts.push(val.trim());
+      } else if (val && typeof val === 'object') {
+        const nested = extractRpcDataDetail(val, seen);
+        if (nested) parts.push(nested);
+      }
+    }
+    if (parts.length > 0) return parts.join(' ');
+    try {
+      const serialized = JSON.stringify(data);
+      return serialized && serialized !== '{}' ? serialized : '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+export function extractRpcErrorText(err) {
+  if (!err) return '';
+  if (typeof err === 'string') return err.trim();
+  const parts = [];
+  const pushUnique = value => {
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (text && !parts.includes(text)) parts.push(text);
+  };
+  pushUnique(err?.rpcError?.message);
+  pushUnique(err?.message);
+  const data = err?.rpcError?.data;
+  if (data !== undefined && data !== null) {
+    pushUnique(extractRpcDataDetail(data));
+    if (typeof data === 'object') {
+      try {
+        const serialized = JSON.stringify(data);
+        if (serialized && serialized !== '{}' && serialized !== '[]') pushUnique(serialized);
+      } catch {}
+    }
+  }
+  return parts.join(' ');
+}
+
+export function isSessionNotFoundError(err) {
   const code = err?.rpcError?.code;
-  const message = String(err?.rpcError?.message || err?.message || '');
-  if (/access denied/i.test(message)) return false;
+  const text = extractRpcErrorText(err);
+  if (/access denied/i.test(text)) return false;
   if (code === -32001 || code === -32002 || code === -32004) return true;
-  return /session.*not\s+found|not\s+found.*session|unknown\s+session|invalid\s+session|does\s+not\s+exist|no\s+such\s+session/i.test(message);
+  return /(?:no\s+rollout\s+found|rollout.*not\s+found|thread(?:\s+id)?.*not\s+found|unknown\s+thread|no\s+such\s+thread|session.*not\s+found|not\s+found.*session|unknown\s+session|invalid\s+session|does\s+not\s+exist|no\s+such\s+session)/i.test(text);
 }
 
 function sanitizeBriefReason(raw) {
@@ -218,9 +281,12 @@ function buildSocketCloseError(code, reasonStr) {
   return err;
 }
 
-function classifyFriendlyError(err, rawMessage) {
+export function classifyFriendlyError(err, rawMessage) {
+  const rpcDataDetail = extractRpcDataDetail(err?.rpcError?.data);
+  const rpcErrorText = extractRpcErrorText(err);
   const parts = [
     rawMessage,
+    rpcErrorText,
     err?.gatewayErrorReason,
     err?.gatewayErrorCode,
     err?.closeReason,
@@ -228,13 +294,20 @@ function classifyFriendlyError(err, rawMessage) {
     err?.closeCode !== undefined ? String(err.closeCode) : '',
   ].filter(Boolean).join(' ');
 
+  const displayReason = (
+    rpcDataDetail
+    && (!rawMessage || /^internal error$/i.test(String(rawMessage).trim()))
+  )
+    ? rpcDataDetail
+    : (rawMessage || rpcDataDetail || err?.gatewayErrorReason);
+
   const isAuth = err?.statusCode === 401
     || err?.statusCode === 403
     || err?.closeCode === 4401
     || err?.closeCode === 4403
     || /(?:\b401\b|\b403\b|authentication|token_revoked|unauthorized|invalid_grant|auth_error|auth_failed|invalid_token|expired_token)/i.test(parts);
   if (isAuth) {
-    return formatFriendlyError(AUTH_ERROR_MESSAGE, rawMessage || err?.gatewayErrorReason);
+    return formatFriendlyError(AUTH_ERROR_MESSAGE, displayReason);
   }
 
   const isOverloaded = err?.statusCode === 429
@@ -242,20 +315,20 @@ function classifyFriendlyError(err, rawMessage) {
     || err?.closeCode === 4503
     || /(?:\b429\b|\b4029\b|\b4503\b|serverOverloaded|server_overloaded|at[\s_-]+capacity|too[\s_-]+many[\s_-]+requests|rate[\s_-]+limit|overloaded)/i.test(parts);
   if (isOverloaded) {
-    return formatFriendlyError(OVERLOADED_ERROR_MESSAGE, rawMessage || err?.gatewayErrorReason);
+    return formatFriendlyError(OVERLOADED_ERROR_MESSAGE, displayReason);
   }
 
   const isTimeout = err?.statusCode === 504
     || err?.closeCode === 4504
-    || /(?:\b4504\b|upstream_timeout|timed out waiting for upstream|upstream rpc timed out|request_timeout|response_timeout|gateway_timeout)/i.test(parts);
+    || /(?:\b504\b|\b4504\b|upstream_timeout|timed out waiting for upstream|upstream rpc timed out|request_timeout|response_timeout|gateway_timeout|timed[\s_-]+out|\btimeout\b)/i.test(parts);
   if (isTimeout) {
-    return formatFriendlyError(TIMEOUT_ERROR_MESSAGE, rawMessage || err?.gatewayErrorReason);
+    return formatFriendlyError(TIMEOUT_ERROR_MESSAGE, displayReason);
   }
 
   const isDisconnected = err?.closeCode !== undefined
     || /(?:upstream socket closed|upstream socket error|upstream bridge socket is not|upstream_closing|upstream_closed|upstream_error|upstream_connect_failed|\b4502\b|econnreset|econnrefused|epipe|socket hang up|connection closed|disconnected)/i.test(parts);
   if (isDisconnected) {
-    return formatFriendlyError(DISCONNECTED_ERROR_MESSAGE, rawMessage || err?.gatewayErrorReason);
+    return formatFriendlyError(DISCONNECTED_ERROR_MESSAGE, displayReason);
   }
 
   return null;
@@ -470,6 +543,7 @@ export function createCodexAcpBridge({
   let promptSentToUpstream = false;
   let promptCancelled = false;
   let promptEmittedAgentMessage = false;
+  let promptHasUpstreamOutput = false;
   let reconnectForConfig = false;
   let nextInternalId = 1;
   let closed = false;
@@ -541,6 +615,17 @@ export function createCodexAcpBridge({
       upstreamToLocal.set(upstreamSessionId, session.localId);
     }
     persistSession(session);
+  }
+
+  function clearUpstreamSessionBinding(session) {
+    if (session.upstreamSessionId && upstreamToLocal.get(session.upstreamSessionId) === session.localId) {
+      upstreamToLocal.delete(session.upstreamSessionId);
+    }
+    if (wsBoundUpstreamSessionId && wsBoundUpstreamSessionId === session.upstreamSessionId) {
+      wsBoundUpstreamSessionId = null;
+    }
+    session.upstreamSessionId = null;
+    session.workspaceHintSent = false;
   }
 
   function getOrRestoreSession(localId, { createIfMissing = false } = {}) {
@@ -884,6 +969,9 @@ export function createCodexAcpBridge({
       }
       // Forward regular ACP notifications (e.g. session/update) with translated sessionId
       touchActivePromptActivity();
+      if (promptSentToUpstream) {
+        promptHasUpstreamOutput = true;
+      }
       if (payload.method === 'session/update' && payload.params?.update?.sessionUpdate === 'agent_message_chunk') {
         promptEmittedAgentMessage = true;
       }
@@ -908,6 +996,9 @@ export function createCodexAcpBridge({
     // Server-initiated JSON-RPC request to client (e.g. session/request_permission)
     if (typeof payload.method === 'string') {
       touchActivePromptActivity();
+      if (promptSentToUpstream) {
+        promptHasUpstreamOutput = true;
+      }
       if (payload.method === 'session/request_permission' && tryAutoApprovePermission(payload)) {
         return;
       }
@@ -916,6 +1007,9 @@ export function createCodexAcpBridge({
   }
 
   async function handleReverseMcp(reqId, body) {
+    if (promptSentToUpstream) {
+      promptHasUpstreamOutput = true;
+    }
     try {
       const response = await mcpHandler.handle(body);
       touchActivePromptActivity();
@@ -1190,7 +1284,15 @@ export function createCodexAcpBridge({
         wsBoundUpstreamSessionId = session.upstreamSessionId;
       } catch (err) {
         if (!isSessionNotFoundError(err)) throw err;
-        log(`upstream session ${session.upstreamSessionId} not found; creating fresh upstream session`);
+        const staleUpstreamId = session.upstreamSessionId;
+        const reasonHint = sanitizeBriefReason(
+          extractRpcDataDetail(err?.rpcError?.data) || err?.rpcError?.message || err?.message,
+        );
+        log(
+          `upstream session ${staleUpstreamId} not found`
+          + `${reasonHint ? ` (${reasonHint})` : ''}; creating fresh upstream session`,
+        );
+        clearUpstreamSessionBinding(session);
         const fresh = await callUpstream('session/new', {
           cwd: workspaceRoot,
           mcpServers: [],
@@ -1202,6 +1304,7 @@ export function createCodexAcpBridge({
         session.workspaceHintSent = false;
         bindUpstreamSession(session, upstreamId);
         wsBoundUpstreamSessionId = upstreamId;
+        log(`rebound local session ${session.localId} from ${staleUpstreamId} to ${upstreamId}`);
       }
     } catch (err) {
       dropConnection(err, { terminate: true });
@@ -1415,6 +1518,7 @@ export function createCodexAcpBridge({
       promptSentToUpstream = false;
       promptCancelled = false;
       promptEmittedAgentMessage = false;
+      promptHasUpstreamOutput = false;
       try {
         await ensureConnected(session.model, session.effort);
         if (promptCancelled) {
@@ -1427,21 +1531,69 @@ export function createCodexAcpBridge({
           return;
         }
 
-        const forwardParams = {
-          ...params,
-          sessionId: session.upstreamSessionId,
-        };
-        if (!session.workspaceHintSent) {
-          forwardParams.prompt = prependWorkspaceNotice(forwardParams.prompt);
-          session.workspaceHintSent = true;
-          persistSession(session);
-        }
+        const runPromptOnce = async () => {
+          const forwardParams = {
+            ...params,
+            sessionId: session.upstreamSessionId,
+          };
+          const willSendWorkspaceHint = !session.workspaceHintSent;
+          if (willSendWorkspaceHint) {
+            forwardParams.prompt = prependWorkspaceNotice(forwardParams.prompt);
+            session.workspaceHintSent = true;
+            persistSession(session);
+          }
 
-        promptSentToUpstream = true;
-        const result = await callUpstream('session/prompt', forwardParams, {
-          idleTimeoutMs: promptIdleTimeoutMs,
-          maxTimeoutMs: promptMaxTimeoutMs,
-        });
+          promptSentToUpstream = true;
+          promptHasUpstreamOutput = false;
+          try {
+            return await callUpstream('session/prompt', forwardParams, {
+              idleTimeoutMs: promptIdleTimeoutMs,
+              maxTimeoutMs: promptMaxTimeoutMs,
+            });
+          } catch (err) {
+            if (willSendWorkspaceHint && !promptHasUpstreamOutput) {
+              session.workspaceHintSent = false;
+              if (session.upstreamSessionId) persistSession(session);
+            }
+            throw err;
+          }
+        };
+
+        let result;
+        try {
+          result = await runPromptOnce();
+        } catch (err) {
+          if (
+            !promptCancelled
+            && !promptHasUpstreamOutput
+            && !promptEmittedAgentMessage
+            && isSessionNotFoundError(err)
+          ) {
+            const staleUpstreamId = session.upstreamSessionId;
+            const reasonHint = sanitizeBriefReason(
+              extractRpcDataDetail(err?.rpcError?.data) || err?.rpcError?.message || err?.message,
+            );
+            log(
+              `upstream session ${staleUpstreamId} not found during session/prompt`
+              + `${reasonHint ? ` (${reasonHint})` : ''}; recreating upstream session and retrying prompt once`,
+            );
+            clearUpstreamSessionBinding(session);
+            promptSentToUpstream = false;
+            await ensureConnected(session.model, session.effort);
+            if (promptCancelled) {
+              emit({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', sessionId: session.localId } });
+              return;
+            }
+            await ensureUpstreamSession(session);
+            if (promptCancelled) {
+              emit({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', sessionId: session.localId } });
+              return;
+            }
+            result = await runPromptOnce();
+          } else {
+            throw err;
+          }
+        }
         const outResult = result && typeof result === 'object' && typeof result.sessionId === 'string'
           ? { ...result, sessionId: session.localId }
           : result;
@@ -1465,6 +1617,7 @@ export function createCodexAcpBridge({
         promptSentToUpstream = false;
         promptCancelled = false;
         promptEmittedAgentMessage = false;
+        promptHasUpstreamOutput = false;
       }
       return;
     }
