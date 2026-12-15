@@ -199,7 +199,7 @@
               element('h3', 'wp-dau-name', w.displayName || w.name),
               element('p', 'wp-dau-author', w.authorName || ''),
               element('p', 'wp-dau-count', w.prizePersonDays + (english ? ' person-days' : ' 人次')),
-              element('p', 'wp-dau-users', w.prizeUniqueUsers + (english ? ' colleagues' : ' 位同事') + (typeof w.installs === 'number' ? (english ? ' · ' + w.installs + ' installs' : ' · ' + w.installs + ' 人已安装') : ''))
+              element('p', 'wp-dau-users', w.prizeUniqueUsers + (english ? ' colleagues used · excl. author' : ' 位同事使用 · 不含作者'))
             );
           } else {
             cardNode.append(

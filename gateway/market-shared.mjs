@@ -593,6 +593,22 @@ export function createSharedSkillStore({
       || !awards.history.every(validHistoryEntry))) return false;
     return true;
   }
+  function validInstalledCounts(installedCounts) {
+    if (!plainObject(installedCounts)) return false;
+    const entries = Object.entries(installedCounts);
+    if (entries.length > 500) return false;
+    return entries.every(([name, entry]) => NAME.test(name)
+      && plainObject(entry)
+      && count(entry.workspaceUsers)
+      && count(entry.marketBaseline));
+  }
+  function cleanInstalledCounts(raw) {
+    const cleaned = Object.create(null);
+    for (const [name, entry] of Object.entries(raw)) {
+      cleaned[name] = { workspaceUsers: entry.workspaceUsers, marketBaseline: entry.marketBaseline };
+    }
+    return cleaned;
+  }
   function validDau(payload) {
     if (!plainObject(payload) || payload.version !== 1
       || typeof payload.generatedAt !== 'string' || !payload.generatedAt.trim() || payload.generatedAt.length > 64
@@ -613,6 +629,10 @@ export function createSharedSkillStore({
     });
     if (!windowsOk) return false;
     if (Object.hasOwn(payload, 'awards') && payload.awards !== undefined && !validAwards(payload.awards)) {
+      return false;
+    }
+    if (Object.hasOwn(payload, 'installedCounts') && payload.installedCounts !== undefined
+      && !validInstalledCounts(payload.installedCounts)) {
       return false;
     }
     return true;
@@ -706,23 +726,41 @@ export function createSharedSkillStore({
     };
   }
   let dauCache;
-  function readDau({ audit = false, includeAwards = false } = {}) {
+  function loadDauCache() {
     try {
       const { mtimeMs, size } = fs.statSync(dauFile);
       if (!dauCache || dauCache.mtimeMs !== mtimeMs || dauCache.size !== size) {
-        dauCache = { mtimeMs, size, public: null, awards: null, audit: null };
+        dauCache = { mtimeMs, size, public: null, awards: null, audit: null, installedCounts: null };
         const payload = JSON.parse(fs.readFileSync(dauFile, 'utf8'));
         if (validDau(payload)) {
           dauCache.public = sanitizeDau(payload, { audit: false, includeAwards: false });
           dauCache.awards = sanitizeDau(payload, { audit: false, includeAwards: true });
           dauCache.audit = sanitizeDau(payload, { audit: true, includeAwards: true });
+          if (Object.hasOwn(payload, 'installedCounts') && payload.installedCounts !== undefined) {
+            dauCache.installedCounts = cleanInstalledCounts(payload.installedCounts);
+          }
         }
       }
-      return structuredClone(audit ? dauCache.audit : includeAwards ? dauCache.awards : dauCache.public);
+      return dauCache;
     } catch (error) {
       if (error.code === 'ENOENT') dauCache = undefined;
       return null;
     }
+  }
+  function readDau({ audit = false, includeAwards = false } = {}) {
+    const cache = loadDauCache();
+    if (!cache) return null;
+    return structuredClone(audit ? cache.audit : includeAwards ? cache.awards : cache.public);
+  }
+  function readInstalledCounts() {
+    return loadDauCache()?.installedCounts || null;
+  }
+  function effectiveInstalls(name, row, installedCounts) {
+    if (installedCounts && Object.hasOwn(installedCounts, name)) {
+      const rec = installedCounts[name];
+      return Math.max(0, rec.workspaceUsers + (row.installs - rec.marketBaseline));
+    }
+    return row.installs;
   }
   const get = name => {
     if (!NAME.test(name) || !Object.hasOwn(state.skills, name)) throw fail(404, '没有找到这个技能。');
@@ -811,14 +849,14 @@ export function createSharedSkillStore({
     console.warn(`[skill-market] superseded ${stale} stale pending versions`);
   }
 
-  const summary = (name, row, version) => ({
+  const summary = (name, row, version, installs = row.installs) => ({
     name,
     version: version.id,
     displayName: version.displayName,
     description: version.description,
     example: version.example,
     author: row.authorName,
-    installs: row.installs,
+    installs,
     status: version.status,
     reason: version.reason || '',
     warnings: version.warnings || [],
@@ -959,13 +997,16 @@ export function createSharedSkillStore({
       if (!admin(user)) throw fail(403, '只有配置的审批人可以更新日活数据。');
       if (!validDau(payload)) throw fail(400, '日活统计数据格式无效。');
       const snapshot = sanitizeDau(payload, { audit: true, includeAwards: true });
+      const diskSnapshot = Object.hasOwn(payload, 'installedCounts') && payload.installedCounts !== undefined
+        ? { ...snapshot, installedCounts: cleanInstalledCounts(payload.installedCounts) }
+        : snapshot;
       return serial(() => {
         const temporary = `${dauFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
         try {
-          fs.writeFileSync(temporary, JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 });
+          fs.writeFileSync(temporary, JSON.stringify(diskSnapshot), { flag: 'wx', mode: 0o600 });
           fs.renameSync(temporary, dauFile);
           dauCache = undefined;
-          readDau();
+          loadDauCache();
         } finally {
           fs.rmSync(temporary, { force: true });
         }
@@ -975,19 +1016,21 @@ export function createSharedSkillStore({
     list(user) {
       const includeAwards = awardsVisible(user);
       const dau = (dauVisible(user) || includeAwards) ? readDau({ audit: false, includeAwards }) : null;
+      const installedCounts = readInstalledCounts();
       const company = [];
       const mine = [];
       const pending = [];
       const reviewed = [];
       for (const [name, row] of Object.entries(state.skills)) {
+        const installs = effectiveInstalls(name, row, installedCounts);
         if (row.live && !unavailable.has(name)) {
           const live = versionOf(row, row.live);
-          company.push({ ...summary(name, row, live), canWithdraw: admin(user) || row.author === user.unionId });
+          company.push({ ...summary(name, row, live, installs), canWithdraw: admin(user) || row.author === user.unionId });
         }
         for (const version of Object.values(row.versions)) {
-          if (row.author === user.unionId) mine.push(summary(name, row, version));
-          if (admin(user) && version.status !== 'pending') reviewed.push(summary(name, row, version));
-          if (admin(user) && version.status === 'pending') pending.push(summary(name, row, version));
+          if (row.author === user.unionId) mine.push(summary(name, row, version, installs));
+          if (admin(user) && version.status !== 'pending') reviewed.push(summary(name, row, version, installs));
+          if (admin(user) && version.status === 'pending') pending.push(summary(name, row, version, installs));
         }
       }
       return {
@@ -1462,8 +1505,7 @@ function renderAwards(awards){
       card.appendChild(nr);
       card.appendChild(el('p','author',w.authorName||''));
       card.appendChild(el('p','count',w.prizePersonDays+' 人次'));
-      var userMeta=w.prizeUniqueUsers+' 位同事'+(typeof w.installs==='number'?' · '+w.installs+' 人已安装':'');
-      card.appendChild(el('p','users',userMeta));
+      card.appendChild(el('p','users',w.prizeUniqueUsers+' 位同事使用 · 不含作者'));
     }else{
       var er=el('div','name-row');
       er.appendChild(el('h2','skill-name','第 '+(i+1)+' 名空缺'));

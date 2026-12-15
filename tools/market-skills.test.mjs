@@ -503,6 +503,10 @@ test('DAU leaderboard upgrades seamlessly to dual view when dau.awards is presen
     const podium = findClass(board, 'wp-dau-podium-card');
     assert.equal(podium.length, 3);
     assert.equal(find(podium[0], 'wp-dau-name')[0].textContent, '会议整理');
+    assert.equal(find(podium[0], 'wp-dau-users')[0].textContent, '19 位同事使用 · 不含作者');
+    assert.equal(find(podium[1], 'wp-dau-users')[0].textContent, '6 位同事使用 · 不含作者');
+    assert.doesNotMatch(find(podium[0], 'wp-dau-users')[0].textContent, /人已安装/);
+    assert.doesNotMatch(find(podium[1], 'wp-dau-users')[0].textContent, /人已安装/);
     assert.equal(find(podium[2], 'wp-dau-name')[0].textContent, '第 3 名空缺');
     // Rules card renders directly below podium, not hidden inside <details>.
     const body = find(board, 'wp-dau-body')[0];
@@ -572,6 +576,11 @@ test('DAU dual view folds excluded skills beyond five and supports English copy'
     const board = find(view.host, 'wp-skills-leaderboard')[0];
     assert.equal(find(board, 'wp-dau-title')[0].textContent, 'Skill Launch Awards · Last Week');
     assert.equal(findClass(board, 'wp-awards-status')[0].textContent, 'Confirmed');
+    const enPodium = findClass(board, 'wp-dau-podium-card');
+    assert.equal(find(enPodium[0], 'wp-dau-users')[0].textContent, '19 colleagues used · excl. author');
+    assert.equal(find(enPodium[1], 'wp-dau-users')[0].textContent, '6 colleagues used · excl. author');
+    assert.doesNotMatch(find(enPodium[0], 'wp-dau-users')[0].textContent, /installs/i);
+    assert.doesNotMatch(find(enPodium[1], 'wp-dau-users')[0].textContent, /installs/i);
     assert.equal(find(board, 'wp-awards-rules-title')[0].textContent, 'Award rules');
     const more = findClass(board, 'wp-awards-excluded-more')[0];
     assert.equal(findTag(more, 'summary')[0].textContent, 'Show 3 more excluded skills');
