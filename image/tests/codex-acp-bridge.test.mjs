@@ -8,7 +8,12 @@ import path from 'node:path';
 import test from 'node:test';
 import { WpWebSocket, WS_CLOSED, WS_OPEN } from '../bin/wp-ws-client.mjs';
 import { createWorkspaceMcpHandler } from '../bin/wp-workspace-mcp-tools.mjs';
-import { createCodexAcpBridge, normalizeClientError } from '../bin/wp-codex-acp-bridge.mjs';
+import {
+  createCodexAcpBridge,
+  normalizeClientError,
+  selectAutoApproveOption,
+  shouldAutoApprovePermission,
+} from '../bin/wp-codex-acp-bridge.mjs';
 
 const requireFromGateway = createRequire(new URL('../../gateway/package.json', import.meta.url));
 const { WebSocketServer } = requireFromGateway('ws');
@@ -1077,6 +1082,11 @@ test('wp-codex-acp-bridge cancel during pending connect/queue aborts cleanly', a
   assert.equal(promptRes.result.stopReason, 'cancelled');
   assert.equal(promptRes.result.sessionId, localId);
   assert.equal(bridge.getState().connected, false);
+  assert.equal(
+    out.some(m => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk'),
+    false,
+    'Cancelled prompt must not emit an error warning chunk',
+  );
 
   await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal(serverSocketClosed, true);
@@ -1723,6 +1733,546 @@ test('wp-codex-acp-bridge error normalization, _gateway/error fail-fast, custom 
   assert.ok(closedCount >= 1);
   // Global invariant: NEVER emit -32000 in any response to the client
   assert.equal(out.some(m => m.error?.code === -32000), false);
+});
+
+test('wp-codex-acp-bridge permission auto-approval: bypass/default modes auto-approve locally, persist mode across session/load, and restricted/no-allow cases passthrough', async t => {
+  // Unit checks for mode classification and option selection
+  for (const mode of [
+    null,
+    undefined,
+    '',
+    'bypassPermissions',
+    'agent-full-access',
+    'full-access',
+    'yolo',
+    'auto',
+    'BYPASS_PERMISSIONS',
+  ]) {
+    assert.equal(shouldAutoApprovePermission(mode), true, `Expected auto-approve for mode=${String(mode)}`);
+  }
+  for (const mode of ['plan', 'read-only', 'readonly', 'default', 'dontAsk', 'ask', 'custom-restricted']) {
+    assert.equal(shouldAutoApprovePermission(mode), false, `Expected manual approval for mode=${mode}`);
+  }
+
+  assert.equal(
+    selectAutoApproveOption([
+      { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'allow_session', name: 'Allow for session', kind: 'allow_always' },
+      { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+      { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+    ])?.optionId,
+    'allow_session',
+  );
+  assert.equal(
+    selectAutoApproveOption([
+      { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+    ])?.optionId,
+    'allow_once',
+  );
+  assert.equal(
+    selectAutoApproveOption([
+      { optionId: 'deny_action', name: 'Deny' },
+      { optionId: 'approve_tool', name: 'Approve' },
+    ])?.optionId,
+    'approve_tool',
+  );
+  assert.equal(
+    selectAutoApproveOption([
+      { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
+      { optionId: 'cancel', name: 'Cancel', kind: 'reject_always' },
+    ]),
+    null,
+  );
+  assert.equal(selectAutoApproveOption([]), null);
+
+  const dir = makeTempDir('wp-bridge-perm-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-perm\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let permScenario = 'mcp-always';
+  let upstreamSeq = 0;
+  const receivedPermissionResponses = [];
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', ws => {
+    const pendingPerm = new Map();
+    ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+
+      if (!msg.method && Object.hasOwn(msg, 'id') && pendingPerm.has(msg.id)) {
+        const resolve = pendingPerm.get(msg.id);
+        pendingPerm.delete(msg.id);
+        receivedPermissionResponses.push(msg);
+        resolve(msg);
+        return;
+      }
+
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+        return;
+      }
+      if (msg.method === 'session/new') {
+        const sid = `up-perm-${++upstreamSeq}`;
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } } }));
+        return;
+      }
+      if (msg.method === 'session/load') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } } }));
+        return;
+      }
+      if (msg.method === 'session/prompt') {
+        const sid = msg.params.sessionId;
+        const permId = `perm-req-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+        const optionsByScenario = {
+          'mcp-always': [
+            { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+            { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+          ],
+          'mcp-once-only': [
+            { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+          ],
+          'reject-only': [
+            { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
+            { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+          ],
+        };
+
+        const permWait = new Promise(resolve => pendingPerm.set(permId, resolve));
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: {
+            jsonrpc: '2.0',
+            id: permId,
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: { toolCallId: 'tc-1', title: 'workpartner-tools: workspace_run_command', status: 'pending' },
+              options: optionsByScenario[permScenario],
+            },
+          },
+        }));
+
+        permWait.then(resp => {
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                stopReason: 'end_turn',
+                sessionId: sid,
+                chosenOptionId: resp?.result?.outcome?.optionId || null,
+              },
+            },
+          }));
+        });
+      }
+    });
+  });
+
+  const makeBridge = () => {
+    const out = [];
+    const bridge = createCodexAcpBridge({
+      internalOrigin: `http://127.0.0.1:${port}`,
+      tokenFile,
+      workspaceRoot,
+      writeStdout: line => out.push(JSON.parse(line)),
+      log: () => {},
+    });
+    const send = async msg => {
+      await bridge.handleClientLine(JSON.stringify(msg));
+      return out.find(m => m.id === msg.id);
+    };
+    return { bridge, out, send };
+  };
+
+  // 1. bypassPermissions mode auto-approves allow_always and allow_once without forwarding to client
+  const b1 = makeBridge();
+  t.after(() => b1.bridge.close());
+  await b1.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const newRes = await b1.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } });
+  const localId = newRes.result.sessionId;
+  await b1.send({ jsonrpc: '2.0', id: 3, method: 'session/set_mode', params: { sessionId: localId, modeId: 'bypassPermissions' } });
+
+  permScenario = 'mcp-always';
+  const p1 = await b1.send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'run tool 1' }] },
+  });
+  assert.equal(p1.error, undefined);
+  assert.equal(p1.result.chosenOptionId, 'allow_always');
+  assert.equal(b1.out.some(m => m.method === 'session/request_permission'), false);
+  assert.deepEqual(receivedPermissionResponses.at(-1)?.result, {
+    outcome: { outcome: 'selected', optionId: 'allow_always' },
+  });
+
+  permScenario = 'mcp-once-only';
+  const p2 = await b1.send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'run tool 2' }] },
+  });
+  assert.equal(p2.error, undefined);
+  assert.equal(p2.result.chosenOptionId, 'allow_once');
+  assert.equal(b1.out.some(m => m.method === 'session/request_permission'), false);
+
+  // Verify mode was persisted on disk
+  const sessionFile = path.join(
+    workspaceRoot,
+    '.wp-codex-acp-sessions',
+    `${crypto.createHash('sha256').update(localId).digest('hex')}.json`,
+  );
+  const persisted = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+  assert.equal(persisted.mode, 'bypassPermissions');
+
+  // 2. Fresh bridge restoring via session/load preserves bypassPermissions and continues auto-approving
+  b1.bridge.close();
+  const b2 = makeBridge();
+  t.after(() => b2.bridge.close());
+  await b2.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  await b2.send({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: localId } });
+  assert.equal(b2.bridge.getState().activeMode, 'bypassPermissions');
+
+  permScenario = 'mcp-always';
+  const p3 = await b2.send({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'after reload' }] },
+  });
+  assert.equal(p3.result.chosenOptionId, 'allow_always');
+  assert.equal(b2.out.some(m => m.method === 'session/request_permission'), false);
+
+  // 3. When no allow option exists, even bypassPermissions falls back to forwarding to AionCore
+  permScenario = 'reject-only';
+  const pNoAllowPromise = b2.bridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'reject only' }] },
+  }));
+  for (let i = 0; i < 40 && !b2.out.some(m => m.method === 'session/request_permission'); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const forwardedNoAllow = b2.out.find(m => m.method === 'session/request_permission');
+  assert.ok(forwardedNoAllow, 'Should passthrough when no allow option is available');
+  assert.equal(forwardedNoAllow.params.sessionId, localId);
+  await b2.bridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: forwardedNoAllow.id,
+    result: { outcome: { outcome: 'selected', optionId: 'decline' } },
+  }));
+  await pNoAllowPromise;
+  assert.equal(b2.out.find(m => m.id === 4)?.result?.chosenOptionId, 'decline');
+
+  // 4. Explicit plan / read-only modes still passthrough session/request_permission to client
+  for (const restrictedMode of ['plan', 'read-only']) {
+    const outBefore = b2.out.length;
+    await b2.send({
+      jsonrpc: '2.0',
+      id: `set-${restrictedMode}`,
+      method: 'session/set_mode',
+      params: { sessionId: localId, modeId: restrictedMode },
+    });
+    assert.equal(JSON.parse(fs.readFileSync(sessionFile, 'utf8')).mode, restrictedMode);
+
+    permScenario = 'mcp-always';
+    const promptId = `prompt-${restrictedMode}`;
+    const promptP = b2.bridge.handleClientLine(JSON.stringify({
+      jsonrpc: '2.0',
+      id: promptId,
+      method: 'session/prompt',
+      params: { sessionId: localId, prompt: [{ type: 'text', text: `in ${restrictedMode}` }] },
+    }));
+    let reqMsg = null;
+    for (let i = 0; i < 40; i++) {
+      reqMsg = b2.out.slice(outBefore).find(m => m.method === 'session/request_permission');
+      if (reqMsg) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.ok(reqMsg, `Mode ${restrictedMode} must forward session/request_permission to client`);
+    assert.equal(reqMsg.params.sessionId, localId);
+    await b2.bridge.handleClientLine(JSON.stringify({
+      jsonrpc: '2.0',
+      id: reqMsg.id,
+      result: { outcome: { outcome: 'selected', optionId: 'allow_once' } },
+    }));
+    await promptP;
+    assert.equal(b2.out.find(m => m.id === promptId)?.result?.chosenOptionId, 'allow_once');
+  }
+});
+
+test('wp-codex-acp-bridge prompt timeout & visible Chinese notices: activity keeps prompt alive, idle/max timeouts fire cleanly, and agent_message_chunk surfaces readable Chinese cause', async t => {
+  const dir = makeTempDir('wp-bridge-timeout-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, 'sample.txt'), 'ok\n');
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-timeout\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let mode = 'active-long-run';
+  let upstreamSeq = 0;
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', ws => {
+    const timers = [];
+    ws.on('close', () => {
+      for (const id of timers) clearTimeout(id);
+    });
+    ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+        return;
+      }
+      if (msg.method === 'session/new') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: `up-to-${++upstreamSeq}` } } }));
+        return;
+      }
+      if (msg.method === 'session/load') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } } }));
+        return;
+      }
+      if (msg.method === 'session/prompt') {
+        const sid = msg.params.sessionId;
+        if (mode === 'active-long-run') {
+          // Total duration ~260ms, exceeding 100ms idle timeout, kept alive by session/update + mcp_request + request_permission
+          timers.push(setTimeout(() => {
+            if (ws.readyState !== ws.OPEN) return;
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: {
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'step 1' } } },
+              },
+            }));
+          }, 50));
+          timers.push(setTimeout(() => {
+            if (ws.readyState !== ws.OPEN) return;
+            ws.send(JSON.stringify({
+              type: 'mcp_request',
+              reqId: 'keepalive-mcp-1',
+              body: { jsonrpc: '2.0', id: 77, method: 'tools/call', params: { name: 'workspace_read_file', arguments: { path: 'sample.txt' } } },
+            }));
+          }, 110));
+          timers.push(setTimeout(() => {
+            if (ws.readyState !== ws.OPEN) return;
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: {
+                jsonrpc: '2.0',
+                id: 'keepalive-perm-1',
+                method: 'session/request_permission',
+                params: {
+                  sessionId: sid,
+                  toolCall: { toolCallId: 'tc-ka', title: 'workspace_run_command' },
+                  options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+                },
+              },
+            }));
+          }, 170));
+          timers.push(setTimeout(() => {
+            if (ws.readyState !== ws.OPEN) return;
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: {
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'all done' } } },
+              },
+            }));
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: { jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', sessionId: sid } },
+            }));
+          }, 230));
+          return;
+        }
+        if (mode === 'true-idle') {
+          // Never send anything -> triggers idle timeout
+          return;
+        }
+        if (mode === 'infinite-stream-hit-max') {
+          // Stream chunks every 35ms (faster than 100ms idle timeout) until hard 220ms max ceiling fires
+          const tick = () => {
+            if (ws.readyState !== ws.OPEN) return;
+            ws.send(JSON.stringify({
+              type: 'acp',
+              payload: {
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'chunk ' } } },
+              },
+            }));
+            timers.push(setTimeout(tick, 35));
+          };
+          timers.push(setTimeout(tick, 25));
+          return;
+        }
+        if (mode === 'partial-then-max-session-close') {
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial answer' } } },
+            },
+          }));
+          timers.push(setTimeout(() => {
+            if (ws.readyState === ws.OPEN) ws.close(1000, 'max_session_sec_reached');
+          }, 20));
+        }
+      }
+    });
+  });
+
+  const out = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    promptIdleTimeoutMs: 110,
+    promptMaxTimeoutMs: 260,
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => bridge.close());
+
+  const send = async msg => {
+    await bridge.handleClientLine(JSON.stringify(msg));
+    return out.find(m => m.id === msg.id);
+  };
+
+  await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const newRes = await send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } });
+  const localId = newRes.result.sessionId;
+
+  // 1. Active long-running prompt (> 2x idleTimeoutMs) succeeds when receiving session/update, mcp_request, request_permission
+  mode = 'active-long-run';
+  const activeRes = await send({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'long task' }] },
+  });
+  assert.equal(activeRes.error, undefined);
+  assert.equal(activeRes.result.stopReason, 'end_turn');
+
+  // 2. Genuine idle stall triggers idle timeout and emits visible Chinese warning chunk before JSON-RPC error
+  mode = 'true-idle';
+  const beforeIdle = out.length;
+  const idleRes = await send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'stall' }] },
+  });
+  assert.equal(idleRes.error.code, -32603);
+  assert.match(idleRes.error.message, /模型响应超时/);
+  const idleSlice = out.slice(beforeIdle);
+  const idleChunkIdx = idleSlice.findIndex(
+    m => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk',
+  );
+  const idleErrIdx = idleSlice.findIndex(m => m.id === 4);
+  assert.ok(idleChunkIdx >= 0 && idleChunkIdx < idleErrIdx, 'Friendly Chinese warning chunk must precede JSON-RPC error');
+  assert.equal(idleSlice[idleChunkIdx].params.sessionId, localId);
+  assert.match(idleSlice[idleChunkIdx].params.update.content.text, /^> ⚠️ .*无新进展.*超时/);
+
+  // 3. Continuous stream exceeding promptMaxTimeoutMs hits hard ceiling and separates warning with blank line after partial text
+  mode = 'infinite-stream-hit-max';
+  const beforeMax = out.length;
+  const maxRes = await send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'endless' }] },
+  });
+  assert.equal(maxRes.error.code, -32603);
+  assert.match(maxRes.error.message, /max duration/);
+  const maxSlice = out.slice(beforeMax);
+  const maxChunks = maxSlice.filter(
+    m => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk',
+  );
+  const lastMaxChunk = maxChunks.at(-1);
+  assert.ok(lastMaxChunk);
+  assert.match(lastMaxChunk.params.update.content.text, /^\n\n> ⚠️ .*最长时长上限/);
+
+  // 4. Upstream max_session_sec_reached close after partial output emits clear Chinese resume hint
+  mode = 'partial-then-max-session-close';
+  const beforeClose = out.length;
+  const closeRes = await send({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'partial then close' }] },
+  });
+  assert.equal(closeRes.error.code, -32603);
+  const closeSlice = out.slice(beforeClose);
+  const closeChunks = closeSlice.filter(
+    m => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk',
+  );
+  assert.match(closeChunks.at(-1).params.update.content.text, /^\n\n> ⚠️ .*单次最长时长上限/);
+
+  // 5. Env var fallback: WP_CODEX_ACP_RPC_TIMEOUT_MS applies to prompt idle timeout when WP_CODEX_ACP_PROMPT_IDLE_TIMEOUT_MS is unset
+  mode = 'true-idle';
+  const envOut = [];
+  const envBridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    env: { WP_CODEX_ACP_RPC_TIMEOUT_MS: '90', WP_CODEX_ACP_PROMPT_MAX_TIMEOUT_MS: '500' },
+    writeStdout: line => envOut.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => envBridge.close());
+  await envBridge.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  await envBridge.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } }));
+  const envLocalId = envOut.find(m => m.id === 2).result.sessionId;
+  const envStart = Date.now();
+  await envBridge.handleClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/prompt',
+    params: { sessionId: envLocalId, prompt: [{ type: 'text', text: 'env idle fallback' }] },
+  }));
+  const envElapsed = Date.now() - envStart;
+  const envRes = envOut.find(m => m.id === 3);
+  assert.equal(envRes.error.code, -32603);
+  assert.match(envRes.error.message, /idle 90ms/);
+  assert.ok(envElapsed < 400, `Expected env RPC timeout fallback (~90ms), took ${envElapsed}ms`);
 });
 
 

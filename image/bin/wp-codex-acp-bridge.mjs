@@ -36,6 +36,71 @@ const EFFORT_OPTIONS = [
 ];
 const READY_TIMEOUT_MS = 120_000;
 const RPC_TIMEOUT_MS = 600_000;
+const PROMPT_IDLE_TIMEOUT_MS = 600_000;
+const PROMPT_MAX_TIMEOUT_MS = 45 * 60_000;
+const AUTO_APPROVE_MODES = new Set([
+  'bypasspermissions',
+  'bypass_permissions',
+  'bypass-permissions',
+  'agent-full-access',
+  'agent_full_access',
+  'full-access',
+  'full_access',
+  'fullaccess',
+  'yolo',
+  'auto',
+  'auto-approve',
+  'auto_approve',
+  'autoapprove',
+  'never',
+]);
+const MANUAL_APPROVAL_MODES = new Set([
+  'plan',
+  'read-only',
+  'readonly',
+  'default',
+  'ask',
+  'manual',
+  'dontask',
+  'dont-ask',
+  'dont_ask',
+]);
+
+function parsePositiveMs(raw, fallback) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export function shouldAutoApprovePermission(mode) {
+  if (mode === null || mode === undefined) return true;
+  const normalized = String(mode).trim().toLowerCase();
+  if (!normalized) return true;
+  if (AUTO_APPROVE_MODES.has(normalized)) return true;
+  if (MANUAL_APPROVAL_MODES.has(normalized)) return false;
+  return false;
+}
+
+export function selectAutoApproveOption(options) {
+  if (!Array.isArray(options) || options.length === 0) return null;
+  const valid = options.filter(
+    opt => opt && typeof opt === 'object' && typeof opt.optionId === 'string' && opt.optionId.trim(),
+  );
+  if (valid.length === 0) return null;
+
+  const byAlwaysKind = valid.find(opt => opt.kind === 'allow_always');
+  if (byAlwaysKind) return byAlwaysKind;
+
+  const byOnceKind = valid.find(opt => opt.kind === 'allow_once');
+  if (byOnceKind) return byOnceKind;
+
+  const byIdHeuristic = valid.find(opt => {
+    const kind = typeof opt.kind === 'string' ? opt.kind.toLowerCase() : '';
+    if (kind.includes('reject') || kind.includes('deny')) return false;
+    const id = opt.optionId.toLowerCase();
+    return /(?:allow|approve|accept)/.test(id) && !/(?:reject|deny|decline|cancel)/.test(id);
+  });
+  return byIdHeuristic || null;
+}
 
 const WORKSPACE_NOTICE =
   '[Workspace Notice] The user\'s real workspace lives in /data (primary working folder: /data/work). '
@@ -224,6 +289,27 @@ export function normalizeClientError(err) {
   return { code: safeCode, message: rawMessage };
 }
 
+function buildVisiblePromptErrorNotice(err, normalized) {
+  if (!normalized || STANDARD_CLIENT_RPC_CODES.has(normalized.code)) return null;
+  if (err?.timeoutKind === 'max') {
+    return '本轮任务运行已超过最长时长上限，已自动中止；请拆分为更小步骤或重试。';
+  }
+  if (err?.timeoutKind === 'idle') {
+    return '模型长时间无新进展，已超时中止；请重试或切换其他模型。';
+  }
+  if (err?.closeReason === 'max_session_sec_reached') {
+    return '当前远程会话已达单次最长时长上限并自动断开，请直接发送“继续”或重试以恢复任务。';
+  }
+  const rawMessage = String(err?.rpcError?.message || err?.message || '');
+  const isExplainable = Boolean(err?.preserveMessage)
+    || Boolean(err?.fromGatewayError)
+    || Boolean(classifyFriendlyError(err, rawMessage))
+    || normalized.code === INTERNAL_ERROR_CODE;
+  if (!isExplainable) return null;
+  const message = String(normalized.message || '').trim();
+  return message || null;
+}
+
 function parseRetryDelays(raw) {
   if (Array.isArray(raw)) {
     const parsed = raw.map(Number).filter(n => Number.isFinite(n) && n >= 0);
@@ -247,6 +333,7 @@ function normalizeSessionEntry(value) {
     upstreamSessionId: value.upstreamSessionId,
     model: typeof value.model === 'string' ? value.model : null,
     effort: typeof value.effort === 'string' ? value.effort : null,
+    mode: typeof value.mode === 'string' && value.mode.trim() ? value.mode.trim() : null,
     workspaceHintSent: Boolean(value.workspaceHintSent),
     updatedAt: Number.isFinite(Number(value.updatedAt)) ? Number(value.updatedAt) : Date.now(),
   };
@@ -349,8 +436,10 @@ export function createCodexAcpBridge({
   sessionStoreFile,
   legacySessionStoreFile = sessionStoreFile ?? env.WP_CODEX_ACP_SESSION_STORE ?? path.join(workspaceRoot, LEGACY_SESSION_STORE_BASENAME),
   config = parseConfig(env.WP_CODEX_ACP_CONFIG),
-  readyTimeoutMs = Number(env.WP_CODEX_ACP_READY_TIMEOUT_MS) || READY_TIMEOUT_MS,
-  rpcTimeoutMs = Number(env.WP_CODEX_ACP_RPC_TIMEOUT_MS) || RPC_TIMEOUT_MS,
+  readyTimeoutMs = parsePositiveMs(env.WP_CODEX_ACP_READY_TIMEOUT_MS, READY_TIMEOUT_MS),
+  rpcTimeoutMs = parsePositiveMs(env.WP_CODEX_ACP_RPC_TIMEOUT_MS, RPC_TIMEOUT_MS),
+  promptIdleTimeoutMs = parsePositiveMs(env.WP_CODEX_ACP_PROMPT_IDLE_TIMEOUT_MS, rpcTimeoutMs),
+  promptMaxTimeoutMs = parsePositiveMs(env.WP_CODEX_ACP_PROMPT_MAX_TIMEOUT_MS, PROMPT_MAX_TIMEOUT_MS),
   retry429DelaysMs = parseRetryDelays(env.WP_CODEX_ACP_429_BACKOFF_MS),
   createSocket = (url, options) => new WpWebSocket(url, options),
   writeStdout = line => process.stdout.write(`${line}\n`),
@@ -380,6 +469,7 @@ export function createCodexAcpBridge({
   let promptInFlight = false;
   let promptSentToUpstream = false;
   let promptCancelled = false;
+  let promptEmittedAgentMessage = false;
   let reconnectForConfig = false;
   let nextInternalId = 1;
   let closed = false;
@@ -434,6 +524,7 @@ export function createCodexAcpBridge({
       upstreamSessionId: session.upstreamSessionId,
       model: session.model,
       effort: session.effort,
+      mode: typeof session.mode === 'string' && session.mode.trim() ? session.mode.trim() : null,
       workspaceHintSent: Boolean(session.workspaceHintSent),
       updatedAt: Date.now(),
     };
@@ -466,6 +557,7 @@ export function createCodexAcpBridge({
           upstreamSessionId: saved.upstreamSessionId,
           model: resolveModel(saved.model, currentModel),
           effort: resolveEffort(saved.effort, currentEffort),
+          mode: saved.mode ?? null,
           workspaceHintSent: Boolean(saved.workspaceHintSent),
         };
         sessions.set(localId, restored);
@@ -481,6 +573,7 @@ export function createCodexAcpBridge({
       upstreamSessionId: isExternalUpstream ? id : null,
       model: currentModel,
       effort: currentEffort,
+      mode: null,
       workspaceHintSent: isExternalUpstream,
     };
     sessions.set(id, created);
@@ -561,9 +654,7 @@ export function createCodexAcpBridge({
       clearTimeout(waiter.timer);
       waiter.reject(err);
     }
-    for (const [key, entry] of pendingUpstream) {
-      clearTimeout(entry.timer);
-      pendingUpstream.delete(key);
+    for (const entry of [...pendingUpstream.values()]) {
       entry.reject(err);
     }
   }
@@ -584,33 +675,97 @@ export function createCodexAcpBridge({
     });
   }
 
-  function callUpstream(method, params, timeoutMs = rpcTimeoutMs) {
+  function callUpstream(method, params, timeoutOrOptions = rpcTimeoutMs) {
     return new Promise((resolve, reject) => {
       if (!ws || ws.readyState !== WS_OPEN) {
         reject(new Error('Upstream bridge socket is not open'));
         return;
       }
-      const rpcId = `__wp_acp_${nextInternalId++}`;
-      const timer = setTimeout(() => {
-        pendingUpstream.delete(rpcId);
-        const timeoutErr = new Error(`Upstream RPC timed out: ${method}`);
-        timeoutErr.rpcTimedOut = true;
-        reject(timeoutErr);
-      }, timeoutMs);
-      timer.unref?.();
+      const isOpts = Boolean(timeoutOrOptions && typeof timeoutOrOptions === 'object');
+      const idleTimeoutMs = isOpts ? parsePositiveMs(timeoutOrOptions.idleTimeoutMs, rpcTimeoutMs) : null;
+      const maxTimeoutMs = isOpts ? parsePositiveMs(timeoutOrOptions.maxTimeoutMs, PROMPT_MAX_TIMEOUT_MS) : null;
+      const fixedTimeoutMs = isOpts ? null : parsePositiveMs(timeoutOrOptions, rpcTimeoutMs);
 
-      pendingUpstream.set(rpcId, { resolve, reject, timer });
+      const rpcId = `__wp_acp_${nextInternalId++}`;
+      let settled = false;
+      const entry = {
+        method,
+        idleTimer: null,
+        maxTimer: null,
+        clearTimers() {
+          if (entry.idleTimer) {
+            clearTimeout(entry.idleTimer);
+            entry.idleTimer = null;
+          }
+          if (entry.maxTimer) {
+            clearTimeout(entry.maxTimer);
+            entry.maxTimer = null;
+          }
+        },
+        resolve(value) {
+          if (settled) return;
+          settled = true;
+          entry.clearTimers();
+          pendingUpstream.delete(rpcId);
+          resolve(value);
+        },
+        reject(err) {
+          if (settled) return;
+          settled = true;
+          entry.clearTimers();
+          pendingUpstream.delete(rpcId);
+          reject(err);
+        },
+        touch: null,
+      };
+
+      const armIdleTimer = () => {
+        if (settled || idleTimeoutMs === null) return;
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+        entry.idleTimer = setTimeout(() => {
+          const timeoutErr = new Error(`Upstream RPC timed out: ${method} (idle ${idleTimeoutMs}ms)`);
+          timeoutErr.rpcTimedOut = true;
+          timeoutErr.timeoutKind = 'idle';
+          entry.reject(timeoutErr);
+        }, idleTimeoutMs);
+        entry.idleTimer.unref?.();
+      };
+
+      if (isOpts) {
+        entry.touch = armIdleTimer;
+        armIdleTimer();
+        entry.maxTimer = setTimeout(() => {
+          const timeoutErr = new Error(`Upstream RPC timed out: ${method} (max duration ${maxTimeoutMs}ms)`);
+          timeoutErr.rpcTimedOut = true;
+          timeoutErr.timeoutKind = 'max';
+          entry.reject(timeoutErr);
+        }, maxTimeoutMs);
+        entry.maxTimer.unref?.();
+      } else {
+        entry.idleTimer = setTimeout(() => {
+          const timeoutErr = new Error(`Upstream RPC timed out: ${method}`);
+          timeoutErr.rpcTimedOut = true;
+          entry.reject(timeoutErr);
+        }, fixedTimeoutMs);
+        entry.idleTimer.unref?.();
+      }
+
+      pendingUpstream.set(rpcId, entry);
       try {
         sendWsFrame({
           type: 'acp',
           payload: { jsonrpc: '2.0', id: rpcId, method, params },
         });
       } catch (err) {
-        clearTimeout(timer);
-        pendingUpstream.delete(rpcId);
-        reject(err);
+        entry.reject(err);
       }
     });
+  }
+
+  function touchActivePromptActivity() {
+    for (const entry of pendingUpstream.values()) {
+      entry.touch?.();
+    }
   }
 
   function emitThoughtChunk(text) {
@@ -628,6 +783,58 @@ export function createCodexAcpBridge({
         },
       },
     });
+  }
+
+  function emitAgentMessageChunk(sessionId, text) {
+    emit({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sessionId || activeLocalId || 'pending',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text,
+          },
+        },
+      },
+    });
+  }
+
+  function tryAutoApprovePermission(payload) {
+    if (!payload || payload.id === undefined || payload.id === null) return false;
+    const params = payload.params && typeof payload.params === 'object' ? payload.params : {};
+    const upstreamSid = typeof params.sessionId === 'string' ? params.sessionId : null;
+    const localId = (upstreamSid && upstreamToLocal.get(upstreamSid)) || activeLocalId || upstreamSid;
+    const session = localId ? getOrRestoreSession(localId) : null;
+    const mode = session?.mode ?? null;
+    if (!shouldAutoApprovePermission(mode)) return false;
+
+    const chosen = selectAutoApproveOption(params.options);
+    if (!chosen) return false;
+
+    try {
+      sendWsFrame({
+        type: 'acp',
+        payload: {
+          jsonrpc: '2.0',
+          id: payload.id,
+          result: {
+            outcome: {
+              outcome: 'selected',
+              optionId: chosen.optionId,
+            },
+          },
+        },
+      });
+      const toolTitle = params.toolCall?.title || params.toolCall?.name || '';
+      log(`auto-approved session/request_permission id=${payload.id} option=${chosen.optionId} mode=${mode || 'default-auto'}${toolTitle ? ` tool=${sanitizeBriefReason(toolTitle)}` : ''}`);
+      return true;
+    } catch (err) {
+      log(`failed to send auto-approve permission response (${err?.message || 'error'})`);
+      return false;
+    }
   }
 
   function relayQueueNotification(params) {
@@ -665,6 +872,7 @@ export function createCodexAcpBridge({
         return;
       }
       if (payload.method === '_gateway/queue') {
+        touchActivePromptActivity();
         relayQueueNotification(payload.params || {});
         return;
       }
@@ -675,6 +883,10 @@ export function createCodexAcpBridge({
         return;
       }
       // Forward regular ACP notifications (e.g. session/update) with translated sessionId
+      touchActivePromptActivity();
+      if (payload.method === 'session/update' && payload.params?.update?.sessionUpdate === 'agent_message_chunk') {
+        promptEmittedAgentMessage = true;
+      }
       emit(translateInboundSessionId(payload));
       return;
     }
@@ -683,8 +895,6 @@ export function createCodexAcpBridge({
     const key = String(payload.id);
     if (!payload.method && pendingUpstream.has(key)) {
       const entry = pendingUpstream.get(key);
-      pendingUpstream.delete(key);
-      clearTimeout(entry.timer);
       if (payload.error) {
         const err = new Error(payload.error.message || 'Upstream ACP error');
         err.rpcError = payload.error;
@@ -697,6 +907,10 @@ export function createCodexAcpBridge({
 
     // Server-initiated JSON-RPC request to client (e.g. session/request_permission)
     if (typeof payload.method === 'string') {
+      touchActivePromptActivity();
+      if (payload.method === 'session/request_permission' && tryAutoApprovePermission(payload)) {
+        return;
+      }
       emit(translateInboundSessionId(payload));
     }
   }
@@ -704,6 +918,7 @@ export function createCodexAcpBridge({
   async function handleReverseMcp(reqId, body) {
     try {
       const response = await mcpHandler.handle(body);
+      touchActivePromptActivity();
       sendWsFrame({
         type: 'mcp_response',
         reqId,
@@ -711,6 +926,7 @@ export function createCodexAcpBridge({
         body: response,
       });
     } catch (err) {
+      touchActivePromptActivity();
       try {
         sendWsFrame({
           type: 'mcp_response',
@@ -741,7 +957,7 @@ export function createCodexAcpBridge({
     }
     if (connectPromise) {
       if (wsModel === model && wsEffort === effort) return connectPromise;
-      const prevAttempt = connectAttempt;
+      const prevAttempt = activeConnect;
       if (prevAttempt) prevAttempt.abort('config_changed');
     }
     if (ws && (!wsReady || !wsInitialized || wsClosing || wsModel !== model || wsEffort !== effort)) {
@@ -843,6 +1059,7 @@ export function createCodexAcpBridge({
             if (frame.type === 'acp') {
               handleUpstreamAcp(frame.payload, sock);
             } else if (frame.type === 'mcp_request' && typeof frame.reqId === 'string') {
+              touchActivePromptActivity();
               void handleReverseMcp(frame.reqId, frame.body);
             }
           });
@@ -1056,6 +1273,8 @@ export function createCodexAcpBridge({
     if (method === 'session/new') {
       const hintModel = params?._meta?.model || params?.model;
       const hintEffort = params?._meta?.reasoning_effort || params?._meta?.effort || params?.reasoning_effort;
+      const rawHintMode = params?._meta?.modeId ?? params?._meta?.mode ?? params?.modeId ?? params?.mode;
+      const hintMode = typeof rawHintMode === 'string' && rawHintMode.trim() ? rawHintMode.trim() : null;
       const model = resolveModel(hintModel, config.defaultModel);
       const effort = resolveEffort(hintEffort, config.defaultEffort);
       const localId = `local:${crypto.randomUUID()}`;
@@ -1064,6 +1283,7 @@ export function createCodexAcpBridge({
         upstreamSessionId: null,
         model,
         effort,
+        mode: hintMode,
         workspaceHintSent: false,
       };
       sessions.set(localId, session);
@@ -1170,6 +1390,7 @@ export function createCodexAcpBridge({
         ? params.modeId
         : (typeof params?.mode === 'string' && params.mode ? params.mode : (session.mode || 'default'));
       session.mode = modeId;
+      if (session.upstreamSessionId) persistSession(session);
       emit({
         jsonrpc: '2.0',
         id,
@@ -1193,6 +1414,7 @@ export function createCodexAcpBridge({
       promptInFlight = true;
       promptSentToUpstream = false;
       promptCancelled = false;
+      promptEmittedAgentMessage = false;
       try {
         await ensureConnected(session.model, session.effort);
         if (promptCancelled) {
@@ -1216,7 +1438,10 @@ export function createCodexAcpBridge({
         }
 
         promptSentToUpstream = true;
-        const result = await callUpstream('session/prompt', forwardParams);
+        const result = await callUpstream('session/prompt', forwardParams, {
+          idleTimeoutMs: promptIdleTimeoutMs,
+          maxTimeoutMs: promptMaxTimeoutMs,
+        });
         const outResult = result && typeof result === 'object' && typeof result.sessionId === 'string'
           ? { ...result, sessionId: session.localId }
           : result;
@@ -1229,11 +1454,17 @@ export function createCodexAcpBridge({
         if (err?.rpcTimedOut && ws) {
           dropConnection(err, { terminate: true });
         }
+        const normalized = normalizeClientError(err);
+        const visibleNotice = buildVisiblePromptErrorNotice(err, normalized);
+        if (visibleNotice) {
+          emitAgentMessageChunk(session.localId, `${promptEmittedAgentMessage ? '\n\n' : ''}> ⚠️ ${visibleNotice}\n`);
+        }
         throw err;
       } finally {
         promptInFlight = false;
         promptSentToUpstream = false;
         promptCancelled = false;
+        promptEmittedAgentMessage = false;
       }
       return;
     }
@@ -1281,6 +1512,7 @@ export function createCodexAcpBridge({
 
     // Client response to an upstream server-initiated request
     if (Object.hasOwn(msg, 'id') && !msg.method) {
+      touchActivePromptActivity();
       if (ws && ws.readyState === WS_OPEN) {
         try { sendWsFrame({ type: 'acp', payload: msg }); } catch {}
       }
@@ -1326,6 +1558,7 @@ export function createCodexAcpBridge({
         currentModel,
         currentEffort,
         activeSessionId: activeLocalId,
+        activeMode: active?.mode ?? null,
         upstreamSessionId: active?.upstreamSessionId || null,
         connected: Boolean(ws && ws.readyState === WS_OPEN && wsReady && wsInitialized),
         ready: wsReady,
