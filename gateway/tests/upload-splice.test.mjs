@@ -12,13 +12,26 @@ import { organizationData } from '../organization/resolve.mjs';
 // The workspace side copies AionUi 2.1.47's aionui-web pre-router: it stops reading the browser socket after the
 // first chunk and dials its internal HTTP server before piping, so bytes arriving in between are dropped.
 // The dial is delayed so that window is wide enough to lose bytes on every unprotected upload.
+// Its internal server, like AionUi 2.1.47's Bun 1.3.14 one, never reads a body sent on a connection it already served,
+// and in 'stall-once' mode stops reading the first attempt of an upload after 1 MB and never answers, as Bun 1.3.14
+// occasionally does on a fresh connection too.
 async function workspace() {
   const received = new Map();
+  const served = new WeakSet();
+  const stalls = new Map();
   const inner = http.createServer((req, res) => {
-    if (req.headers['x-mode'] === 'hang') return;
+    if (req.headers['x-mode'] === 'hang' || served.has(req.socket)) return;
+    const id = req.headers['x-id'];
+    if (req.headers['x-mode'] === 'stall-once' && !stalls.has(id)) {
+      const stall = { read: 0 };
+      stalls.set(id, stall);
+      req.on('data', chunk => { stall.read += chunk.length; if (stall.read >= 1_000_000) req.pause(); });
+      return;
+    }
     const hash = crypto.createHash('sha256'); let size = 0;
     req.on('data', chunk => { hash.update(chunk); size += chunk.length; });
     req.on('end', () => {
+      served.add(req.socket);
       received.set(req.headers['x-id'], { size, sha: hash.digest('hex') });
       res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ success: true }));
     });
@@ -41,10 +54,10 @@ async function workspace() {
     client.on('data', onData);
   });
   await new Promise(ok => front.listen(0, '127.0.0.1', ok));
-  return { received, port: front.address().port, close: () => { front.close(); inner.close(); } };
+  return { received, stalls, port: front.address().port, close: () => { front.close(); inner.close(); } };
 }
 
-async function gateway(t, upstreamPort, idleMs) {
+async function gateway(t, upstreamPort, idleMs, retryIdleMs = 300) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upload-splice-'));
   const org = structuredClone(organizationData({}));
   for (const key of Object.keys(org.features)) org.features[key] = false;
@@ -71,7 +84,7 @@ http.Server.prototype.listen = function (port, host, cb) {
   return listen.call(this, 0, '127.0.0.1', typeof host === 'function' ? host : cb);
 };
 await import(${JSON.stringify(new URL('../gateway.mjs', import.meta.url).href)});
-`], { env: { PATH: process.env.PATH, WORKPARTNER_ORG_DIR: dir, WP_UPLOAD_IDLE_MS: String(idleMs) }, stdio: ['ignore', 'pipe', 'pipe'] });
+`], { env: { PATH: process.env.PATH, WORKPARTNER_ORG_DIR: dir, WP_UPLOAD_IDLE_MS: String(idleMs), WP_UPLOAD_RETRY_IDLE_MS: String(retryIdleMs) }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stderr.on('data', d => { log += d; });
   t.after(() => { child.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -88,7 +101,7 @@ function session(slug) {
   return 'wp_sid=' + data + '.' + crypto.createHmac('sha256', 'fixture-session-key').update(data).digest('base64url');
 }
 
-// Sends a multipart upload the way a browser streams it: headers first, then the body in 16 KB writes.
+// Sends a multipart upload the way a browser streams it: keep-alive, headers first, then the body in 16 KB writes.
 function upload(port, slug, id, file, { mode = '', abortAfter } = {}) {
   const boundary = '----wp' + crypto.randomBytes(8).toString('hex');
   const body = Buffer.concat([Buffer.from(`--${boundary}\r\ncontent-disposition: form-data; name="file"; filename="${id}.bin"\r\n\r\n`),
@@ -96,7 +109,7 @@ function upload(port, slug, id, file, { mode = '', abortAfter } = {}) {
   return new Promise(resolve => {
     const started = Date.now();
     const q = http.request({ host: '127.0.0.1', port, path: '/api/fs/upload', method: 'POST', agent: false,
-      headers: { host: 'workspace.example.test', cookie: session(slug), 'x-id': id, 'x-mode': mode,
+      headers: { host: 'workspace.example.test', connection: 'keep-alive', cookie: session(slug), 'x-id': id, 'x-mode': mode,
         'content-type': `multipart/form-data; boundary=${boundary}`, 'content-length': body.length } }, r => {
       let text = ''; r.on('data', c => { text += c; });
       r.on('end', () => resolve({ status: r.statusCode, text, ms: Date.now() - started, sha: crypto.createHash('sha256').update(body).digest('hex'), size: body.length }));
@@ -158,4 +171,28 @@ test('a browser that gives up releases its turn at once', async t => {
   assert.match(String((await left).status), /^error/);
   assert.equal(next.status, 200);
   assert.ok(next.ms < 3000, `next upload waited ${next.ms}ms`);
+});
+
+test('back-to-back uploads each get their own workspace connection', async t => {
+  const ws = await workspace(); t.after(ws.close);
+  const gw = await gateway(t, ws.port, 2000);
+  for (let k = 0; k < 4; k++) {
+    const result = await upload(gw.port, 'ann', `seq-${k}`, crypto.randomBytes(1_000_000 + k * 400_000));
+    assert.equal(result.status, 200, `seq-${k}: ${result.status} after ${result.ms}ms ${result.text || ''}`);
+    assert.deepEqual(ws.received.get(`seq-${k}`), { size: result.size, sha: result.sha }, `seq-${k}`);
+  }
+  assert.doesNotMatch(gw.log(), /\[upload\]/);
+});
+
+test('an upload the workspace stops reading goes again on a new connection and lands once', async t => {
+  const ws = await workspace(); t.after(ws.close);
+  const gw = await gateway(t, ws.port, 5000);
+  const result = await upload(gw.port, 'ann', 'stalled', crypto.randomBytes(2_000_000), { mode: 'stall-once' });
+  assert.equal(result.status, 200, `${result.status} after ${result.ms}ms ${result.text || ''}`);
+  assert.ok(result.ms < 3000, `retry took ${result.ms}ms`);
+  assert.deepEqual(ws.received.get('stalled'), { size: result.size, sha: result.sha });
+  const stall = ws.stalls.get('stalled');
+  assert.ok(stall.read < result.size, `the stalled attempt saw ${stall.read} of ${result.size} bytes`);
+  assert.match(gw.log(), /\[upload\] ann: POST \/api\/fs\/upload \d+ bytes: no progress for 0.3s; retrying on a new connection/);
+  assert.doesNotMatch(gw.log(), /failed/);
 });

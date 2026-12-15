@@ -295,6 +295,12 @@ function sendProxyResponse(req, res, r, etag, requestedEncoding, titleCreate, st
 const HOLD_BODY_BYTES = 4096;
 const CONTINUE_WAIT_MS = 3000;
 const UPLOAD_IDLE_MS = Number(process.env.WP_UPLOAD_IDLE_MS) || 90_000;
+// AionUi 2.1.47's internal Bun 1.3.14 server sometimes stops forwarding an upload body to aioncore after ~1.7 MB, even
+// on a fresh connection, and never answers. aioncore then never sees the whole multipart body, so nothing is stored and
+// the buffered body can safely go again on a new connection. Early attempts give up after UPLOAD_RETRY_IDLE_MS without
+// progress; the last one waits the full UPLOAD_IDLE_MS.
+const UPLOAD_RETRIES = Number(process.env.WP_UPLOAD_RETRIES ?? 3);
+const UPLOAD_RETRY_IDLE_MS = Math.min(Number(process.env.WP_UPLOAD_RETRY_IDLE_MS) || 8_000, UPLOAD_IDLE_MS);
 const UPLOAD_QUEUE_WAIT_MS = Number(process.env.WP_UPLOAD_QUEUE_WAIT_MS) || 180_000;
 const uploadQueues = new Map();
 
@@ -332,7 +338,7 @@ function uploadTurn(slug, res, label) {
   });
 }
 
-function proxy(req, res, r, body, retried) {
+function proxy(req, res, r, body, retried, attempt = 0) {
   // Only the resolved container's image + URL validates static content. Encoding variants
   // share that content, even if compression is now disabled or Accept-Encoding changed.
   const etag = r.etag?.(req);
@@ -358,9 +364,22 @@ function proxy(req, res, r, body, retried) {
   // AionUi 2.1.47's TCP pre-router (aionui-web spliceToTcpEndpoint, fixed upstream in 2.1.57 / iOfficeAI/AionUi#4066)
   // drops body bytes that arrive on a new connection before it has dialled its internal server. Holding the body
   // until the workspace answers 100 Continue guarantees that splice is in place before any body byte is sent.
+  // The gate only holds on a fresh connection: on a reused keep-alive socket the request never reaches the pre-router,
+  // and AionUi 2.1.47's Bun 1.3.14 HTTP server stalls large keep-alive bodies. So every gated request dials its own
+  // connection and closes it afterwards.
   const gated = r.backend === "aionui" && body.length > HOLD_BODY_BYTES;
-  if (gated) { delete headers["transfer-encoding"]; headers["content-length"] = String(body.length); headers.expect = "100-continue"; }
+  if (gated) {
+    delete headers["transfer-encoding"]; delete headers["keep-alive"];
+    headers["content-length"] = String(body.length); headers.expect = "100-continue"; headers.connection = "close";
+  }
   const label = `${r.user?.slug || "unknown"}: ${req.method} ${req.url.split("?")[0]} ${body.length} bytes`;
+  // Upload failures carry the stages the request reached towards the workspace, e.g. "connected 2ms, 100 4ms, sent 9ms".
+  const started = Date.now();
+  const stages = [];
+  const stage = name => stages.push(`${name} ${Date.now() - started}ms`);
+  let upSocket = null;
+  const trace = () => `[${[...stages, upSocket ? `wrote ${upSocket.bytesWritten - upSocket.writableLength} B, read ${upSocket.bytesRead} B` : "no socket"].join(", ")}]`;
+  const idleMs = attempt >= UPLOAD_RETRIES ? UPLOAD_IDLE_MS : UPLOAD_RETRY_IDLE_MS;
   let stalled = false;
   let clientAborted = false;
   let upstreamResponse = false;
@@ -368,9 +387,9 @@ function proxy(req, res, r, body, retried) {
   const markLost = () => { if (!routeLost) { routeLost = true; r.lost(); } };
   let onClientClose;
   const up = http.request({ ...r.up.address, path: req.url, method: req.method,
-    headers }, async (ur) => {
+    headers, ...(gated ? { agent: false } : {}) }, async (ur) => {
     upstreamResponse = true;
-    if (gated) up.setTimeout(0);
+    if (gated) { up.setTimeout(0); stage(`response ${ur.statusCode}`); }
     res.off('close', onClientClose);
     if (clientAborted || res.destroyed || res.closed || res.writableEnded) {
       ur.destroy();
@@ -380,9 +399,9 @@ function proxy(req, res, r, body, retried) {
       ur.resume();
       r.cookie = await r.relogin();
       if (res.destroyed || res.closed || res.writableEnded) return;
-      return proxy(req, res, r, body, true);
+      return proxy(req, res, r, body, true, attempt);
     }
-    if (gated && ur.statusCode >= 400) console.error(`[upload] ${label}: workspace answered ${ur.statusCode}`);
+    if (gated && ur.statusCode >= 400) console.error(`[upload] ${label}: workspace answered ${ur.statusCode} ${trace()}`);
     if (ur.statusCode === 503 && String(ur.headers['x-wp-waking'] || '') === '1' && isNavigation(req)) {
       ur.resume();
       return preparing(req, res, "正在唤醒你的工作伙伴", "马上就好，页面会自动刷新。", true);
@@ -398,7 +417,12 @@ function proxy(req, res, r, body, retried) {
   up.on("error", (error) => {
     res.off('close', onClientClose);
     if (clientAborted || res.destroyed || res.closed || res.writableEnded) return;
-    if (gated) console.error(`[upload] ${label}: ${stalled ? `no progress for ${UPLOAD_IDLE_MS / 1000}s` : error.code || error.message}; failed`);
+    const last = attempt >= UPLOAD_RETRIES;
+    if (gated && stalled && !last) {
+      console.error(`[upload] ${label}: no progress for ${idleMs / 1000}s; retrying on a new connection ${trace()}`);
+      return proxy(req, res, r, body, retried, attempt + 1);
+    }
+    if (gated) console.error(`[upload] ${label}: ${stalled ? `no progress for ${idleMs / 1000}s` : error.code || error.message}; failed ${trace()}`);
     if (!stalled) markLost();
     if (res.headersSent) return res.destroy();
     if (!gated) return preparing(req, res, "正在准备你的工作伙伴", "马上就好，页面会自动刷新。");
@@ -406,13 +430,15 @@ function proxy(req, res, r, body, retried) {
     res.end(JSON.stringify({ success: false, code: stalled ? "UPLOAD_TIMEOUT" : "UPLOAD_FAILED", msg: "The upload did not reach your workspace. Please try again." }));
   });
   if (!gated) return up.end(body);
-  // A stuck workspace must not hold the browser forever: no byte moving either way for UPLOAD_IDLE_MS fails the upload.
-  up.setTimeout(UPLOAD_IDLE_MS, () => { stalled = true; up.destroy(); });
+  // A stuck workspace must not hold the browser forever: no byte moving either way for idleMs retries, then fails, the upload.
+  up.setTimeout(idleMs, () => { stalled = true; up.destroy(); });
+  up.on("socket", socket => { upSocket = socket; socket.once("connect", () => stage("connected")); });
+  up.on("finish", () => stage("sent"));
   let sent = false;
-  const send = () => { if (!sent) { sent = true; clearTimeout(fallback); up.end(body); } };
+  const send = how => { if (!sent) { sent = true; stage(how); clearTimeout(fallback); up.end(body); } };
   // A workspace that ignores Expect still gets the body; by then the splice has long been dialled.
-  const fallback = setTimeout(send, CONTINUE_WAIT_MS);
-  up.on("continue", send);
+  const fallback = setTimeout(send, CONTINUE_WAIT_MS, "no 100");
+  up.on("continue", () => send("100"));
   up.on("response", (ur) => {
     clearTimeout(fallback);
     // Answered before the body was asked for (such as 401): the body is never sent, so this socket cannot be reused.
