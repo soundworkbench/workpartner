@@ -9,7 +9,10 @@ import test from 'node:test';
 import { WpWebSocket, WS_CLOSED, WS_OPEN } from '../bin/wp-ws-client.mjs';
 import { createWorkspaceMcpHandler } from '../bin/wp-workspace-mcp-tools.mjs';
 import {
+  classifyFriendlyError,
   createCodexAcpBridge,
+  extractRpcErrorText,
+  isSessionNotFoundError,
   normalizeClientError,
   selectAutoApproveOption,
   shouldAutoApprovePermission,
@@ -2274,5 +2277,477 @@ test('wp-codex-acp-bridge prompt timeout & visible Chinese notices: activity kee
   assert.match(envRes.error.message, /idle 90ms/);
   assert.ok(envElapsed < 400, `Expected env RPC timeout fallback (~90ms), took ${envElapsed}ms`);
 });
+
+test('wp-codex-acp-bridge RPC error extraction, rollout/thread not-found detection, and data.details friendly classification', () => {
+  // 1. Real codex-acp Internal error with rollout-not-found buried in rpcError.data.details
+  const rolloutNotFoundErr = Object.assign(new Error('Internal error'), {
+    rpcError: {
+      code: -32603,
+      message: 'Internal error',
+      data: { details: 'no rollout found for thread id 01a278b4-9999-4444-8888-123456789abc' },
+    },
+  });
+  assert.match(extractRpcErrorText(rolloutNotFoundErr), /no rollout found for thread id 01a278b4/);
+  assert.equal(isSessionNotFoundError(rolloutNotFoundErr), true);
+
+  // 2. Other rollout / thread / session not-found shapes in rpcError.data (string, message, error, arbitrary object)
+  const matchingCases = [
+    { rpcError: { code: -32603, message: 'Internal error', data: 'rollout state not found' } },
+    { rpcError: { code: -32603, message: 'Internal error', data: { message: 'thread id abc-123 was not found' } } },
+    { rpcError: { code: -32603, message: 'Internal error', data: { error: 'Unknown thread' } } },
+    { rpcError: { code: -32603, message: 'Internal error', data: { details: 'No such thread in store' } } },
+    { rpcError: { code: -32603, message: 'Internal error', data: { info: 'session xyz does not exist' } } },
+  ];
+  for (const errCase of matchingCases) {
+    assert.equal(
+      isSessionNotFoundError(errCase),
+      true,
+      `Expected session-not-found match for ${JSON.stringify(errCase)}`,
+    );
+  }
+
+  // 3. access denied must NEVER trigger session/new fallback even if placed inside data.details or paired with -32004
+  const accessDeniedCases = [
+    {
+      rpcError: {
+        code: -32603,
+        message: 'Internal error',
+        data: { details: 'access denied: no rollout found for thread id 01a278' },
+      },
+    },
+    {
+      rpcError: {
+        code: -32004,
+        message: 'Session error',
+        data: { details: 'Access Denied for this workspace' },
+      },
+    },
+    {
+      rpcError: {
+        code: -32603,
+        message: 'Access denied',
+        data: { details: 'no rollout found for thread id 01a278' },
+      },
+    },
+  ];
+  for (const deniedCase of accessDeniedCases) {
+    assert.equal(
+      isSessionNotFoundError(deniedCase),
+      false,
+      `access denied must NOT be treated as session-not-found: ${JSON.stringify(deniedCase)}`,
+    );
+  }
+
+  // 4. classifyFriendlyError & normalizeClientError detect 429 / overloaded / timeout hidden in rpcError.data.details
+  const rateLimitDataErr = Object.assign(new Error('Internal error'), {
+    rpcError: {
+      code: -32603,
+      message: 'Internal error',
+      data: { details: 'HTTP 429 Too Many Requests from upstream' },
+    },
+  });
+  const friendly429 = classifyFriendlyError(rateLimitDataErr, 'Internal error');
+  assert.match(friendly429, /当前模型服务满载或繁忙，请稍后重试或切换其他模型/);
+  assert.match(friendly429, /429 Too Many Requests/);
+  assert.doesNotMatch(friendly429, /（Internal error）/);
+  assert.equal(normalizeClientError(rateLimitDataErr).message, friendly429);
+
+  const overloadedDataErr = Object.assign(new Error('Internal error'), {
+    rpcError: {
+      code: -32603,
+      message: 'Internal error',
+      data: { details: 'upstream model server overloaded' },
+    },
+  });
+  const friendlyOverloaded = classifyFriendlyError(overloadedDataErr, 'Internal error');
+  assert.match(friendlyOverloaded, /当前模型服务满载或繁忙，请稍后重试或切换其他模型/);
+  assert.match(friendlyOverloaded, /overloaded/);
+
+  const timeoutDataErr = Object.assign(new Error('Internal error'), {
+    rpcError: {
+      code: -32603,
+      message: 'Internal error',
+      data: { details: 'upstream response timed out after 60s' },
+    },
+  });
+  const friendlyTimeout = classifyFriendlyError(timeoutDataErr, 'Internal error');
+  assert.match(friendlyTimeout, /模型响应超时，请重试或切换其他模型/);
+  assert.match(friendlyTimeout, /timed out/);
+  assert.equal(normalizeClientError(timeoutDataErr).message, friendlyTimeout);
+
+  const stringDataTimeoutErr = Object.assign(new Error('Internal error'), {
+    rpcError: {
+      code: -32603,
+      message: 'Internal error',
+      data: 'gateway timeout while awaiting model',
+    },
+  });
+  assert.match(classifyFriendlyError(stringDataTimeoutErr, 'Internal error'), /模型响应超时/);
+});
+
+test('wp-codex-acp-bridge session/load rollout-not-found fallback: recovers via session/new, preserves bypassPermissions mode, blocks access-denied fallback, and retries session/prompt once before output', async t => {
+  const dir = makeTempDir('wp-bridge-rollout-fallback-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-rollout\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const podConnections = [];
+  let upstreamSeq = 0;
+  let loadBehavior = 'ok';
+  let promptBehavior = 'ok';
+  let requestPermissionOnPrompt = false;
+  let sendClosingAfterPrompt = false;
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  wss.on('connection', ws => {
+    const conn = { ws, acpRequests: [], permissionResponses: [] };
+    podConnections.push(conn);
+    const pendingPerm = new Map();
+
+    ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+
+      if (!msg.method && Object.hasOwn(msg, 'id') && pendingPerm.has(msg.id)) {
+        const resolve = pendingPerm.get(msg.id);
+        pendingPerm.delete(msg.id);
+        conn.permissionResponses.push(msg);
+        resolve(msg);
+        return;
+      }
+
+      conn.acpRequests.push(msg);
+
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } } }));
+        return;
+      }
+      if (msg.method === 'session/new') {
+        const sid = `01a278-thread-${++upstreamSeq}`;
+        ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } } }));
+        return;
+      }
+      if (msg.method === 'session/load') {
+        if (loadBehavior === 'rollout-not-found') {
+          loadBehavior = 'ok';
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: {
+                code: -32603,
+                message: 'Internal error',
+                data: { details: `no rollout found for thread id ${msg.params.sessionId}` },
+              },
+            },
+          }));
+          return;
+        }
+        if (loadBehavior === 'access-denied-in-data') {
+          loadBehavior = 'ok';
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: {
+                code: -32603,
+                message: 'Internal error',
+                data: { details: 'access denied: no rollout found for thread id forbidden' },
+              },
+            },
+          }));
+          return;
+        }
+        ws.send(JSON.stringify({
+          type: 'acp',
+          payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } },
+        }));
+        return;
+      }
+      if (msg.method === 'session/prompt') {
+        const sid = msg.params.sessionId;
+        if (promptBehavior === 'rollout-not-found-before-output') {
+          promptBehavior = 'ok';
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: {
+                code: -32603,
+                message: 'Internal error',
+                data: { details: `no rollout found for thread id ${sid}` },
+              },
+            },
+          }));
+          return;
+        }
+        if (promptBehavior === 'rollout-not-found-after-output') {
+          promptBehavior = 'ok';
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial-before-error' } },
+              },
+            },
+          }));
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: {
+                code: -32603,
+                message: 'Internal error',
+                data: { details: `no rollout found for thread id ${sid}` },
+              },
+            },
+          }));
+          return;
+        }
+
+        const finishPrompt = chosenOptionId => {
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${sid}` } },
+              },
+            },
+          }));
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                stopReason: 'end_turn',
+                sessionId: sid,
+                ...(chosenOptionId ? { chosenOptionId } : {}),
+              },
+            },
+          }));
+          if (sendClosingAfterPrompt) {
+            sendClosingAfterPrompt = false;
+            setTimeout(() => {
+              if (ws.readyState === ws.OPEN) {
+                ws.send(JSON.stringify({
+                  type: 'acp',
+                  payload: { jsonrpc: '2.0', method: '_gateway/closing', params: { reason: 'idle_timeout' } },
+                }));
+              }
+            }, 10);
+          }
+        };
+
+        if (requestPermissionOnPrompt) {
+          requestPermissionOnPrompt = false;
+          const permId = `perm-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+          const permWait = new Promise(resolve => pendingPerm.set(permId, resolve));
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: {
+              jsonrpc: '2.0',
+              id: permId,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: { toolCallId: 'tc-rollout', title: 'workspace_run_command' },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+                ],
+              },
+            },
+          }));
+          permWait.then(resp => finishPrompt(resp?.result?.outcome?.optionId || null));
+          return;
+        }
+
+        finishPrompt(null);
+      }
+    });
+  });
+
+  const out = [];
+  const logs = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: message => logs.push(message),
+  });
+  t.after(() => bridge.close());
+
+  const send = async msg => {
+    await bridge.handleClientLine(JSON.stringify(msg));
+    return out.find(m => m.id === msg.id);
+  };
+
+  await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const newRes = await send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } });
+  const localId = newRes.result.sessionId;
+  await send({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'session/set_mode',
+    params: { sessionId: localId, modeId: 'bypassPermissions' },
+  });
+
+  // Turn 1: creates 01a278-thread-1, then upstream idles out and closes
+  sendClosingAfterPrompt = true;
+  const p1 = await send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'secret-user-content-turn-1' }] },
+  });
+  assert.equal(p1.error, undefined);
+  assert.equal(p1.result.stopReason, 'end_turn');
+  assert.equal(bridge.getState().upstreamSessionId, '01a278-thread-1');
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(bridge.getState().connected, false);
+
+  // Turn 2: reconnects, session/load returns -32603 Internal error with data.details="no rollout found for thread id ..."
+  // Bridge must automatically fall back to session/new, preserve bypassPermissions (auto-approving permission), persist new ID, and succeed!
+  loadBehavior = 'rollout-not-found';
+  requestPermissionOnPrompt = true;
+  sendClosingAfterPrompt = true;
+  const p2 = await send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'secret-user-content-turn-2' }] },
+  });
+  assert.equal(p2.error, undefined);
+  assert.equal(p2.result.stopReason, 'end_turn');
+  assert.equal(p2.result.sessionId, localId);
+  assert.equal(p2.result.chosenOptionId, 'allow_always');
+  assert.equal(out.some(m => m.method === 'session/request_permission'), false, 'bypassPermissions must still auto-approve after fallback');
+  assert.equal(bridge.getState().upstreamSessionId, '01a278-thread-2');
+  assert.equal(bridge.getState().activeMode, 'bypassPermissions');
+
+  const conn2Methods = podConnections[1].acpRequests.map(r => r.method);
+  assert.deepEqual(conn2Methods, ['initialize', 'session/load', 'session/new', 'session/prompt']);
+  const conn2Prompt = podConnections[1].acpRequests.find(r => r.method === 'session/prompt');
+  assert.equal(conn2Prompt.params.sessionId, '01a278-thread-2');
+  assert.match(conn2Prompt.params.prompt[0].text, /\[Workspace Notice\]/);
+
+  // Verify persisted session file updated upstreamSessionId and kept mode
+  const sessionFile = path.join(
+    workspaceRoot,
+    '.wp-codex-acp-sessions',
+    `${crypto.createHash('sha256').update(localId).digest('hex')}.json`,
+  );
+  const persistedAfterFallback = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+  assert.equal(persistedAfterFallback.upstreamSessionId, '01a278-thread-2');
+  assert.equal(persistedAfterFallback.mode, 'bypassPermissions');
+  assert.equal(persistedAfterFallback.workspaceHintSent, true);
+
+  // Verify logs explain fallback cleanly without leaking user prompt text
+  assert.ok(logs.some(line => /no rollout found for thread id 01a278-thread-1/.test(line)));
+  assert.equal(logs.some(line => /secret-user-content/.test(line)), false);
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(bridge.getState().connected, false);
+
+  // Turn 3: subsequent reconnect loads the NEW upstream ID (01a278-thread-2) directly
+  const p3 = await send({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'turn 3' }] },
+  });
+  assert.equal(p3.error, undefined);
+  const conn3Load = podConnections[2].acpRequests.find(r => r.method === 'session/load');
+  assert.equal(conn3Load.params.sessionId, '01a278-thread-2');
+  const conn3Prompt = podConnections[2].acpRequests.find(r => r.method === 'session/prompt');
+  assert.equal(conn3Prompt.params.prompt.length, 1);
+
+  // Turn 4: session/prompt itself returns rollout-not-found BEFORE any streamed output -> clears stale ID, calls session/new, retries prompt once and succeeds
+  promptBehavior = 'rollout-not-found-before-output';
+  const p4 = await send({
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'retry prompt once' }] },
+  });
+  assert.equal(p4.error, undefined);
+  assert.equal(p4.result.stopReason, 'end_turn');
+  assert.equal(bridge.getState().upstreamSessionId, '01a278-thread-3');
+  assert.equal(bridge.getState().activeMode, 'bypassPermissions');
+  const conn3NewAfterPromptErr = podConnections[2].acpRequests.filter(r => r.method === 'session/new');
+  assert.equal(conn3NewAfterPromptErr.length, 1);
+  const conn3Prompts = podConnections[2].acpRequests.filter(r => r.method === 'session/prompt');
+  assert.equal(conn3Prompts.at(-1).params.sessionId, '01a278-thread-3');
+  assert.match(conn3Prompts.at(-1).params.prompt[0].text, /\[Workspace Notice\]/);
+  assert.equal(JSON.parse(fs.readFileSync(sessionFile, 'utf8')).upstreamSessionId, '01a278-thread-3');
+
+  // Turn 5: session/prompt returns rollout-not-found AFTER partial output -> must NOT retry to avoid duplicate output
+  promptBehavior = 'rollout-not-found-after-output';
+  const newCountBeforePartial = podConnections[2].acpRequests.filter(r => r.method === 'session/new').length;
+  const p5 = await send({
+    jsonrpc: '2.0',
+    id: 8,
+    method: 'session/prompt',
+    params: { sessionId: localId, prompt: [{ type: 'text', text: 'do not duplicate' }] },
+  });
+  assert.ok(p5.error, 'Must surface error when failure happens after streamed output');
+  assert.equal(
+    podConnections[2].acpRequests.filter(r => r.method === 'session/new').length,
+    newCountBeforePartial,
+    'Must NOT retry with session/new after partial output was already streamed',
+  );
+
+  // Turn 6: access denied in session/load data.details must NEVER trigger session/new fallback
+  // Force a fresh connection via idle close on a separate session
+  const newRes2 = await send({ jsonrpc: '2.0', id: 9, method: 'session/new', params: { cwd: '/data' } });
+  const localId2 = newRes2.result.sessionId;
+  sendClosingAfterPrompt = true;
+  await send({
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'session/prompt',
+    params: { sessionId: localId2, prompt: [{ type: 'text', text: 'init session 2' }] },
+  });
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  loadBehavior = 'access-denied-in-data';
+  const connCountBeforeDenied = podConnections.length;
+  const deniedRes = await send({
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'session/prompt',
+    params: { sessionId: localId2, prompt: [{ type: 'text', text: 'should be denied' }] },
+  });
+  assert.ok(deniedRes.error, 'access denied in data.details must fail without fallback');
+  assert.equal(podConnections.length, connCountBeforeDenied + 1);
+  const deniedConnMethods = podConnections.at(-1).acpRequests.map(r => r.method);
+  assert.deepEqual(deniedConnMethods, ['initialize', 'session/load'], 'access denied must NEVER call session/new');
+});
+
 
 
