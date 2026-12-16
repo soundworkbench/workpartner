@@ -544,6 +544,11 @@ export function createCodexAcpBridge({
   let promptCancelled = false;
   let promptEmittedAgentMessage = false;
   let promptHasUpstreamOutput = false;
+  // True while an internal upstream session/load is pending. Per ACP, the agent replays the
+  // whole conversation history as session/update notifications before answering session/load;
+  // the client already shows that history, so forwarding it would re-render the previous turn
+  // at the start of the new answer.
+  let upstreamHistoryReplayActive = false;
   let reconnectForConfig = false;
   let nextInternalId = 1;
   let closed = false;
@@ -969,6 +974,10 @@ export function createCodexAcpBridge({
       }
       // Forward regular ACP notifications (e.g. session/update) with translated sessionId
       touchActivePromptActivity();
+      if (upstreamHistoryReplayActive && payload.method === 'session/update') {
+        // History replay triggered by our own reconnect-time session/load; never surface it.
+        return;
+      }
       if (promptSentToUpstream) {
         promptHasUpstreamOutput = true;
       }
@@ -1272,11 +1281,17 @@ export function createCodexAcpBridge({
       if (wsBoundUpstreamSessionId === session.upstreamSessionId) return;
 
       try {
-        const result = await callUpstream('session/load', {
-          sessionId: session.upstreamSessionId,
-          cwd: workspaceRoot,
-          mcpServers: [],
-        });
+        let result;
+        upstreamHistoryReplayActive = true;
+        try {
+          result = await callUpstream('session/load', {
+            sessionId: session.upstreamSessionId,
+            cwd: workspaceRoot,
+            mcpServers: [],
+          });
+        } finally {
+          upstreamHistoryReplayActive = false;
+        }
         const resolvedId = (typeof result?.sessionId === 'string' && result.sessionId) || session.upstreamSessionId;
         if (resolvedId !== session.upstreamSessionId) {
           bindUpstreamSession(session, resolvedId);
