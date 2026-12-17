@@ -9,11 +9,13 @@ import test from 'node:test';
 import { WpWebSocket, WS_CLOSED, WS_OPEN } from '../bin/wp-ws-client.mjs';
 import { createWorkspaceMcpHandler } from '../bin/wp-workspace-mcp-tools.mjs';
 import {
+  buildWorkspaceNotice,
   classifyFriendlyError,
   createCodexAcpBridge,
   extractRpcErrorText,
   isSessionNotFoundError,
   normalizeClientError,
+  resolveConversationFolder,
   selectAutoApproveOption,
   shouldAutoApprovePermission,
 } from '../bin/wp-codex-acp-bridge.mjs';
@@ -2747,6 +2749,96 @@ test('wp-codex-acp-bridge session/load rollout-not-found fallback: recovers via 
   assert.equal(podConnections.length, connCountBeforeDenied + 1);
   const deniedConnMethods = podConnections.at(-1).acpRequests.map(r => r.method);
   assert.deepEqual(deniedConnMethods, ['initialize', 'session/load'], 'access denied must NEVER call session/new');
+});
+
+test('buildWorkspaceNotice names the conversation folder only when it is inside the workspace root', () => {
+  assert.equal(resolveConversationFolder('/data/work/alpha', '/data'), '/data/work/alpha');
+  assert.equal(resolveConversationFolder('/data', '/data'), null);
+  assert.equal(resolveConversationFolder('/etc', '/data'), null);
+  assert.equal(resolveConversationFolder('/data/work/../../etc', '/data'), null);
+  assert.equal(resolveConversationFolder('work/alpha', '/data'), null);
+  assert.equal(resolveConversationFolder(42, '/data'), null);
+
+  const scoped = buildWorkspaceNotice('/data/work/alpha', '/data');
+  assert.match(scoped, /^\[Workspace Notice\]/);
+  assert.match(scoped, /working folder is \/data\/work\/alpha \(workspace path "work\/alpha"\)/);
+  assert.match(scoped, /only work on tasks the user raised in this conversation/);
+
+  const unscoped = buildWorkspaceNotice('/data', '/data');
+  assert.doesNotMatch(unscoped, /working folder is/);
+  assert.match(unscoped, /only work on tasks the user raised in this conversation/);
+});
+
+test('wp-codex-acp-bridge sends each conversation its own folder and keeps it across reloads', async t => {
+  const dir = makeTempDir('wp-bridge-folder-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(path.join(workspaceRoot, 'work', 'alpha'), { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-folder\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let upstreamSeq = 0;
+  const prompts = [];
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+  wss.on('connection', ws => {
+    ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', method: '_gateway/ready', params: {} } }));
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+      const reply = result => ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', id: msg.id, result } }));
+      if (msg.method === 'initialize') reply({ protocolVersion: 1 });
+      else if (msg.method === 'session/new') reply({ sessionId: `upstream-folder-${++upstreamSeq}` });
+      else if (msg.method === 'session/load') reply({ sessionId: msg.params.sessionId });
+      else if (msg.method === 'session/prompt') {
+        prompts.push(msg.params);
+        reply({ stopReason: 'end_turn', sessionId: msg.params.sessionId });
+      }
+    });
+  });
+
+  const makeInstance = () => {
+    const out = [];
+    const bridge = createCodexAcpBridge({
+      internalOrigin: `http://127.0.0.1:${port}`,
+      tokenFile,
+      workspaceRoot,
+      writeStdout: line => out.push(JSON.parse(line)),
+      log: () => {},
+    });
+    const send = async msg => {
+      await bridge.handleClientLine(JSON.stringify(msg));
+      return out.find(m => m.id === msg.id);
+    };
+    return { bridge, send };
+  };
+
+  const projectFolder = path.join(workspaceRoot, 'work', 'alpha');
+  const a = makeInstance();
+  t.after(() => a.bridge.close());
+  const aId = (await a.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: projectFolder } })).result.sessionId;
+  await a.send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: aId, prompt: [{ type: 'text', text: 'hi' }] } });
+  assert.match(prompts[0].prompt[0].text, /workspace path "work\/alpha"/);
+  a.bridge.close();
+
+  const b = makeInstance();
+  t.after(() => b.bridge.close());
+  const bId = (await b.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workspaceRoot } })).result.sessionId;
+  await b.send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: bId, prompt: [{ type: 'text', text: 'hi' }] } });
+  assert.doesNotMatch(prompts[1].prompt[0].text, /working folder is/);
+  assert.match(prompts[1].prompt[0].text, /only work on tasks the user raised in this conversation/);
+  b.bridge.close();
+
+  const persisted = fs.readdirSync(path.join(workspaceRoot, '.wp-codex-acp-sessions'))
+    .map(name => JSON.parse(fs.readFileSync(path.join(workspaceRoot, '.wp-codex-acp-sessions', name), 'utf8')));
+  assert.equal(persisted.find(entry => entry.localId === aId).cwd, projectFolder);
+  assert.equal(persisted.find(entry => entry.localId === bId).cwd, null);
 });
 
 
