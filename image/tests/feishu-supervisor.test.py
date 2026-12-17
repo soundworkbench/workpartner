@@ -505,6 +505,80 @@ sys.exit(module['main']())
         (self.base / 'repaired').touch()
         self.stop()
 
+    SOCKET_BRIDGE = ('from pathlib import Path\n'
+                     'import socket, subprocess\n'
+                     'base=Path(os.environ["WP_CC_CONNECT_DIR"])\n'
+                     'run=base/"data"/"run"\n'
+                     'run.mkdir(parents=True, exist_ok=True)\n'
+                     'path=run/"api.sock"\n'
+                     'path.unlink(missing_ok=True)\n'
+                     'server=socket.socket(socket.AF_UNIX)\n'
+                     'server.bind(str(path))\n'
+                     'server.listen()\n'
+                     'worker=None\n'
+                     'if (base/"busy").exists():\n'
+                     '    worker=subprocess.Popen(["sleep", "60"])\n'
+                     '    (base/"worker").write_text(str(worker.pid))\n'
+                     'with (base/"starts").open("a") as f:\n'
+                     '    f.write(str(os.getpid())+"\\n")\n'
+                     'print("connected to wss://x", flush=True)\n'
+                     'while True:\n'
+                     '    if worker: worker.poll()\n'
+                     '    time.sleep(0.05)\n')
+
+    SOCKET_LAUNCHER = '''import runpy, sys
+module = runpy.run_path(sys.argv[1])
+module['Supervisor'].socket_grace = 0.5
+module['Supervisor'].socket_check = 0.1
+sys.argv = [sys.argv[1], 'supervise']
+sys.exit(module['main']())
+'''
+
+    def starts(self):
+        path = self.base / 'starts'
+        return [int(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def test_lost_socket_restarts_idle_bridge(self):
+        self.fake(self.SOCKET_BRIDGE)
+        self.config()
+        self.start(self.SOCKET_LAUNCHER)
+        socket_path = self.base / 'data' / 'run' / 'api.sock'
+        self.wait_for(lambda: len(self.starts()) == 1 and socket_path.exists())
+        first = self.wait_for(self.pid)
+        time.sleep(1)
+        self.assertEqual(self.starts(), [first])
+        socket_path.unlink()
+        self.wait_for(lambda: len(self.starts()) == 2 and socket_path.exists())
+        self.wait_for(lambda: self.pid() == self.starts()[1])
+        self.assertIn('套接字丢失', self.output())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(first, 0)
+
+    def test_lost_socket_waits_for_busy_bridge(self):
+        (self.base / 'busy').touch()
+        self.fake(self.SOCKET_BRIDGE)
+        self.config()
+        self.start(self.SOCKET_LAUNCHER)
+        socket_path = self.base / 'data' / 'run' / 'api.sock'
+        self.wait_for(lambda: (self.base / 'worker').exists() and socket_path.exists())
+        first = self.wait_for(self.pid)
+        (self.base / 'busy').unlink()
+        socket_path.unlink()
+        time.sleep(1.5)
+        self.assertEqual(self.starts(), [first])
+        os.kill(int((self.base / 'worker').read_text()), signal.SIGKILL)
+        self.wait_for(lambda: len(self.starts()) == 2 and socket_path.exists())
+
+    def test_bridge_without_socket_is_left_running(self):
+        self.fake('with open(os.path.join(os.environ["WP_CC_CONNECT_DIR"], "starts"), "a") as f:\n'
+                  '    f.write(str(os.getpid())+"\\n")\n'
+                  'print("connected to wss://x", flush=True)\ntime.sleep(60)\n')
+        self.config()
+        self.start(self.SOCKET_LAUNCHER)
+        first = self.wait_for(self.pid)
+        time.sleep(1.5)
+        self.assertEqual(self.starts(), [first])
+
     def test_second_supervisor_does_not_launch_duplicate_bridge(self):
         self.fake('print("connected to wss://x", flush=True)\ntime.sleep(60)\n')
         self.config()
