@@ -533,6 +533,11 @@ export function createCodexAcpBridge({
   let wsModel = null;
   let wsEffort = null;
   let wsBoundUpstreamSessionId = null;
+  // Upstream session ids whose bridge-issued session/load is still pending.
+  // Upstream replays the stored conversation as session/update notifications
+  // before answering session/load; the client already has that history, so the
+  // replay must not leak into the reply of the prompt that triggered the load.
+  const replayingUpstreamSessionIds = new Set();
   let wsClosing = false;
   let wsReady = false;
   let wsInitialized = false;
@@ -969,6 +974,10 @@ export function createCodexAcpBridge({
       }
       // Forward regular ACP notifications (e.g. session/update) with translated sessionId
       touchActivePromptActivity();
+      if (payload.method === 'session/update' && replayingUpstreamSessionIds.has(payload.params?.sessionId)) {
+        // History replay triggered by our own session/load; drop it.
+        return;
+      }
       if (promptSentToUpstream) {
         promptHasUpstreamOutput = true;
       }
@@ -1272,11 +1281,18 @@ export function createCodexAcpBridge({
       if (wsBoundUpstreamSessionId === session.upstreamSessionId) return;
 
       try {
-        const result = await callUpstream('session/load', {
-          sessionId: session.upstreamSessionId,
-          cwd: workspaceRoot,
-          mcpServers: [],
-        });
+        const loadingUpstreamId = session.upstreamSessionId;
+        replayingUpstreamSessionIds.add(loadingUpstreamId);
+        let result;
+        try {
+          result = await callUpstream('session/load', {
+            sessionId: loadingUpstreamId,
+            cwd: workspaceRoot,
+            mcpServers: [],
+          });
+        } finally {
+          replayingUpstreamSessionIds.delete(loadingUpstreamId);
+        }
         const resolvedId = (typeof result?.sessionId === 'string' && result.sessionId) || session.upstreamSessionId;
         if (resolvedId !== session.upstreamSessionId) {
           bindUpstreamSession(session, resolvedId);
