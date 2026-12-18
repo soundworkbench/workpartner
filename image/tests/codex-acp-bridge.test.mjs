@@ -2749,5 +2749,127 @@ test('wp-codex-acp-bridge session/load rollout-not-found fallback: recovers via 
   assert.deepEqual(deniedConnMethods, ['initialize', 'session/load'], 'access denied must NEVER call session/new');
 });
 
+test('wp-codex-acp-bridge reconnect: upstream session/load history replay is not shown again in the new turn', async t => {
+  const dir = makeTempDir('wp-bridge-replay-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'pod-market-token-replay\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const podConnections = [];
+  let upstreamSeq = 1;
+  let promptSeq = 1;
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const client of wss.clients) {
+      try { client.terminate(); } catch {}
+    }
+    wss.close(() => resolve());
+  }));
+
+  const sendAcp = (ws, payload) => ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', ...payload } }));
+  const sendUpdate = (ws, sessionId, update) => sendAcp(ws, { method: 'session/update', params: { sessionId, update } });
+
+  wss.on('connection', ws => {
+    const conn = { acpRequests: [] };
+    podConnections.push(conn);
+    sendAcp(ws, { method: '_gateway/ready', params: {} });
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+      conn.acpRequests.push(msg);
+      if (msg.method === 'initialize') {
+        sendAcp(ws, { id: msg.id, result: { protocolVersion: 1 } });
+        return;
+      }
+      if (msg.method === 'session/new') {
+        sendAcp(ws, { id: msg.id, result: { sessionId: `replay-sess-${upstreamSeq++}` } });
+        return;
+      }
+      if (msg.method === 'session/load') {
+        const sid = msg.params.sessionId;
+        // ACP agents replay the stored conversation before answering session/load.
+        sendUpdate(ws, sid, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'old question' } });
+        sendUpdate(ws, sid, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'old thought' } });
+        sendUpdate(ws, sid, { sessionUpdate: 'tool_call', toolCallId: 'old-tool', title: 'old tool', status: 'completed' });
+        sendUpdate(ws, sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'old answer' } });
+        sendUpdate(ws, sid, { sessionUpdate: 'available_commands_update', availableCommands: [] });
+        sendAcp(ws, { id: msg.id, result: { sessionId: sid } });
+        return;
+      }
+      if (msg.method === 'session/prompt') {
+        const sid = msg.params.sessionId;
+        sendUpdate(ws, sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `answer-${promptSeq++}` } });
+        sendAcp(ws, { id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  });
+
+  const out = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    config: {
+      defaultModel: 'gpt-6.3-astra',
+      defaultEffort: 'medium',
+      models: [
+        { id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' },
+        { id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol' },
+      ],
+    },
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => bridge.close());
+  const send = async msg => {
+    await bridge.handleClientLine(JSON.stringify(msg));
+    return out.find(m => m.id === msg.id);
+  };
+  const updatesSince = start => out.slice(start).filter(m => m.method === 'session/update');
+
+  await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const newRes = await send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data', mcpServers: [] } });
+  const localId = newRes.result.sessionId;
+
+  const firstStart = out.length;
+  await send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: localId, prompt: [{ type: 'text', text: 'one' }] } });
+  assert.deepEqual(
+    updatesSince(firstStart).map(m => m.params.update.content?.text),
+    ['answer-1'],
+  );
+
+  // Changing the model while idle drops the socket, so the next prompt reconnects and runs session/load.
+  await send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'session/set_config_option',
+    params: { sessionId: localId, configId: 'model', value: 'gpt-6.2-sol' },
+  });
+  assert.equal(bridge.getState().connected, false);
+
+  const secondStart = out.length;
+  const secondRes = await send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: localId, prompt: [{ type: 'text', text: 'two' }] } });
+  assert.equal(secondRes.result.stopReason, 'end_turn');
+  assert.equal(podConnections.length, 2);
+  assert.deepEqual(
+    podConnections[1].acpRequests.map(r => r.method),
+    ['initialize', 'session/load', 'session/prompt'],
+  );
+
+  const secondUpdates = updatesSince(secondStart);
+  assert.deepEqual(
+    secondUpdates.map(m => m.params.update.sessionUpdate),
+    ['available_commands_update', 'agent_message_chunk'],
+    'replayed history must be dropped while non-history updates still pass through',
+  );
+  assert.equal(secondUpdates[1].params.update.content.text, 'answer-2');
+  for (const m of secondUpdates) assert.equal(m.params.sessionId, localId);
+});
+
 
 

@@ -34,6 +34,18 @@ const EFFORT_OPTIONS = [
   { value: 'medium', name: 'Medium' },
   { value: 'high', name: 'High' },
 ];
+// Upstream session/load replays the stored conversation as these session/update kinds before it
+// answers. The client already shows that history, so the bridge drops them while its own internal
+// session/load (issued lazily right before a new prompt) is in flight; otherwise the previous
+// turn's answer is rendered again at the top of the new turn.
+const LOAD_REPLAY_UPDATE_KINDS = new Set([
+  'user_message_chunk',
+  'agent_message_chunk',
+  'agent_thought_chunk',
+  'tool_call',
+  'tool_call_update',
+  'plan',
+]);
 const READY_TIMEOUT_MS = 120_000;
 const RPC_TIMEOUT_MS = 600_000;
 const PROMPT_IDLE_TIMEOUT_MS = 600_000;
@@ -544,6 +556,7 @@ export function createCodexAcpBridge({
   let promptCancelled = false;
   let promptEmittedAgentMessage = false;
   let promptHasUpstreamOutput = false;
+  let upstreamLoadReplaySessionId = null;
   let reconnectForConfig = false;
   let nextInternalId = 1;
   let closed = false;
@@ -969,6 +982,14 @@ export function createCodexAcpBridge({
       }
       // Forward regular ACP notifications (e.g. session/update) with translated sessionId
       touchActivePromptActivity();
+      if (
+        upstreamLoadReplaySessionId
+        && payload.method === 'session/update'
+        && payload.params?.sessionId === upstreamLoadReplaySessionId
+        && LOAD_REPLAY_UPDATE_KINDS.has(payload.params?.update?.sessionUpdate)
+      ) {
+        return;
+      }
       if (promptSentToUpstream) {
         promptHasUpstreamOutput = true;
       }
@@ -1272,11 +1293,17 @@ export function createCodexAcpBridge({
       if (wsBoundUpstreamSessionId === session.upstreamSessionId) return;
 
       try {
-        const result = await callUpstream('session/load', {
-          sessionId: session.upstreamSessionId,
-          cwd: workspaceRoot,
-          mcpServers: [],
-        });
+        upstreamLoadReplaySessionId = session.upstreamSessionId;
+        let result;
+        try {
+          result = await callUpstream('session/load', {
+            sessionId: session.upstreamSessionId,
+            cwd: workspaceRoot,
+            mcpServers: [],
+          });
+        } finally {
+          upstreamLoadReplaySessionId = null;
+        }
         const resolvedId = (typeof result?.sessionId === 'string' && result.sessionId) || session.upstreamSessionId;
         if (resolvedId !== session.upstreamSessionId) {
           bindUpstreamSession(session, resolvedId);
