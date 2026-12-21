@@ -76,9 +76,11 @@ async function readBody(req) {
 function validAttachment(url, now) {
   if (typeof url !== 'string' || !URL.canParse(url)) return false;
   const u = new URL(url);
-  if (u.protocol !== 'https:' || u.port || u.username || u.password || u.hash
-    || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.oss-cn-hangzhou-internal\.aliyuncs\.com$/.test(u.hostname)
-    || !/\.(?:pdf|png|jpe?g|docx|xlsx|pptx|txt|csv)$/i.test(u.pathname)) return false;
+  // URL normalizes explicit default ports to the empty string.
+  const host = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.(oss-cn-hangzhou(?:-[a-z0-9]+)*)\.aliyuncs\.com$/.exec(u.hostname);
+  if (!host || u.port || u.username || u.password || u.hash
+    || !(u.protocol === 'https:' || (u.protocol === 'http:' && host[1] === 'oss-cn-hangzhou-internal'))
+    || !/\.(?:png|jpe?g|webp|gif|pdf|docx?|xlsx?|pptx?|txt|md|csv|mp3|wav|m4a|amr|ogg)$/i.test(u.pathname)) return false;
   const q = u.searchParams;
   if (new Set(q.keys()).size !== q.size) return false;
   if (q.has('Expires')) {
@@ -98,10 +100,10 @@ async function postBody(req, route, user, presignAttachment, seconds) {
   const { raw, input, changed } = await readBody(req);
   let args = input;
   if (route === 'tools/call') {
-    if (!tools.has(input.name) || Object.keys(input).some(key => !['name', 'arguments'].includes(key))) {
+    if (!tools.has(input.tool) || Object.keys(input).some(key => !['tool', 'arguments'].includes(key))) {
       throw new InputError(403, 'forbidden');
     }
-    args = input.arguments === undefined ? {} : input.arguments;
+    args = input.arguments;
     if (!object(args)) throw new InputError(400, 'invalid_arguments');
   }
   if (args.attachments !== undefined) {
@@ -118,7 +120,8 @@ async function postBody(req, route, user, presignAttachment, seconds) {
   } else if (!changed && route !== 'tools/call') {
     return raw;
   }
-  return Buffer.from(JSON.stringify(input));
+  const body = route === 'tools/call' ? { tool: input.tool, arguments: args } : input;
+  return Buffer.from(JSON.stringify(body));
 }
 
 // For a verified card.action.trigger event from the Feishu bridge. No webhook
@@ -134,7 +137,7 @@ export function crmCardCommit(action) {
     if (typeof selected !== 'string' || !selected.trim()) throw new InputError(400, 'invalid_selection');
     args.overrides = { ...args.overrides, selected_entity_key: selected };
   }
-  return { name: 'crm_commit_followup', arguments: args };
+  return { tool: 'crm_commit_followup', arguments: args };
 }
 
 function listedTools(result) {
