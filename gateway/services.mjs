@@ -103,7 +103,7 @@ export async function createGatewayServices({ organization, runtime: personalRun
     catch { /* An unavailable user list or policy is retried without exposing details. */ }
     finally { preparing = false; }
   }, 60000);
-  tokenTimer?.unref();
+  if (typeof tokenTimer?.unref === 'function') tokenTimer.unref();
   let internal, timer;
   if (feishu || oauthMcpAuth) {
     let maintaining = false;

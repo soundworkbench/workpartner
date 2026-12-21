@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
+import { registerHooks } from 'node:module';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { canonicalRequest, createCrmPluginBridge, crmCardCommit } from '../crm-plugin-bridge.mjs';
@@ -34,6 +35,30 @@ function fixture(options = {}, result = { ok: true }) {
   }
   return { request, calls, enabled: bridge.enabled };
 }
+
+test('gateway services initialize when the renewal timer has no unref method', async t => {
+  // The relay modules import ws, but this offline test never opens a socket.
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === 'ws') {
+        return { shortCircuit: true, url: 'data:text/javascript,export class WebSocket {} export class WebSocketServer {}' };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+  const { createGatewayServices } = await import('../services.mjs');
+  const interval = t.mock.method(globalThis, 'setInterval', () => ({}));
+  const services = await createGatewayServices({
+    organization: { features: {}, runtime: {}, server: {} },
+    users: () => [],
+    migration: {},
+    codexAcpRelay: { close() {} },
+  });
+  t.after(() => services.close());
+  assert.equal(interval.mock.callCount(), 1);
+  assert.equal(typeof services.listen, 'function');
+});
 
 test('nine LF-separated fields, empty GET digest, fixed HMAC and filtered discovery', async () => {
   const tool = { name: 'crm_undo_followup', description: '撤销' };
