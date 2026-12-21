@@ -7,6 +7,7 @@ import { rejectUpgrade } from './desktop-relay.mjs';
 import { POD_ACP_PATH } from './codex-acp-relay.mjs';
 import { createOAuthMcpAuth } from './oauth-mcp-auth.mjs';
 import { createOAuthMcpProxy } from './oauth-mcp-proxy.mjs';
+import { createCrmPluginBridge } from './crm-plugin-bridge.mjs';
 import { createMigration } from './migration.mjs';
 import { createFeishu } from './feishu.mjs';
 import { issueToken, tokenUser, writeContainerToken } from './market-auth.mjs';
@@ -17,9 +18,16 @@ import { RELAY_PORT } from '../preview/policy.mjs';
 import { createPreview, writeRelayKey } from '../preview/gateway.mjs';
 
 /** Initialize organization-selected services with the gateway's identity and personal container resolver. */
-export async function createGatewayServices({ organization, runtime: personalRuntime, legacyRuntime = personalRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, dataTools, extraClient, organizationData = () => organization, desktopRelay, codexAcpRelay, migration = createMigration(organization) }) {
+export async function createGatewayServices({ organization, runtime: personalRuntime, legacyRuntime = personalRuntime, SESSION_KEY, users, userFor, cookieOf, aionui, legacy, dataTools, extraClient, organizationData = () => organization, desktopRelay, codexAcpRelay, presignCrmAttachment, migration = createMigration(organization) }) {
   const { features, runtime, server } = organization;
   const authenticate = req => tokenUser(req, SESSION_KEY, users());
+  const crm = createCrmPluginBridge({
+    presignAttachment: presignCrmAttachment,
+    authenticate(req) {
+      const user = authenticate(req);
+      return user && migration.owns(user) ? user : null;
+    },
+  });
   // The relay is always constructed by the gateway.  Keep the internal route
   // mounted even when the live policy is currently disabled; desktopAuth and
   // the relay perform the per-request admission check and fail closed.
@@ -73,7 +81,7 @@ export async function createGatewayServices({ organization, runtime: personalRun
   const marketPrepared = new Map();
   async function prepare(user, options) {
     if (!migration.owns(user)) return;
-    if ((features.marketSkills || organization.dataTools || organizationData().desktop?.enabled === true || organizationData().codexAcp?.enabled === true || oauthMcpServers().length > 0)
+    if ((crm.enabled || features.marketSkills || organization.dataTools || organizationData().desktop?.enabled === true || organizationData().codexAcp?.enabled === true || oauthMcpServers().length > 0)
       && !features.feishuAuthorization && user.backend === 'aionui'
       && (options?.force || (marketPrepared.get(user.slug) || 0) < Date.now())) {
       await writeContainerToken(SESSION_KEY, user, personalRuntime, runtime.uid);
@@ -88,14 +96,14 @@ export async function createGatewayServices({ organization, runtime: personalRun
   }
   // Renew container credentials even when no browser request visits this gateway.
   let preparing = false;
-  const tokenTimer = (desktopRelay || oauthMcpAuth || codexAcpRelay) && setInterval(async () => {
+  const tokenTimer = (desktopRelay || oauthMcpAuth || codexAcpRelay || crm.enabled) && setInterval(async () => {
     if (preparing) return;
     preparing = true;
     try { for (const user of users()) { try { await prepare(user); } catch { /* Retry on the next pass; never log credentials. */ } } }
     catch { /* An unavailable user list or policy is retried without exposing details. */ }
     finally { preparing = false; }
   }, 60000);
-  tokenTimer?.unref();
+  if (typeof tokenTimer?.unref === 'function') tokenTimer.unref();
   let internal, timer;
   if (feishu || oauthMcpAuth) {
     let maintaining = false;
@@ -135,7 +143,7 @@ export async function createGatewayServices({ organization, runtime: personalRun
   }
   return { prepareNextFeishu: prepare, preview, feishu, feishuSettings, oauthMcpAuth,
     listen(extension) {
-      if (!feishu && !extension?.internal && !organization.dataTools && !desktopRelay && !oauthMcpProxy && !codexAcpRelay && migration.kind !== 'k8s') return;
+      if (!feishu && !extension?.internal && !organization.dataTools && !desktopRelay && !oauthMcpProxy && !codexAcpRelay && !crm.enabled && migration.kind !== 'k8s') return;
       // This listener is internal-only; token services authenticate signed identities,
       // while adoption preparation requires a loopback peer and current ownership.
       internal = http.createServer(async (req, res) => {
@@ -153,6 +161,8 @@ export async function createGatewayServices({ organization, runtime: personalRun
           if (await desktopMcp?.(req, res, url)) return;
           route = 'oauthMcpProxy';
           if (await oauthMcpProxy?.(req, res, url)) return;
+          route = 'crmPlugin';
+          if (await crm.handle(req, res, url)) return;
           route = 'prepareInternal';
           if (await prepareInternal(req, res)) return;
           if (req.url === '/token' && feishu) {
