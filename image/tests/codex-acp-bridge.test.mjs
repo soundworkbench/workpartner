@@ -2749,5 +2749,104 @@ test('wp-codex-acp-bridge session/load rollout-not-found fallback: recovers via 
   assert.deepEqual(deniedConnMethods, ['initialize', 'session/load'], 'access denied must NEVER call session/new');
 });
 
+test('wp-codex-acp-bridge reconnect session/load: replayed history is not forwarded into the next answer', async t => {
+  const dir = makeTempDir('wp-bridge-load-replay-');
+  const workspaceRoot = path.join(dir, 'data');
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const tokenFile = path.join(workspaceRoot, '.zp-market-token');
+  fs.writeFileSync(tokenFile, 'tok-replay\n', { mode: 0o600 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const podConnections = [];
+  const history = [];
+  let turn = 0;
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const port = wss.address().port;
+  t.after(() => new Promise(resolve => {
+    for (const c of wss.clients) { try { c.terminate(); } catch {} }
+    wss.close(() => resolve());
+  }));
+
+  const sendAcp = (ws, payload) => ws.send(JSON.stringify({ type: 'acp', payload: { jsonrpc: '2.0', ...payload } }));
+  const update = (ws, sessionId, sessionUpdate, text) => sendAcp(ws, {
+    method: 'session/update',
+    params: { sessionId, update: { sessionUpdate, content: { type: 'text', text } } },
+  });
+
+  wss.on('connection', ws => {
+    const conn = { acpRequests: [] };
+    podConnections.push(conn);
+    sendAcp(ws, { method: '_gateway/ready', params: {} });
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw.toString('utf8'));
+      if (frame.type !== 'acp') return;
+      const msg = frame.payload;
+      conn.acpRequests.push(msg);
+      if (msg.method === 'initialize') {
+        sendAcp(ws, { id: msg.id, result: { protocolVersion: 1 } });
+      } else if (msg.method === 'session/new') {
+        sendAcp(ws, { id: msg.id, result: { sessionId: 'replay-thread-1' } });
+      } else if (msg.method === 'session/load') {
+        // ACP agents replay the full history before answering session/load.
+        for (const [kind, text] of history) update(ws, msg.params.sessionId, kind, text);
+        sendAcp(ws, { id: msg.id, result: {} });
+      } else if (msg.method === 'session/prompt') {
+        const sid = msg.params.sessionId;
+        const answer = `answer-turn-${++turn}`;
+        history.push(['user_message_chunk', `question-turn-${turn}`], ['agent_message_chunk', answer]);
+        update(ws, sid, 'agent_message_chunk', answer);
+        sendAcp(ws, { id: msg.id, result: { stopReason: 'end_turn' } });
+        setTimeout(() => {
+          if (ws.readyState === ws.OPEN) sendAcp(ws, { method: '_gateway/closing', params: { reason: 'idle_timeout' } });
+        }, 10);
+      }
+    });
+  });
+
+  const out = [];
+  const bridge = createCodexAcpBridge({
+    internalOrigin: `http://127.0.0.1:${port}`,
+    tokenFile,
+    workspaceRoot,
+    writeStdout: line => out.push(JSON.parse(line)),
+    log: () => {},
+  });
+  t.after(() => bridge.close());
+
+  const send = async msg => {
+    await bridge.handleClientLine(JSON.stringify(msg));
+    return out.find(m => m.id === msg.id);
+  };
+  const chunksSince = start => out.slice(start)
+    .filter(m => m.method === 'session/update')
+    .map(m => m.params.update.content?.text);
+
+  await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+  const localId = (await send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/data' } })).result.sessionId;
+
+  let start = out.length;
+  const p1 = await send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: localId, prompt: [{ type: 'text', text: 'q1' }] } });
+  assert.equal(p1.result.stopReason, 'end_turn');
+  assert.deepEqual(chunksSince(start), ['answer-turn-1']);
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(bridge.getState().connected, false);
+
+  start = out.length;
+  const p2 = await send({ jsonrpc: '2.0', id: 4, method: 'session/prompt', params: { sessionId: localId, prompt: [{ type: 'text', text: 'q2' }] } });
+  assert.equal(p2.result.stopReason, 'end_turn');
+  assert.deepEqual(podConnections[1].acpRequests.map(r => r.method), ['initialize', 'session/load', 'session/prompt']);
+  assert.deepEqual(chunksSince(start), ['answer-turn-2'], 'second answer must not start with the replayed first turn');
+
+  // Normal streaming still works after the replay window closes.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  start = out.length;
+  const p3 = await send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: localId, prompt: [{ type: 'text', text: 'q3' }] } });
+  assert.equal(p3.result.stopReason, 'end_turn');
+  assert.deepEqual(chunksSince(start), ['answer-turn-3']);
+});
+
 
 
