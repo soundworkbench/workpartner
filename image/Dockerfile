@@ -46,6 +46,11 @@ RUN npm install -g --prefix /opt/playwright --no-audit --no-fund playwright@${PL
 
 # AionUi 网页版独立包；换品牌、精简后的前端生成到 static-wp，原版 static 保留以便对照。
 COPY pkg/aionui-web /opt/aionui
+# 2.1.47 前置分流层的上传丢字节修复（上游 iOfficeAI/AionUi#4066）：接通内部端口前先暂停客户端 socket，
+# 早到的请求体留在内核缓冲里，不再被丢掉。同长度替换全文唯一一处，前后都校验 sha256，任何一步不匹配就构建失败。
+RUN echo 'f4d2cf53f8d73d154a8844da14854c6148e8a8855073918a361276003a104b74  /opt/aionui/aionui-web' | sha256sum -c - \
+ && python3 -I -c 'import sys; p = sys.argv[1]; b = open(p, "rb").read(); o = b"client.setTimeout(0);"; n = b"client.pause();      "; assert len(o) == len(n) and b.count(o) == 1, b.count(o); open(p, "wb").write(b.replace(o, n))' /opt/aionui/aionui-web \
+ && echo '3ab57f06f51b6aae718730b7c69ca6b50804c90cd8859c691b798ce6de3b7fc4  /opt/aionui/aionui-web' | sha256sum -c -
 COPY brand /tmp/brand
 COPY image/rebrand /tmp/rebrand
 COPY image/skills-zh.json /tmp/skills-zh.json
