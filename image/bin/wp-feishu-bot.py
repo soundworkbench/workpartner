@@ -14,6 +14,7 @@ import runpy
 import selectors
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -306,6 +307,10 @@ def remove_bridge_pid(run=RUN):
 
 
 class Supervisor:
+    # 桥的本地接口套接字出现过又丢失时，持续这么多秒且桥空闲才重启它来重建。
+    socket_grace = 30
+    socket_check = 2
+
     def __init__(self, started, agent_id="main", manager=None):
         self.agent_id = agent_id
         self.base = AGENTS['agent_base'](agent_id)
@@ -327,6 +332,50 @@ class Supervisor:
         self.selector = manager.selector if manager else selectors.DefaultSelector()
         self.lock_fd = None
         self.fifo_fd = None
+        self.socket = None
+        self.socket_seen = False
+        self.socket_missing_since = None
+        self.next_socket_check = 0
+
+    def socket_path(self):
+        try:
+            with (self.base / 'config.toml').open('rb') as stream:
+                data_dir = tomllib.load(stream).get('data_dir')
+        except (OSError, ValueError):
+            data_dir = None
+        if not isinstance(data_dir, str) or not data_dir:
+            data_dir = self.base / 'data'
+        return Path(data_dir) / 'run' / 'api.sock'
+
+    def busy(self):
+        # 桥下还有引擎子进程就视为忙，读不到时也按忙处理，不打断正在进行的对话。
+        try:
+            for children in Path(f'/proc/{self.child.pid}/task').glob('*/children'):
+                if children.read_text().split():
+                    return True
+        except OSError:
+            return True
+        return False
+
+    def check_socket(self, now):
+        try:
+            present = stat.S_ISSOCK(self.socket.stat().st_mode)
+        except FileNotFoundError:
+            present = False
+        except OSError:
+            return
+        if present:
+            self.socket_seen = True
+            self.socket_missing_since = None
+            return
+        if not self.socket_seen:
+            return
+        if self.socket_missing_since is None:
+            self.socket_missing_since = now
+        if now - self.socket_missing_since >= self.socket_grace and not self.busy():
+            warn('消息桥本地接口套接字丢失，重启消息桥以重建' +
+                 ('' if self.agent_id == 'main' else f'（子助手 {self.agent_id}）'))
+            self.requested = True
 
     def terminate(self, signum, frame):
         self.stopping = True
@@ -442,6 +491,10 @@ class Supervisor:
             self.backoff = min(60, self.backoff * 2)
             return
         self.child_started = time.monotonic()
+        self.socket = self.socket_path()
+        self.socket_seen = False
+        self.socket_missing_since = None
+        self.next_socket_check = 0
         for channel in ('stdout', 'stderr'):
             stream = getattr(self.child, channel)
             os.set_blocking(stream.fileno(), False)
@@ -533,6 +586,9 @@ class Supervisor:
                 self.backoff = 2
             self.next_start = time.monotonic() + self.backoff
             self.backoff = min(60, self.backoff * 2)
+        if self.child and now >= self.next_socket_check:
+            self.next_socket_check = now + self.socket_check
+            self.check_socket(now)
         if self.child is None and now >= self.next_start and (self.base / 'config.toml').is_file():
             self.launch()
 
