@@ -139,12 +139,37 @@ function toWsPodUrl(internalOrigin, { model, effort, idleTimeout, maxSessionSec 
   return base.href;
 }
 
-function prependWorkspaceNotice(prompt) {
+// Returns the client-provided conversation folder when it lies strictly inside the workspace root.
+export function resolveConversationFolder(cwd, workspaceRoot) {
+  if (typeof cwd !== 'string' || !cwd.trim() || typeof workspaceRoot !== 'string' || !workspaceRoot) return null;
+  if (/[\r\n\0]/.test(cwd) || !path.isAbsolute(cwd)) return null;
+  const root = path.resolve(workspaceRoot);
+  const abs = path.resolve(cwd);
+  if (!abs.startsWith(root + path.sep)) return null;
+  return abs;
+}
+
+// Conversations in one project share a folder, and the upstream session always runs at the
+// workspace root; tell the model which folder belongs to this conversation so it does not
+// pick up files or tasks left by other conversations.
+export function buildWorkspaceNotice(cwd, workspaceRoot) {
+  const folder = resolveConversationFolder(cwd, workspaceRoot);
+  const scope = ' Other conversations may use the same workspace: only work on tasks the user raised in this conversation,'
+    + ' and do not report or continue work found in files left by other conversations unless the user asks.';
+  if (!folder) return WORKSPACE_NOTICE + scope;
+  const rel = path.relative(path.resolve(workspaceRoot), folder).split(path.sep).join('/');
+  return WORKSPACE_NOTICE
+    + ` This conversation's working folder is ${folder} (workspace path "${rel}"): pass it as the path or \`cwd\``
+    + ' for workspace tools and keep new files there.'
+    + scope;
+}
+
+function prependWorkspaceNotice(prompt, notice = WORKSPACE_NOTICE) {
   if (Array.isArray(prompt)) {
-    return [{ type: 'text', text: WORKSPACE_NOTICE }, ...prompt];
+    return [{ type: 'text', text: notice }, ...prompt];
   }
   if (typeof prompt === 'string') {
-    return `${WORKSPACE_NOTICE}\n\n${prompt}`;
+    return `${notice}\n\n${prompt}`;
   }
   return prompt;
 }
@@ -408,6 +433,7 @@ function normalizeSessionEntry(value) {
     effort: typeof value.effort === 'string' ? value.effort : null,
     mode: typeof value.mode === 'string' && value.mode.trim() ? value.mode.trim() : null,
     workspaceHintSent: Boolean(value.workspaceHintSent),
+    cwd: typeof value.cwd === 'string' && value.cwd ? value.cwd : null,
     updatedAt: Number.isFinite(Number(value.updatedAt)) ? Number(value.updatedAt) : Date.now(),
   };
 }
@@ -600,6 +626,7 @@ export function createCodexAcpBridge({
       effort: session.effort,
       mode: typeof session.mode === 'string' && session.mode.trim() ? session.mode.trim() : null,
       workspaceHintSent: Boolean(session.workspaceHintSent),
+      cwd: session.cwd || null,
       updatedAt: Date.now(),
     };
     persistedSessions.set(session.localId, entry);
@@ -644,6 +671,7 @@ export function createCodexAcpBridge({
           effort: resolveEffort(saved.effort, currentEffort),
           mode: saved.mode ?? null,
           workspaceHintSent: Boolean(saved.workspaceHintSent),
+          cwd: saved.cwd ?? null,
         };
         sessions.set(localId, restored);
         upstreamToLocal.set(saved.upstreamSessionId, localId);
@@ -660,6 +688,7 @@ export function createCodexAcpBridge({
       effort: currentEffort,
       mode: null,
       workspaceHintSent: isExternalUpstream,
+      cwd: null,
     };
     sessions.set(id, created);
     if (created.upstreamSessionId) {
@@ -1388,6 +1417,7 @@ export function createCodexAcpBridge({
         effort,
         mode: hintMode,
         workspaceHintSent: false,
+        cwd: resolveConversationFolder(params?.cwd, workspaceRoot),
       };
       sessions.set(localId, session);
       activeLocalId = localId;
@@ -1414,6 +1444,11 @@ export function createCodexAcpBridge({
         throw err;
       }
       const session = getOrRestoreSession(incomingId, { createIfMissing: true });
+      const loadFolder = resolveConversationFolder(params?.cwd, workspaceRoot);
+      if (loadFolder && loadFolder !== session.cwd) {
+        session.cwd = loadFolder;
+        if (session.upstreamSessionId) persistSession(session);
+      }
       activeLocalId = session.localId;
       currentModel = session.model;
       currentEffort = session.effort;
@@ -1538,7 +1573,10 @@ export function createCodexAcpBridge({
           };
           const willSendWorkspaceHint = !session.workspaceHintSent;
           if (willSendWorkspaceHint) {
-            forwardParams.prompt = prependWorkspaceNotice(forwardParams.prompt);
+            forwardParams.prompt = prependWorkspaceNotice(
+              forwardParams.prompt,
+              buildWorkspaceNotice(session.cwd, workspaceRoot),
+            );
             session.workspaceHintSent = true;
             persistSession(session);
           }
