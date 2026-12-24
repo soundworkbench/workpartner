@@ -398,6 +398,16 @@ test('wp-codex-acp-bridge: deferred WS on probe/new/load/config, lazy open on pr
           }));
           return;
         }
+        // Like real ACP agents, replay stored history before answering session/load.
+        for (const update of [
+          { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'replay-old-question' } },
+          { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'replay-old-answer' } },
+        ]) {
+          ws.send(JSON.stringify({
+            type: 'acp',
+            payload: { jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update } },
+          }));
+        }
         ws.send(JSON.stringify({
           type: 'acp',
           payload: { jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } },
@@ -640,6 +650,7 @@ test('wp-codex-acp-bridge: deferred WS on probe/new/load/config, lazy open on pr
   assert.equal(b1.bridge.getState().connected, false);
 
   // 4. Third prompt transparently reconnects WS #2 and calls upstream session/load for upstream-sess-1
+  const outBeforeReload = b1.out.length;
   await b1.send({
     jsonrpc: '2.0',
     id: 7,
@@ -650,6 +661,11 @@ test('wp-codex-acp-bridge: deferred WS on probe/new/load/config, lazy open on pr
   const loadOnConn2 = podConnections[1].acpRequests.find(r => r.method === 'session/load');
   assert.ok(loadOnConn2);
   assert.equal(loadOnConn2.params.sessionId, 'upstream-sess-1');
+  // History replayed by upstream session/load must not leak into this prompt's reply
+  const reloadOut = b1.out.slice(outBeforeReload);
+  assert.ok(!JSON.stringify(reloadOut).includes('replay-old-'), 'session/load history replay must be dropped');
+  const reloadChunks = reloadOut.filter(m => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk');
+  assert.deepEqual(reloadChunks.map(m => m.params.update.content.text), ['reply:upstream-sess-1']);
 
   // 5. Changing model while idle drops WS so next prompt opens WS #3 with updated query param
   await b1.send({
